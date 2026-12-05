@@ -22,13 +22,12 @@ public static class AquariumHost
         IAquariumRuntime runtime;
         try
         {
-            loader = new ClientRuntimeLoader(runtimeOptions, ParseClientAssemblyPath(args), ParseClientReloadPointerPath(args), ParseClientTrustedRoot(args));
+            loader = new ClientRuntimeLoader(runtimeOptions, ParseClientAssemblyPath(args), ParseClientReloadPointerPath(args));
             runtime = loader.Load();
         }
         catch (Exception error)
         {
-            // Startup refusals carry raw, attacker-writable paths; the console gets them escaped, once, here.
-            Console.Error.WriteLine($"Client runtime failed to start ({ClientRuntimeLoader.Printable(error.GetType().FullName ?? error.GetType().Name)}). {ClientRuntimeLoader.Printable(error.Message)}");
+            Console.Error.WriteLine($"Client runtime failed to start ({error.GetType().FullName ?? error.GetType().Name}). {error.Message}");
             loader?.Dispose();
             return 1;
         }
@@ -271,10 +270,6 @@ public static class AquariumHost
         return Environment.GetEnvironmentVariable("AQUARIUM_CLIENT_ASSEMBLY")
             ?? Environment.GetEnvironmentVariable("AQUARIUM_LIVE_ASSEMBLY");
     }
-
-    private static readonly TrustedRootSetting TrustedRoot = TrustedRootSetting.FromProcessEnvironment();
-
-    private static string? ParseClientTrustedRoot(IReadOnlyCollection<string> args) => TrustedRoot.Resolve(args);
 
     private static string? ParseClientReloadPointerPath(IReadOnlyCollection<string> args)
     {

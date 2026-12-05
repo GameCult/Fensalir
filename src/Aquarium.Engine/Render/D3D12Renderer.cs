@@ -237,9 +237,9 @@ public sealed class D3D12Renderer : IAquariumRenderer
     private readonly D3D12StructuredBuffer sdfObjectBuffer;
     private readonly D3D12StructuredBuffer gpuSensorCameraBuffer;
     private readonly D3D12StructuredBuffer acousticConstraintBuffer;
-    private readonly D3D12StructuredBuffer gpuFusionSeedBuffer;
-    private readonly D3D12StructuredBuffer gpuFusionPointBuffer;
-    private readonly D3D12StructuredBuffer temporalGaussianBuffer;
+    private D3D12StructuredBuffer? gpuFusionSeedBuffer;
+    private D3D12StructuredBuffer? gpuFusionPointBuffer;
+    private D3D12StructuredBuffer? temporalGaussianBuffer;
     private D3D12StructuredBuffer? fractalSplatBuffer;
     private D3D12StructuredBuffer? fractalSdfReservoirBuffer;
     private D3D12StructuredBuffer? fractalPbrReservoirBuffer;
@@ -248,11 +248,11 @@ public sealed class D3D12Renderer : IAquariumRenderer
     private D3D12StructuredBuffer? fractalProgramTransformBuffer;
     private D3D12StructuredBuffer? bufferFieldTextureSplineProgramBuffer;
     private D3D12StructuredBuffer? bufferFieldTextureSampleBuffer;
-    private readonly D3D12StructuredBuffer tubeFieldVertexBuffer;
-    private readonly D3D12StructuredBuffer tubeFieldIndexBuffer;
-    private readonly D3D12StructuredBuffer tubeFieldSegmentBuffer;
-    private readonly D3D12StructuredBuffer tubeFieldStatsBuffer;
-    private readonly D3D12StructuredBuffer tubeFieldDrawArgumentBuffer;
+    private D3D12StructuredBuffer? tubeFieldVertexBuffer;
+    private D3D12StructuredBuffer? tubeFieldIndexBuffer;
+    private D3D12StructuredBuffer? tubeFieldSegmentBuffer;
+    private D3D12StructuredBuffer? tubeFieldStatsBuffer;
+    private D3D12StructuredBuffer? tubeFieldDrawArgumentBuffer;
     private readonly D3D12StructuredBuffer tubeFieldReplayManifestBuffer;
     private D3D12StructuredBuffer fieldReservoirCandidateBuffer = null!;
     private D3D12StructuredBuffer fieldReservoirLockBuffer = null!;
@@ -280,8 +280,8 @@ public sealed class D3D12Renderer : IAquariumRenderer
     private readonly AquariumSdfObject[] sdfObjects = new AquariumSdfObject[MaxSdfObjectCount];
     private readonly D3D12GpuSensorCameraPacket[] gpuSensorCameras = new D3D12GpuSensorCameraPacket[MaxGpuSensorCameraCount];
     private readonly D3D12AcousticConstraintPacket[] acousticConstraints = new D3D12AcousticConstraintPacket[MaxAcousticConstraintCount];
-    private readonly D3D12GpuFusionSeedPacket[] gpuFusionSeeds = new D3D12GpuFusionSeedPacket[MaxTemporalGaussianCount];
-    private readonly D3D12TemporalGaussianPacket[] temporalGaussians = new D3D12TemporalGaussianPacket[MaxTemporalGaussianCount];
+    private D3D12GpuFusionSeedPacket[]? gpuFusionSeeds;
+    private D3D12TemporalGaussianPacket[]? temporalGaussians;
     private AquariumGpuFusionPointBuffer gpuFusionPointSource;
     private int temporalGaussianCount;
     private int gpuSensorCameraCount;
@@ -444,28 +444,12 @@ public sealed class D3D12Renderer : IAquariumRenderer
         sdfObjectBuffer = new D3D12StructuredBuffer(device, MaxSdfObjectCount, Marshal.SizeOf<AquariumSdfObject>(), "Aquarium D3D12 Sdf Object Buffer");
         gpuSensorCameraBuffer = new D3D12StructuredBuffer(device, MaxGpuSensorCameraCount, Marshal.SizeOf<D3D12GpuSensorCameraPacket>(), "Aquarium D3D12 GPU Sensor Camera Buffer");
         acousticConstraintBuffer = new D3D12StructuredBuffer(device, MaxAcousticConstraintCount, Marshal.SizeOf<D3D12AcousticConstraintPacket>(), "Aquarium D3D12 Acoustic Constraint Buffer");
-        gpuFusionSeedBuffer = new D3D12StructuredBuffer(device, MaxTemporalGaussianCount, Marshal.SizeOf<D3D12GpuFusionSeedPacket>(), "Aquarium D3D12 GPU Sensor Fusion Seed Buffer");
-        gpuFusionPointBuffer = new D3D12StructuredBuffer(device, MaxTemporalGaussianCount, Marshal.SizeOf<D3D12GpuFusionPointPacket>(), "Aquarium D3D12 GPU Sensor Fusion Native Point Buffer");
-        temporalGaussianBuffer = new D3D12StructuredBuffer(device, MaxTemporalGaussianCount, Marshal.SizeOf<D3D12TemporalGaussianPacket>(), "Aquarium D3D12 Temporal Gaussian Buffer", allowUnorderedAccess: true);
-        tubeFieldVertexBuffer = new D3D12StructuredBuffer(device, MaxTubeFieldVertices, Marshal.SizeOf<D3D12TubeFieldVertex>(), "Aquarium D3D12 TubeField Vertex Buffer", allowUnorderedAccess: true);
-        tubeFieldIndexBuffer = new D3D12StructuredBuffer(device, MaxTubeFieldIndices, Marshal.SizeOf<uint>(), "Aquarium D3D12 TubeField Index Buffer", allowUnorderedAccess: true);
-        tubeFieldSegmentBuffer = new D3D12StructuredBuffer(device, MaxTubeFieldSegments, Marshal.SizeOf<D3D12TubeFieldSegment>(), "Aquarium D3D12 TubeField Segment Buffer", allowUnorderedAccess: true);
-        tubeFieldStatsBuffer = new D3D12StructuredBuffer(device, 4, Marshal.SizeOf<uint>(), "Aquarium D3D12 TubeField Stats Buffer", allowUnorderedAccess: true);
-        tubeFieldDrawArgumentBuffer = new D3D12StructuredBuffer(device, MaxTubeFieldDrawBatches * GeneratedMeshDrawArgumentUIntCount, Marshal.SizeOf<uint>(), "Aquarium D3D12 TubeField Indirect Draw Arguments", allowUnorderedAccess: true);
         tubeFieldReplayManifestBuffer = new D3D12StructuredBuffer(device, MaxTubeFieldReplaySources, Marshal.SizeOf<D3D12TubeFieldReplayManifestEntry>(), "Aquarium D3D12 TubeField Replay Manifest");
         CreateFieldReservoirBuffers();
         resourceRegistry.Add("sdf-light-buffer", sdfLightBuffer);
         resourceRegistry.Add("sdf-object-buffer", sdfObjectBuffer);
         resourceRegistry.Add("gpu-sensor-camera-buffer", gpuSensorCameraBuffer);
         resourceRegistry.Add("acoustic-constraint-buffer", acousticConstraintBuffer);
-        resourceRegistry.Add("gpu-fusion-seed-buffer", gpuFusionSeedBuffer);
-        resourceRegistry.Add("gpu-fusion-point-buffer", gpuFusionPointBuffer);
-        resourceRegistry.Add("temporal-gaussian-buffer", temporalGaussianBuffer);
-        resourceRegistry.Add("tube-field-vertex-buffer", tubeFieldVertexBuffer);
-        resourceRegistry.Add("tube-field-index-buffer", tubeFieldIndexBuffer);
-        resourceRegistry.Add("tube-field-segment-buffer", tubeFieldSegmentBuffer);
-        resourceRegistry.Add("tube-field-stats-buffer", tubeFieldStatsBuffer);
-        resourceRegistry.Add("tube-field-indirect-draw-arguments", tubeFieldDrawArgumentBuffer);
         resourceRegistry.Add("tube-field-replay-manifest", tubeFieldReplayManifestBuffer);
         commandList = device.CreateCommandList<ID3D12GraphicsCommandList>(0, CommandListType.Direct, frames[frameIndex].CommandAllocator, null);
         commandList.Name = "Aquarium D3D12 Graphics Command List";
@@ -882,6 +866,8 @@ public sealed class D3D12Renderer : IAquariumRenderer
         EnsureFractalReservoirBuffers(activeFractalReservoirField);
         EnsureFractalProgramTransformBuffer();
         EnsureBufferFieldProgramBuffers();
+        EnsureTemporalGaussianResources();
+        EnsureGpuSensorFusionResources();
         var activeGpuSensorInput = frame.Scene.GpuSensorFrame.HasInput;
         var activeAccumulationWindow = activeGpuSensorInput
             ? frame.Scene.GpuSensorFrame.AccumulationWindowSeconds
@@ -962,14 +948,40 @@ public sealed class D3D12Renderer : IAquariumRenderer
         CreateGpuSensorTextureViews(frame.Scene.GpuSensorFrame, frameResources.GpuSensorTextureDescriptor);
         frameResources.AcousticConstraintDescriptor = frameResources.TransientShaderDescriptors.Allocate();
         acousticConstraintBuffer.CreateShaderResourceView(device, frameResources.AcousticConstraintDescriptor);
-        frameResources.GpuFusionSeedDescriptor = frameResources.TransientShaderDescriptors.Allocate();
-        gpuFusionSeedBuffer.CreateShaderResourceView(device, frameResources.GpuFusionSeedDescriptor);
-        frameResources.GpuFusionPointDescriptor = frameResources.TransientShaderDescriptors.Allocate();
-        gpuFusionPointBuffer.CreateShaderResourceView(device, frameResources.GpuFusionPointDescriptor);
+        if (temporalGaussiansGpuGenerated && temporalGaussianCount > 0)
+        {
+            frameResources.GpuFusionSeedDescriptor = frameResources.TransientShaderDescriptors.Allocate();
+            if (gpuFusionSeedBuffer is not null)
+            {
+                gpuFusionSeedBuffer.CreateShaderResourceView(device, frameResources.GpuFusionSeedDescriptor);
+            }
+            else
+            {
+                CreateNullStructuredBufferView(frameResources.GpuFusionSeedDescriptor, Marshal.SizeOf<D3D12GpuFusionSeedPacket>());
+            }
+
+            frameResources.GpuFusionPointDescriptor = frameResources.TransientShaderDescriptors.Allocate();
+            if (gpuFusionPointBuffer is not null)
+            {
+                gpuFusionPointBuffer.CreateShaderResourceView(device, frameResources.GpuFusionPointDescriptor);
+            }
+            else
+            {
+                CreateNullStructuredBufferView(frameResources.GpuFusionPointDescriptor, Marshal.SizeOf<D3D12GpuFusionPointPacket>());
+            }
+        }
+
         frameResources.TemporalGaussianDescriptor = frameResources.TransientShaderDescriptors.Allocate();
-        temporalGaussianBuffer.CreateShaderResourceView(device, frameResources.TemporalGaussianDescriptor);
-        frameResources.TemporalGaussianUnorderedAccessDescriptor = frameResources.TransientShaderDescriptors.Allocate();
-        temporalGaussianBuffer.CreateUnorderedAccessView(device, frameResources.TemporalGaussianUnorderedAccessDescriptor);
+        if (temporalGaussianBuffer is not null)
+        {
+            temporalGaussianBuffer.CreateShaderResourceView(device, frameResources.TemporalGaussianDescriptor);
+            frameResources.TemporalGaussianUnorderedAccessDescriptor = frameResources.TransientShaderDescriptors.Allocate();
+            temporalGaussianBuffer.CreateUnorderedAccessView(device, frameResources.TemporalGaussianUnorderedAccessDescriptor);
+        }
+        else
+        {
+            CreateNullStructuredBufferView(frameResources.TemporalGaussianDescriptor, Marshal.SizeOf<D3D12TemporalGaussianPacket>());
+        }
         frameResources.BlueNoiseDescriptor = frameResources.TransientShaderDescriptors.Allocate();
         blueNoiseTexture.CreateShaderResourceView(device, frameResources.BlueNoiseDescriptor);
         frameResources.StudioPmremDescriptor = frameResources.TransientShaderDescriptors.Allocate();
@@ -1158,16 +1170,12 @@ public sealed class D3D12Renderer : IAquariumRenderer
         && heightFieldBrushPipelineState is not null
         && scenePipelineState is not null
         && splinePipelineState is not null
-        && temporalGaussianPipelineState is not null
-        && gpuSensorFusionPipelineState is not null
         && fractalSurfaceSplatRenderPipelineState is not null
         && fractalTransparentSplatRenderPipelineState is not null
         && fractalSplatPipelineState is not null
         && fractalSdfReservoirPipelineState is not null
         && fractalPbrReservoirPipelineState is not null
         && fractalRadiosityReservoirPipelineState is not null
-        && tubeFieldComputePipelineState is not null
-        && tubeFieldRenderPipelineState is not null
         && fieldReservoirResolvePipelineState is not null
         && sdfProxyPipelineStates.All(pipeline => pipeline is not null)
         && bloomPrefilterPipelineState is not null
@@ -1221,18 +1229,18 @@ public sealed class D3D12Renderer : IAquariumRenderer
         DisposeFractalReservoirBuffers();
         bufferFieldTextureSplineProgramBuffer?.Dispose();
         bufferFieldTextureSampleBuffer?.Dispose();
-        tubeFieldStatsBuffer.Dispose();
-        tubeFieldDrawArgumentBuffer.Dispose();
+        tubeFieldStatsBuffer?.Dispose();
+        tubeFieldDrawArgumentBuffer?.Dispose();
         tubeFieldReplayManifestBuffer.Dispose();
-        tubeFieldSegmentBuffer.Dispose();
-        tubeFieldIndexBuffer.Dispose();
-        tubeFieldVertexBuffer.Dispose();
+        tubeFieldSegmentBuffer?.Dispose();
+        tubeFieldIndexBuffer?.Dispose();
+        tubeFieldVertexBuffer?.Dispose();
         fieldReservoirLockBuffer.Dispose();
         fieldReservoirCandidateBuffer.Dispose();
         DisposeFieldReservoirHistoryBuffers();
-        temporalGaussianBuffer.Dispose();
-        gpuFusionPointBuffer.Dispose();
-        gpuFusionSeedBuffer.Dispose();
+        temporalGaussianBuffer?.Dispose();
+        gpuFusionPointBuffer?.Dispose();
+        gpuFusionSeedBuffer?.Dispose();
         acousticConstraintBuffer.Dispose();
         gpuSensorCameraBuffer.Dispose();
         foreach (var texture in externalSensorTextures.Values)
@@ -1824,7 +1832,11 @@ public sealed class D3D12Renderer : IAquariumRenderer
         overlayWrappedBackBuffers = [];
     }
 
-    private D3D12PipelineSet CreatePipelineSet(D3D12ShaderPaths paths)
+    private D3D12PipelineSet CreatePipelineSet(
+        D3D12ShaderPaths paths,
+        bool includeTemporalGaussian,
+        bool includeGpuSensorFusion,
+        bool includeTubeField)
     {
         var heightFieldBase = CreateHeightFieldBasePipelineState(paths.HeightField);
         heightFieldBase.Name = "Aquarium D3D12 Height Field Base Pipeline";
@@ -1834,10 +1846,18 @@ public sealed class D3D12Renderer : IAquariumRenderer
         scene.Name = "Aquarium D3D12 Scene Pipeline";
         var spline = CreateSplinePipelineState(paths.Spline);
         spline.Name = "Aquarium D3D12 Spline Surface Claim Pipeline";
-        var temporalGaussian = CreateTemporalGaussianPipelineState(paths.TemporalGaussian);
-        temporalGaussian.Name = "Aquarium D3D12 Temporal Gaussian Pipeline";
-        var gpuSensorFusion = CreateGpuSensorFusionPipelineState(paths.GpuSensorFusion);
-        gpuSensorFusion.Name = "Aquarium D3D12 GPU Sensor Fusion Compute Pipeline";
+        ID3D12PipelineState? temporalGaussian = null;
+        if (includeTemporalGaussian)
+        {
+            temporalGaussian = CreateTemporalGaussianPipelineState(paths.TemporalGaussian);
+            temporalGaussian.Name = "Aquarium D3D12 Temporal Gaussian Pipeline";
+        }
+        ID3D12PipelineState? gpuSensorFusion = null;
+        if (includeGpuSensorFusion)
+        {
+            gpuSensorFusion = CreateGpuSensorFusionPipelineState(paths.GpuSensorFusion);
+            gpuSensorFusion.Name = "Aquarium D3D12 GPU Sensor Fusion Compute Pipeline";
+        }
         var fractalSurfaceSplatRender = CreateFractalSurfaceSplatRenderPipelineState(paths.FractalSplatRender);
         fractalSurfaceSplatRender.Name = "Aquarium D3D12 Fractal Surface Splat Render Pipeline";
         var fractalTransparentSplatRender = CreateFractalTransparentSplatRenderPipelineState(paths.FractalSplatRender);
@@ -1850,10 +1870,15 @@ public sealed class D3D12Renderer : IAquariumRenderer
         fractalPbrReservoir.Name = "Aquarium D3D12 Fractal PBR Reservoir Compute Pipeline";
         var fractalRadiosityReservoir = CreateFractalReservoirPipelineState(paths.FractalReservoir, "D3D12RadiosityReservoirCS");
         fractalRadiosityReservoir.Name = "Aquarium D3D12 Fractal Radiosity Reservoir Compute Pipeline";
-        var tubeFieldCompute = CreateTubeFieldComputePipelineState(paths.TubeField);
-        tubeFieldCompute.Name = "Aquarium D3D12 TubeField Compute Pipeline";
-        var tubeFieldRender = CreateTubeFieldRenderPipelineState(paths.TubeField);
-        tubeFieldRender.Name = "Aquarium D3D12 TubeField Render Pipeline";
+        ID3D12PipelineState? tubeFieldCompute = null;
+        ID3D12PipelineState? tubeFieldRender = null;
+        if (includeTubeField)
+        {
+            tubeFieldCompute = CreateTubeFieldComputePipelineState(paths.TubeField);
+            tubeFieldCompute.Name = "Aquarium D3D12 TubeField Compute Pipeline";
+            tubeFieldRender = CreateTubeFieldRenderPipelineState(paths.TubeField);
+            tubeFieldRender.Name = "Aquarium D3D12 TubeField Render Pipeline";
+        }
         var fieldReservoirResolve = CreateFieldReservoirResolvePipelineState(paths.Post);
         fieldReservoirResolve.Name = "Aquarium D3D12 Field Reservoir Resolve Pipeline";
         var sdfProxies = new ID3D12PipelineState[paths.SdfShaders.Count];
@@ -2406,6 +2431,135 @@ public sealed class D3D12Renderer : IAquariumRenderer
         }
     }
 
+    private void EnsureTemporalGaussianResources()
+    {
+        if (temporalGaussianCount <= 0)
+        {
+            return;
+        }
+
+        if (temporalGaussianBuffer is null)
+        {
+            temporalGaussianBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTemporalGaussianCount,
+                Marshal.SizeOf<D3D12TemporalGaussianPacket>(),
+                "Aquarium D3D12 Temporal Gaussian Buffer",
+                allowUnorderedAccess: true);
+            resourceRegistry.Add("temporal-gaussian-buffer", temporalGaussianBuffer);
+        }
+
+        if (temporalGaussianPipelineState is null)
+        {
+            temporalGaussianPipelineState = CreateTemporalGaussianPipelineState(shaderPaths.TemporalGaussian);
+            temporalGaussianPipelineState.Name = "Aquarium D3D12 Temporal Gaussian Pipeline";
+        }
+    }
+
+    private void EnsureGpuSensorFusionResources()
+    {
+        if (!temporalGaussiansGpuGenerated || temporalGaussianCount <= 0)
+        {
+            return;
+        }
+
+        if (gpuFusionPointCount > 0 && gpuFusionPointBuffer is null)
+        {
+            gpuFusionPointBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTemporalGaussianCount,
+                Marshal.SizeOf<D3D12GpuFusionPointPacket>(),
+                "Aquarium D3D12 GPU Sensor Fusion Native Point Buffer");
+            resourceRegistry.Add("gpu-fusion-point-buffer", gpuFusionPointBuffer);
+        }
+
+        if (gpuFusionSeedCount > 0 && gpuFusionSeedBuffer is null)
+        {
+            gpuFusionSeedBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTemporalGaussianCount,
+                Marshal.SizeOf<D3D12GpuFusionSeedPacket>(),
+                "Aquarium D3D12 GPU Sensor Fusion Seed Buffer");
+            resourceRegistry.Add("gpu-fusion-seed-buffer", gpuFusionSeedBuffer);
+        }
+
+        if (gpuSensorFusionPipelineState is null)
+        {
+            gpuSensorFusionPipelineState = CreateGpuSensorFusionPipelineState(shaderPaths.GpuSensorFusion);
+            gpuSensorFusionPipelineState.Name = "Aquarium D3D12 GPU Sensor Fusion Compute Pipeline";
+        }
+    }
+
+    private void EnsureTubeFieldResources()
+    {
+        if (tubeFieldVertexBuffer is null)
+        {
+            tubeFieldVertexBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTubeFieldVertices,
+                Marshal.SizeOf<D3D12TubeFieldVertex>(),
+                "Aquarium D3D12 TubeField Vertex Buffer",
+                allowUnorderedAccess: true);
+            resourceRegistry.Add("tube-field-vertex-buffer", tubeFieldVertexBuffer);
+        }
+
+        if (tubeFieldIndexBuffer is null)
+        {
+            tubeFieldIndexBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTubeFieldIndices,
+                Marshal.SizeOf<uint>(),
+                "Aquarium D3D12 TubeField Index Buffer",
+                allowUnorderedAccess: true);
+            resourceRegistry.Add("tube-field-index-buffer", tubeFieldIndexBuffer);
+        }
+
+        if (tubeFieldSegmentBuffer is null)
+        {
+            tubeFieldSegmentBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTubeFieldSegments,
+                Marshal.SizeOf<D3D12TubeFieldSegment>(),
+                "Aquarium D3D12 TubeField Segment Buffer",
+                allowUnorderedAccess: true);
+            resourceRegistry.Add("tube-field-segment-buffer", tubeFieldSegmentBuffer);
+        }
+
+        if (tubeFieldStatsBuffer is null)
+        {
+            tubeFieldStatsBuffer = new D3D12StructuredBuffer(
+                device,
+                4,
+                Marshal.SizeOf<uint>(),
+                "Aquarium D3D12 TubeField Stats Buffer",
+                allowUnorderedAccess: true);
+            resourceRegistry.Add("tube-field-stats-buffer", tubeFieldStatsBuffer);
+        }
+
+        if (tubeFieldDrawArgumentBuffer is null)
+        {
+            tubeFieldDrawArgumentBuffer = new D3D12StructuredBuffer(
+                device,
+                MaxTubeFieldDrawBatches * GeneratedMeshDrawArgumentUIntCount,
+                Marshal.SizeOf<uint>(),
+                "Aquarium D3D12 TubeField Indirect Draw Arguments",
+                allowUnorderedAccess: true);
+            resourceRegistry.Add("tube-field-indirect-draw-arguments", tubeFieldDrawArgumentBuffer);
+        }
+
+        if (tubeFieldComputePipelineState is null)
+        {
+            tubeFieldComputePipelineState = CreateTubeFieldComputePipelineState(shaderPaths.TubeField);
+            tubeFieldComputePipelineState.Name = "Aquarium D3D12 TubeField Compute Pipeline";
+        }
+
+        if (tubeFieldRenderPipelineState is null)
+        {
+            tubeFieldRenderPipelineState = CreateTubeFieldRenderPipelineState(shaderPaths.TubeField);
+            tubeFieldRenderPipelineState.Name = "Aquarium D3D12 TubeField Render Pipeline";
+        }
+    }
+
     private void DisposeFractalReservoirBuffers()
     {
         resourceRegistry.RemoveStructuredBuffer("buffer-field-texture-sample-buffer");
@@ -2516,9 +2670,9 @@ public sealed class D3D12Renderer : IAquariumRenderer
                 context.CommandList.DrawInstanced(6, 1, 0, 0);
             }
 
-            if (temporalGaussianCount > 0)
+            if (temporalGaussianCount > 0 && temporalGaussianPipelineState is not null)
             {
-                context.CommandList.SetPipelineState(temporalGaussianPipelineState!);
+                context.CommandList.SetPipelineState(temporalGaussianPipelineState);
                 context.CommandList.DrawInstanced(6, (uint)temporalGaussianCount, 0, 0);
             }
 
@@ -2686,7 +2840,7 @@ public sealed class D3D12Renderer : IAquariumRenderer
                 batch.Source.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
             }
 
-            tubeFieldStatsBuffer.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
+            tubeFieldStatsBuffer?.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
             tubeFieldReplayManifestBuffer.Upload(activeCommandList, frameResources.UploadRing, replayManifest);
 
             activeCommandList.SetDescriptorHeaps(frameResources.TransientShaderDescriptors.Heap);
@@ -2694,8 +2848,18 @@ public sealed class D3D12Renderer : IAquariumRenderer
             for (var index = 0; index < MaxTubeFieldReplaySources; index++)
             {
                 var descriptor = frameResources.TransientShaderDescriptors.Offset(replaySourceDescriptors, index);
-                var source = index < replaySourceCount ? tubeFieldDrawBatches[index].Source : tubeFieldStatsBuffer;
-                source.CreateRawShaderResourceView(device, descriptor);
+                if (index < replaySourceCount)
+                {
+                    tubeFieldDrawBatches[index].Source.CreateRawShaderResourceView(device, descriptor);
+                }
+                else if (tubeFieldStatsBuffer is not null)
+                {
+                    tubeFieldStatsBuffer.CreateRawShaderResourceView(device, descriptor);
+                }
+                else
+                {
+                    CreateNullRawBufferView(descriptor);
+                }
             }
 
             activeCommandList.SetPipelineState(reservoirHistoryUpdatePipelineState);
@@ -2723,7 +2887,12 @@ public sealed class D3D12Renderer : IAquariumRenderer
 
     private void RenderTubeFields(ID3D12GraphicsCommandList activeCommandList, FrameResources frameResources)
     {
-        if (activeTubeFieldDrawIndexCount <= 0 || tubeFieldRenderPipelineState is null || tubeFieldDrawBatches.Count == 0)
+        if (activeTubeFieldDrawIndexCount <= 0
+            || tubeFieldRenderPipelineState is null
+            || tubeFieldDrawBatches.Count == 0
+            || tubeFieldVertexBuffer is null
+            || tubeFieldIndexBuffer is null
+            || tubeFieldDrawArgumentBuffer is null)
         {
             return;
         }
@@ -3076,21 +3245,21 @@ public sealed class D3D12Renderer : IAquariumRenderer
             {
                 if (gpuFusionPointCount > 0)
                 {
-                    gpuFusionPointBuffer.UploadPartialBytes(
+                    gpuFusionPointBuffer!.UploadPartialBytes(
                         activeCommandList,
                         frameResources.UploadRing,
                         gpuFusionPointSource.Buffer,
                         gpuFusionPointCount,
                         gpuFusionPointSource.StrideBytes);
                 }
-                else
+                else if (gpuFusionSeedCount > 0)
                 {
-                    gpuFusionSeedBuffer.UploadPartial(activeCommandList, frameResources.UploadRing, gpuFusionSeeds.AsSpan(0, gpuFusionSeedCount));
+                    gpuFusionSeedBuffer!.UploadPartial(activeCommandList, frameResources.UploadRing, gpuFusionSeeds!.AsSpan(0, gpuFusionSeedCount));
                 }
             }
-            else
+            else if (temporalGaussianCount > 0)
             {
-                temporalGaussianBuffer.UploadPartial(activeCommandList, frameResources.UploadRing, temporalGaussians.AsSpan(0, temporalGaussianCount));
+                temporalGaussianBuffer!.UploadPartial(activeCommandList, frameResources.UploadRing, temporalGaussians!.AsSpan(0, temporalGaussianCount));
             }
         }
         finally
@@ -3101,7 +3270,7 @@ public sealed class D3D12Renderer : IAquariumRenderer
 
     private void DispatchGpuSensorFusion(ID3D12GraphicsCommandList activeCommandList, FrameResources frameResources)
     {
-        if (!temporalGaussiansGpuGenerated || temporalGaussianCount <= 0)
+        if (!temporalGaussiansGpuGenerated || temporalGaussianCount <= 0 || temporalGaussianBuffer is null || gpuSensorFusionPipelineState is null)
         {
             return;
         }
@@ -3109,12 +3278,12 @@ public sealed class D3D12Renderer : IAquariumRenderer
         activeCommandList.BeginEvent("GPU Sensor Fusion");
         try
         {
-            gpuFusionSeedBuffer.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
-            gpuFusionPointBuffer.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
+            gpuFusionSeedBuffer?.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
+            gpuFusionPointBuffer?.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
             temporalGaussianBuffer.Transition(activeCommandList, ResourceStates.UnorderedAccess);
             activeCommandList.SetDescriptorHeaps(frameResources.TransientShaderDescriptors.Heap);
             activeCommandList.SetComputeRootSignature(gpuSensorFusionRootSignature);
-            activeCommandList.SetPipelineState(gpuSensorFusionPipelineState!);
+            activeCommandList.SetPipelineState(gpuSensorFusionPipelineState);
             activeCommandList.SetComputeRootDescriptorTable(RootFusionFrameConstants, frameResources.FrameConstantsDescriptor.Gpu);
             activeCommandList.SetComputeRootDescriptorTable(RootFusionSeeds, frameResources.GpuFusionSeedDescriptor.Gpu);
             activeCommandList.SetComputeRootDescriptorTable(RootFusionSensorCameras, frameResources.GpuSensorCameraDescriptor.Gpu);
@@ -3216,7 +3385,7 @@ public sealed class D3D12Renderer : IAquariumRenderer
         activeFieldResourceUploadCount = 0;
         activeFieldResourceUploadSkippedCount = 0;
         tubeFieldDrawBatches.Clear();
-        if (tubeFieldComputePipelineState is null || activeFieldEvidenceFrame.TubeSplineLowerings.Count == 0)
+        if (activeFieldEvidenceFrame.TubeSplineLowerings.Count == 0)
         {
             return;
         }
@@ -3277,6 +3446,8 @@ public sealed class D3D12Renderer : IAquariumRenderer
                 continue;
             }
 
+            EnsureTubeFieldResources();
+
             activeTubeFieldTruncatedSegments += requestedSegments - dispatchSegments;
             var startIndex = segmentBase * 6;
             var fieldId = StableFieldId(lowering.ClaimKey, 5100.0f, 4096);
@@ -3299,19 +3470,19 @@ public sealed class D3D12Renderer : IAquariumRenderer
             var constantsUpload = frameResources.UploadRing.WriteConstant(constants);
 
             sourceBuffer.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
-            tubeFieldVertexBuffer.Transition(activeCommandList, ResourceStates.UnorderedAccess);
-            tubeFieldIndexBuffer.Transition(activeCommandList, ResourceStates.UnorderedAccess);
-            tubeFieldStatsBuffer.Transition(activeCommandList, ResourceStates.UnorderedAccess);
-            tubeFieldDrawArgumentBuffer.Transition(activeCommandList, ResourceStates.UnorderedAccess);
+            tubeFieldVertexBuffer!.Transition(activeCommandList, ResourceStates.UnorderedAccess);
+            tubeFieldIndexBuffer!.Transition(activeCommandList, ResourceStates.UnorderedAccess);
+            tubeFieldStatsBuffer!.Transition(activeCommandList, ResourceStates.UnorderedAccess);
+            tubeFieldDrawArgumentBuffer!.Transition(activeCommandList, ResourceStates.UnorderedAccess);
             activeCommandList.SetComputeRootSignature(tubeFieldRootSignature);
-            activeCommandList.SetPipelineState(tubeFieldComputePipelineState);
+            activeCommandList.SetPipelineState(tubeFieldComputePipelineState!);
             activeCommandList.SetComputeRootConstantBufferView(RootTubeFieldConstants, constantsUpload.GpuVirtualAddress);
             activeCommandList.SetComputeRootShaderResourceView(RootTubeFieldSource, sourceBuffer.Resource.GPUVirtualAddress);
             activeCommandList.SetComputeRootUnorderedAccessView(RootTubeFieldVertices, tubeFieldVertexBuffer.Resource.GPUVirtualAddress);
             activeCommandList.SetComputeRootUnorderedAccessView(RootTubeFieldIndices, tubeFieldIndexBuffer.Resource.GPUVirtualAddress);
             activeCommandList.SetComputeRootUnorderedAccessView(RootTubeFieldStats, tubeFieldStatsBuffer.Resource.GPUVirtualAddress);
             activeCommandList.SetComputeRootUnorderedAccessView(RootTubeFieldDrawArguments, tubeFieldDrawArgumentBuffer.Resource.GPUVirtualAddress);
-            tubeFieldSegmentBuffer.Transition(activeCommandList, ResourceStates.UnorderedAccess);
+            tubeFieldSegmentBuffer!.Transition(activeCommandList, ResourceStates.UnorderedAccess);
             activeCommandList.SetComputeRootUnorderedAccessView(RootTubeFieldSegments, tubeFieldSegmentBuffer.Resource.GPUVirtualAddress);
             var ramp = ResolveTubeFieldRamp(activeCommandList, normalized.RampResourceKey);
             ramp.Transition(activeCommandList, ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
@@ -3506,6 +3677,46 @@ public sealed class D3D12Renderer : IAquariumRenderer
             descriptor.Cpu);
     }
 
+    private void CreateNullStructuredBufferView(D3D12DescriptorSlot descriptor, int strideBytes)
+    {
+        device.CreateShaderResourceView(
+            null,
+            new ShaderResourceViewDescription
+            {
+                Format = Format.Unknown,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = 1,
+                    StructureByteStride = (uint)strideBytes,
+                    Flags = BufferShaderResourceViewFlags.None,
+                },
+            },
+            descriptor.Cpu);
+    }
+
+    private void CreateNullRawBufferView(D3D12DescriptorSlot descriptor)
+    {
+        device.CreateShaderResourceView(
+            null,
+            new ShaderResourceViewDescription
+            {
+                Format = Format.R32_Typeless,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = 1,
+                    StructureByteStride = 0,
+                    Flags = BufferShaderResourceViewFlags.Raw,
+                },
+            },
+            descriptor.Cpu);
+    }
+
     private void RenderHeightField(ID3D12GraphicsCommandList activeCommandList, FrameResources frameResources)
     {
         var viewport = new Viewport(0.0f, 0.0f, HeightFieldTextureSize, HeightFieldTextureSize);
@@ -3629,6 +3840,7 @@ public sealed class D3D12Renderer : IAquariumRenderer
             temporalGaussianCount = seedCount;
             gpuFusionSeedCount = seedCount;
             temporalGaussiansGpuGenerated = true;
+            gpuFusionSeeds ??= new D3D12GpuFusionSeedPacket[MaxTemporalGaussianCount];
             for (var index = 0; index < seedCount; index++)
             {
                 gpuFusionSeeds[index] = ToGpuFusionSeedPacket(scene.GpuFusionField.Seeds[index]);
@@ -3646,9 +3858,13 @@ public sealed class D3D12Renderer : IAquariumRenderer
 
         var gaussianCount = Math.Min(scene.TemporalGaussianField.Gaussians.Count, MaxTemporalGaussianCount);
         temporalGaussianCount = gaussianCount;
-        for (var index = 0; index < gaussianCount; index++)
+        if (gaussianCount > 0)
         {
-            temporalGaussians[index] = ToTemporalGaussianPacket(scene.TemporalGaussianField.Gaussians[index]);
+            temporalGaussians ??= new D3D12TemporalGaussianPacket[MaxTemporalGaussianCount];
+            for (var index = 0; index < gaussianCount; index++)
+            {
+                temporalGaussians[index] = ToTemporalGaussianPacket(scene.TemporalGaussianField.Gaussians[index]);
+            }
         }
     }
 
@@ -4256,9 +4472,12 @@ public sealed class D3D12Renderer : IAquariumRenderer
         }
 
         var paths = shaderPaths;
+        var includeTemporalGaussian = temporalGaussianPipelineState is not null || temporalGaussianCount > 0;
+        var includeGpuSensorFusion = gpuSensorFusionPipelineState is not null || (temporalGaussiansGpuGenerated && temporalGaussianCount > 0);
+        var includeTubeField = tubeFieldComputePipelineState is not null || tubeFieldRenderPipelineState is not null || activeFieldEvidenceFrame.TubeSplineLowerings.Count > 0;
         LatestShaderWriteTimeUtc();
         pipelineBuildInProgressReported = false;
-        pipelineBuildTask = Task.Run(() => CreatePipelineSet(paths));
+        pipelineBuildTask = Task.Run(() => CreatePipelineSet(paths, includeTemporalGaussian, includeGpuSensorFusion, includeTubeField));
         Console.WriteLine($"D3D12 shader pipeline build started ({reason}): {shaderSourceRoot}");
     }
 
@@ -4294,7 +4513,11 @@ public sealed class D3D12Renderer : IAquariumRenderer
         }
 
         var replacement = task.Result;
-        var oldPipelines = CapturePipelineSetOrNull();
+        var oldPipelines = CapturePipelineSetOrNull(
+            includeTemporalGaussian: replacement.TemporalGaussian is not null,
+            includeGpuSensorFusion: replacement.GpuSensorFusion is not null,
+            includeTubeFieldCompute: replacement.TubeFieldCompute is not null,
+            includeTubeFieldRender: replacement.TubeFieldRender is not null);
         if (oldPipelines is not null)
         {
             WaitForGpu();
@@ -4316,7 +4539,11 @@ public sealed class D3D12Renderer : IAquariumRenderer
         }
     }
 
-    private D3D12PipelineSet? CapturePipelineSetOrNull()
+    private D3D12PipelineSet? CapturePipelineSetOrNull(
+        bool includeTemporalGaussian = true,
+        bool includeGpuSensorFusion = true,
+        bool includeTubeFieldCompute = true,
+        bool includeTubeFieldRender = true)
     {
         return PipelinesReady
             ? new D3D12PipelineSet(
@@ -4324,16 +4551,16 @@ public sealed class D3D12Renderer : IAquariumRenderer
                 heightFieldBrushPipelineState!,
                 scenePipelineState!,
                 splinePipelineState!,
-                temporalGaussianPipelineState!,
-                gpuSensorFusionPipelineState!,
+                includeTemporalGaussian ? temporalGaussianPipelineState : null,
+                includeGpuSensorFusion ? gpuSensorFusionPipelineState : null,
                 fractalSurfaceSplatRenderPipelineState!,
                 fractalTransparentSplatRenderPipelineState!,
                 fractalSplatPipelineState!,
                 fractalSdfReservoirPipelineState!,
                 fractalPbrReservoirPipelineState!,
                 fractalRadiosityReservoirPipelineState!,
-                tubeFieldComputePipelineState!,
-                tubeFieldRenderPipelineState!,
+                includeTubeFieldCompute ? tubeFieldComputePipelineState : null,
+                includeTubeFieldRender ? tubeFieldRenderPipelineState : null,
                 fieldReservoirResolvePipelineState!,
                 sdfProxyPipelineStates.Select(pipeline => pipeline!).ToArray(),
                 bloomPrefilterPipelineState!,
@@ -4351,16 +4578,28 @@ public sealed class D3D12Renderer : IAquariumRenderer
         heightFieldBrushPipelineState = pipelines.HeightFieldBrush;
         scenePipelineState = pipelines.Scene;
         splinePipelineState = pipelines.Spline;
-        temporalGaussianPipelineState = pipelines.TemporalGaussian;
-        gpuSensorFusionPipelineState = pipelines.GpuSensorFusion;
+        if (pipelines.TemporalGaussian is not null)
+        {
+            temporalGaussianPipelineState = pipelines.TemporalGaussian;
+        }
+        if (pipelines.GpuSensorFusion is not null)
+        {
+            gpuSensorFusionPipelineState = pipelines.GpuSensorFusion;
+        }
         fractalSurfaceSplatRenderPipelineState = pipelines.FractalSurfaceSplatRender;
         fractalTransparentSplatRenderPipelineState = pipelines.FractalTransparentSplatRender;
         fractalSplatPipelineState = pipelines.FractalSplat;
         fractalSdfReservoirPipelineState = pipelines.FractalSdfReservoir;
         fractalPbrReservoirPipelineState = pipelines.FractalPbrReservoir;
         fractalRadiosityReservoirPipelineState = pipelines.FractalRadiosityReservoir;
-        tubeFieldComputePipelineState = pipelines.TubeFieldCompute;
-        tubeFieldRenderPipelineState = pipelines.TubeFieldRender;
+        if (pipelines.TubeFieldCompute is not null)
+        {
+            tubeFieldComputePipelineState = pipelines.TubeFieldCompute;
+        }
+        if (pipelines.TubeFieldRender is not null)
+        {
+            tubeFieldRenderPipelineState = pipelines.TubeFieldRender;
+        }
         fieldReservoirResolvePipelineState = pipelines.FieldReservoirResolve;
         for (var index = 0; index < sdfProxyPipelineStates.Length; index++)
         {
@@ -4376,10 +4615,36 @@ public sealed class D3D12Renderer : IAquariumRenderer
 
     private void DisposePipelineStates()
     {
-        CapturePipelineSetOrNull()?.Dispose();
+        resolvePipelineState?.Dispose();
+        reservoirHistoryUpdatePipelineState?.Dispose();
+        bloomBlurVerticalPipelineState?.Dispose();
+        bloomBlurHorizontalPipelineState?.Dispose();
+        bloomDownsamplePipelineState?.Dispose();
+        bloomPrefilterPipelineState?.Dispose();
+        fieldReservoirResolvePipelineState?.Dispose();
+        foreach (var sdfProxy in sdfProxyPipelineStates)
+        {
+            sdfProxy?.Dispose();
+        }
+        tubeFieldRenderPipelineState?.Dispose();
+        tubeFieldComputePipelineState?.Dispose();
+        fractalRadiosityReservoirPipelineState?.Dispose();
+        fractalPbrReservoirPipelineState?.Dispose();
+        fractalSdfReservoirPipelineState?.Dispose();
+        fractalSplatPipelineState?.Dispose();
+        fractalTransparentSplatRenderPipelineState?.Dispose();
+        fractalSurfaceSplatRenderPipelineState?.Dispose();
+        gpuSensorFusionPipelineState?.Dispose();
+        temporalGaussianPipelineState?.Dispose();
+        splinePipelineState?.Dispose();
+        scenePipelineState?.Dispose();
+        heightFieldBrushPipelineState?.Dispose();
+        heightFieldBasePipelineState?.Dispose();
+
         heightFieldBasePipelineState = null;
         heightFieldBrushPipelineState = null;
         scenePipelineState = null;
+        splinePipelineState = null;
         temporalGaussianPipelineState = null;
         gpuSensorFusionPipelineState = null;
         fractalSurfaceSplatRenderPipelineState = null;
@@ -4390,6 +4655,7 @@ public sealed class D3D12Renderer : IAquariumRenderer
         fractalRadiosityReservoirPipelineState = null;
         tubeFieldComputePipelineState = null;
         tubeFieldRenderPipelineState = null;
+        fieldReservoirResolvePipelineState = null;
         Array.Clear(sdfProxyPipelineStates);
         bloomPrefilterPipelineState = null;
         bloomDownsamplePipelineState = null;
@@ -5419,16 +5685,16 @@ public sealed class D3D12Renderer : IAquariumRenderer
         ID3D12PipelineState HeightFieldBrush,
         ID3D12PipelineState Scene,
         ID3D12PipelineState Spline,
-        ID3D12PipelineState TemporalGaussian,
-        ID3D12PipelineState GpuSensorFusion,
+        ID3D12PipelineState? TemporalGaussian,
+        ID3D12PipelineState? GpuSensorFusion,
         ID3D12PipelineState FractalSurfaceSplatRender,
         ID3D12PipelineState FractalTransparentSplatRender,
         ID3D12PipelineState FractalSplat,
         ID3D12PipelineState FractalSdfReservoir,
         ID3D12PipelineState FractalPbrReservoir,
         ID3D12PipelineState FractalRadiosityReservoir,
-        ID3D12PipelineState TubeFieldCompute,
-        ID3D12PipelineState TubeFieldRender,
+        ID3D12PipelineState? TubeFieldCompute,
+        ID3D12PipelineState? TubeFieldRender,
         ID3D12PipelineState FieldReservoirResolve,
         IReadOnlyList<ID3D12PipelineState> SdfProxies,
         ID3D12PipelineState BloomPrefilter,
@@ -5448,15 +5714,15 @@ public sealed class D3D12Renderer : IAquariumRenderer
             BloomPrefilter.Dispose();
             FieldReservoirResolve.Dispose();
             FractalRadiosityReservoir.Dispose();
-            TubeFieldRender.Dispose();
-            TubeFieldCompute.Dispose();
+            TubeFieldRender?.Dispose();
+            TubeFieldCompute?.Dispose();
             FractalPbrReservoir.Dispose();
             FractalSdfReservoir.Dispose();
             FractalSplat.Dispose();
             FractalTransparentSplatRender.Dispose();
             FractalSurfaceSplatRender.Dispose();
-            GpuSensorFusion.Dispose();
-            TemporalGaussian.Dispose();
+            GpuSensorFusion?.Dispose();
+            TemporalGaussian?.Dispose();
             Spline.Dispose();
             foreach (var sdfProxy in SdfProxies)
             {

@@ -7,7 +7,7 @@ clients. It owns the window, D3D12 renderer, input loop, live-reload boundary,
 audio host, debug chrome, render contracts, and reusable field/fractal machinery.
 
 Client-specific meaning belongs to client repos. Epiphany Aquarium lives at
-`E:\Projects\Aquarium-Engine`.
+`..\Aquarium`.
 
 ## Operating Doctrine
 

@@ -18,11 +18,8 @@ $liveProjectPath = if ([System.IO.Path]::IsPathRooted($ClientProject)) { $Client
 $liveProjectPath = (Resolve-Path $liveProjectPath).Path
 $liveAssemblyName = [System.IO.Path]::GetFileNameWithoutExtension($liveProjectPath)
 $devRoot = Join-Path $repoRoot "artifacts\dev-reload"
-# Everything the host may load as client code lives under $assemblyRoot (slots here, live-slots from dev-watch);
-# it is the host's trusted root, so state, cache and logs in $devRoot are not part of it.
-$assemblyRoot = Join-Path $devRoot "assemblies"
-$slotRoot = Join-Path $assemblyRoot "slots"
-$liveSlotRoot = Join-Path $assemblyRoot "live-slots"
+$slotRoot = Join-Path $devRoot "slots"
+$liveSlotRoot = Join-Path $devRoot "live-slots"
 $visibleStatePath = Join-Path $devRoot "state.clixml"
 $headlessStatePath = Join-Path $devRoot "headless-state.clixml"
 $statePath = if ($Headless) { $headlessStatePath } else { $visibleStatePath }
@@ -83,7 +80,6 @@ function Remove-OldSlots {
         return
     }
 
-    # Both roots hold client code the host may load; dev-watch adds a live slot per change and never prunes.
     $slots = foreach ($root in @($slotRoot, $liveSlotRoot)) {
         Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTimeUtc -Descending |
@@ -202,8 +198,7 @@ function Start-AquariumProcess {
         "--cache", $cultCachePath,
         "--shader-source", (Join-Path $SlotPath "Render\Shaders\D3D12HeightField.hlsl"),
         "--client-assembly", $LiveAssemblyPath,
-        "--client-reload-pointer", $liveReloadPointerPath,
-        "--client-trusted-root", $assemblyRoot
+        "--client-reload-pointer", $liveReloadPointerPath
     )
     if ($RunHeadless) {
         $arguments += "--headless"
@@ -249,13 +244,6 @@ function Reopen-VisibleProcess {
         $liveAssemblyPath = [string]$state.liveAssembly
     }
 
-    # Stale state fails here, in words, instead of as a refused load inside the host.
-    $assemblyRootPrefix = [System.IO.Path]::GetFullPath($assemblyRoot).TrimEnd('\') + '\'
-    foreach ($recorded in @($slotPath, $liveAssemblyPath)) {
-        if (-not [System.IO.Path]::GetFullPath($recorded).StartsWith($assemblyRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Visible dev-reload state names '$recorded', outside the assemblies root '$assemblyRoot' (state from before the trusted-root layout, or the root moved). Run dev-reload without -Reopen to rebuild."
-        }
-    }
     if (-not (Test-Path -LiteralPath $liveAssemblyPath)) {
         throw "Visible dev-reload state names '$liveAssemblyPath', which no longer exists (pruned slot). Run dev-reload without -Reopen to rebuild."
     }

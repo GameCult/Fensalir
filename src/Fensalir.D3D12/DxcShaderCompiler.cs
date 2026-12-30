@@ -1,15 +1,17 @@
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using Vortice.Dxc;
 
 namespace Fensalir.D3D12;
 
 /// <summary>
 /// Single shader compilation seam (Ruling 2A):
-/// loads precompiled .cso DXIL if present and newer than the source .hlsl,
+/// loads precompiled .cso DXIL if no defines are passed and the .cso is up-to-date
+/// relative to the source .hlsl and all recursively included local files,
 /// otherwise compiles HLSL to SM 6.6 DXIL at runtime via DXC (Vortice.Dxc).
 /// Fails loudly with full compiler diagnostics on error.
 /// </summary>
-public sealed class DxcShaderCompiler
+public sealed partial class DxcShaderCompiler
 {
     public const string DefaultComputeProfile = "cs_6_6";
     public const string DefaultVertexProfile = "vs_6_6";
@@ -26,12 +28,17 @@ public sealed class DxcShaderCompiler
         ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
         ArgumentException.ThrowIfNullOrWhiteSpace(profile);
 
+        var hasDefines = defines is not null && defines.Any(d => !string.IsNullOrWhiteSpace(d));
         var resolvedCso = csoPath ?? Path.ChangeExtension(hlslPath, ".cso");
-        if (File.Exists(resolvedCso))
+        if (!hasDefines && File.Exists(resolvedCso))
         {
-            var csoFresh = !File.Exists(hlslPath) ||
-                           File.GetLastWriteTimeUtc(resolvedCso) >= File.GetLastWriteTimeUtc(hlslPath);
-            if (csoFresh)
+            if (!File.Exists(hlslPath))
+            {
+                return File.ReadAllBytes(resolvedCso);
+            }
+
+            var csoTime = File.GetLastWriteTimeUtc(resolvedCso);
+            if (IsCsoFresh(hlslPath, csoTime))
             {
                 return File.ReadAllBytes(resolvedCso);
             }
@@ -46,6 +53,52 @@ public sealed class DxcShaderCompiler
         var includeDir = Path.GetDirectoryName(Path.GetFullPath(hlslPath));
         return CompileSource(source, hlslPath, entryPoint, profile, includeDir, defines);
     }
+
+    private static bool IsCsoFresh(string hlslPath, DateTime csoTimeUtc)
+    {
+        var visited = new HashSet<string>(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        return AreSourcesOlderOrEqual(Path.GetFullPath(hlslPath), csoTimeUtc, visited);
+    }
+
+    private static bool AreSourcesOlderOrEqual(string filePath, DateTime csoTimeUtc, HashSet<string> visited)
+    {
+        if (!visited.Add(filePath))
+        {
+            return true;
+        }
+
+        if (!File.Exists(filePath))
+        {
+            return false;
+        }
+
+        if (File.GetLastWriteTimeUtc(filePath) > csoTimeUtc)
+        {
+            return false;
+        }
+
+        var dir = Path.GetDirectoryName(filePath);
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            return true;
+        }
+
+        foreach (var match in LocalIncludeRegex().Matches(File.ReadAllText(filePath)).Cast<Match>())
+        {
+            var includeRelative = match.Groups[1].Value;
+            var includePath = Path.GetFullPath(Path.Combine(dir, includeRelative));
+            if (!AreSourcesOlderOrEqual(includePath, csoTimeUtc, visited))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [GeneratedRegex(@"^\s*#\s*include\s*""([^""]+)""", RegexOptions.Multiline)]
+    private static partial Regex LocalIncludeRegex();
 
     public ReadOnlyMemory<byte> CompileSource(
         string hlslSource,

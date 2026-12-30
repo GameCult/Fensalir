@@ -69,6 +69,14 @@ public sealed class FrameRing : IDisposable
             frameEvent.WaitOne();
         }
 
+        if (slot.ComputeFence is not null &&
+            slot.ComputeFenceValue != 0 &&
+            slot.ComputeFence.CompletedValue < slot.ComputeFenceValue)
+        {
+            slot.ComputeFence.SetEventOnCompletion(slot.ComputeFenceValue, frameEvent);
+            frameEvent.WaitOne();
+        }
+
         slot.DirectAllocator.Reset();
         slot.ComputeAllocator.Reset();
         slot.Upload.Reset();
@@ -124,6 +132,16 @@ public sealed class FrameRing : IDisposable
         public D3D12UploadRing Upload { get; } = upload;
 
         public ulong FenceValue { get; internal set; }
+
+        public ulong ComputeFenceValue { get; internal set; }
+
+        internal ID3D12Fence? ComputeFence { get; set; }
+
+        public void RecordComputeSubmission(ID3D12Fence computeFence, ulong fenceValue)
+        {
+            ComputeFence = computeFence;
+            ComputeFenceValue = fenceValue;
+        }
 
         public void Dispose()
         {

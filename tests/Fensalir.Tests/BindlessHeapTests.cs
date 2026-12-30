@@ -5,6 +5,7 @@ using Vortice.DXGI;
 
 namespace Fensalir.Tests;
 
+[Collection("D3D12Gpu")]
 public sealed class BindlessHeapTests
 {
     [Fact]
@@ -61,5 +62,34 @@ public sealed class BindlessHeapTests
 
         Assert.Equal(0, heap.LiveResourceCount);
         Assert.Equal(0, heap.LiveSamplerCount);
+    }
+
+    [Fact]
+    public void DoubleFreeAndUnallocatedFreeThrow()
+    {
+        using var device = FensalirDevice.CreateHeadless(16, 16, enableDebugLayer: false);
+        using var heap = new BindlessHeap(device.Device);
+
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 8, 8, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+
+        var srv = heap.AllocateSrv(tex);
+        var smp = heap.AllocateSampler(SamplerDescription.LinearClamp);
+        heap.Free(srv);
+        heap.Free(smp);
+
+        // Double-free rejected.
+        Assert.Throws<InvalidOperationException>(() => heap.Free(srv));
+        Assert.Throws<InvalidOperationException>(() => heap.Free(smp));
+
+        // Fabricated in-bounds unallocated index rejected.
+        Assert.Throws<InvalidOperationException>(() => heap.Free(new BindlessSrv(42)));
+        Assert.Throws<InvalidOperationException>(() => heap.Free(new BindlessSampler(42)));
+
+        // Out-of-bounds index rejected.
+        Assert.Throws<ArgumentOutOfRangeException>(() => heap.Free(new BindlessSrv(BindlessHeap.MaxResourceDescriptors)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => heap.Free(new BindlessSampler(BindlessHeap.MaxSamplerDescriptors)));
     }
 }

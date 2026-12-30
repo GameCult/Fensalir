@@ -17,12 +17,13 @@ namespace Fensalir.D3D12;
 /// </summary>
 public sealed unsafe class AsyncComputeProofRunner
 {
-    public static void CaptureProofPng(
+    public static byte[] CaptureProofPng(
         string outputPngPath,
         uint width = 256,
         uint height = 256,
         float timeSeconds = 0.0f,
         bool enableDebugLayer = true,
+        bool enableGpuBasedValidation = false,
         Action<IReadOnlyList<string>>? onValidationErrors = null)
     {
         var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
@@ -35,7 +36,7 @@ public sealed unsafe class AsyncComputeProofRunner
         var psBytecode = compiler.LoadOrCompile(
             Path.Combine(shaderDir, "ProofPresent.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
 
-        using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer);
+        using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer, enableGpuBasedValidation);
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
         using var asyncCompute = new AsyncComputeQueue(
@@ -89,14 +90,17 @@ public sealed unsafe class AsyncComputeProofRunner
         var slot = frameRing.BeginFrame();
 
         // 1. Async Compute dispatch on ComputeQueue (SM 6.6 ResourceDescriptorHeap + root constants only)
-        var computeToken = asyncCompute.Submit(slot.ComputeAllocator, bindless, cmd =>
+        // Explicit cross-queue barriers: Common -> UnorderedAccess before Dispatch, UnorderedAccess -> Common after.
+        var computeToken = asyncCompute.Submit(slot, bindless, cmd =>
         {
+            intermediate.Transition(cmd, ResourceStates.UnorderedAccess);
             cmd.SetPipelineState(computePso);
             var constants = new ProofComputeConstants(uav.Index, width, height, timeSeconds);
             cmd.SetComputeRoot32BitConstants(0, 4, &constants, 0);
             var groupsX = (width + 7u) / 8u;
             var groupsY = (height + 7u) / 8u;
             cmd.Dispatch(groupsX, groupsY, 1);
+            intermediate.Transition(cmd, ResourceStates.Common);
         });
 
         // 2. GPU-side cross-queue ordering (DirectQueue waits for ComputeQueue fence, zero CPU stall)
@@ -145,6 +149,8 @@ public sealed unsafe class AsyncComputeProofRunner
         {
             onValidationErrors(device.DrainValidationErrors());
         }
+
+        return bgra;
     }
 
     private readonly struct ProofComputeConstants(uint outUav, uint width, uint height, float timeSeconds)

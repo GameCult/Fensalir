@@ -36,6 +36,24 @@ public sealed class AsyncComputeQueue : IDisposable
 
     public ulong CompletedFenceValue => computeToDirectFence.CompletedValue;
 
+    public ID3D12Fence Fence => computeToDirectFence;
+
+    /// <summary>
+    /// Records compute work on CommandListType.Compute using the given <see cref="FrameRing.FrameSlot"/>,
+    /// executes it on ComputeQueue, signals computeToDirectFence, records the compute fence value on the slot
+    /// so <see cref="FrameRing.BeginFrame"/> cannot reset an in-flight compute allocator, and returns a typed <see cref="ComputeToken"/>.
+    /// </summary>
+    public ComputeToken Submit(
+        FrameRing.FrameSlot slot,
+        BindlessHeap bindlessHeap,
+        Action<ID3D12GraphicsCommandList> record)
+    {
+        ArgumentNullException.ThrowIfNull(slot);
+        var token = Submit(slot.ComputeAllocator, bindlessHeap, record);
+        slot.RecordComputeSubmission(computeToDirectFence, token.FenceValue);
+        return token;
+    }
+
     /// <summary>
     /// Records compute work on CommandListType.Compute, executes it on ComputeQueue,
     /// signals computeToDirectFence, and returns a typed <see cref="ComputeToken"/>.

@@ -25,6 +25,8 @@ public sealed class BindlessHeap : IDisposable
 
     private readonly Stack<uint> freeResources = new();
     private readonly Stack<uint> freeSamplers = new();
+    private readonly bool[] liveResources = new bool[MaxResourceDescriptors];
+    private readonly bool[] liveSamplers = new bool[MaxSamplerDescriptors];
     private readonly object sync = new();
     private uint nextResourceIndex;
     private uint nextSamplerIndex;
@@ -141,18 +143,24 @@ public sealed class BindlessHeap : IDisposable
     {
         lock (sync)
         {
+            uint slot;
             if (freeResources.TryPop(out var recycled))
             {
-                return recycled;
+                slot = recycled;
             }
-
-            if (nextResourceIndex >= MaxResourceDescriptors)
+            else
             {
-                throw new InvalidOperationException(
-                    $"Bindless resource heap exhausted ({MaxResourceDescriptors} descriptors).");
+                if (nextResourceIndex >= MaxResourceDescriptors)
+                {
+                    throw new InvalidOperationException(
+                        $"Bindless resource heap exhausted ({MaxResourceDescriptors} descriptors).");
+                }
+
+                slot = nextResourceIndex++;
             }
 
-            return nextResourceIndex++;
+            liveResources[slot] = true;
+            return slot;
         }
     }
 
@@ -160,11 +168,18 @@ public sealed class BindlessHeap : IDisposable
     {
         if (index >= MaxResourceDescriptors)
         {
-            throw new ArgumentOutOfRangeException(nameof(index), index, "Descriptor index out of bounds.");
+            throw new ArgumentOutOfRangeException(nameof(index), index, "Resource descriptor index out of bounds.");
         }
 
         lock (sync)
         {
+            if (index >= nextResourceIndex || !liveResources[index])
+            {
+                throw new InvalidOperationException(
+                    $"Cannot free resource descriptor slot {index}: slot is not currently allocated.");
+            }
+
+            liveResources[index] = false;
             freeResources.Push(index);
         }
     }
@@ -173,18 +188,24 @@ public sealed class BindlessHeap : IDisposable
     {
         lock (sync)
         {
+            uint slot;
             if (freeSamplers.TryPop(out var recycled))
             {
-                return recycled;
+                slot = recycled;
             }
-
-            if (nextSamplerIndex >= MaxSamplerDescriptors)
+            else
             {
-                throw new InvalidOperationException(
-                    $"Bindless sampler heap exhausted ({MaxSamplerDescriptors} descriptors).");
+                if (nextSamplerIndex >= MaxSamplerDescriptors)
+                {
+                    throw new InvalidOperationException(
+                        $"Bindless sampler heap exhausted ({MaxSamplerDescriptors} descriptors).");
+                }
+
+                slot = nextSamplerIndex++;
             }
 
-            return nextSamplerIndex++;
+            liveSamplers[slot] = true;
+            return slot;
         }
     }
 
@@ -192,11 +213,18 @@ public sealed class BindlessHeap : IDisposable
     {
         if (index >= MaxSamplerDescriptors)
         {
-            throw new ArgumentOutOfRangeException(nameof(index), index, "Sampler index out of bounds.");
+            throw new ArgumentOutOfRangeException(nameof(index), index, "Sampler descriptor index out of bounds.");
         }
 
         lock (sync)
         {
+            if (index >= nextSamplerIndex || !liveSamplers[index])
+            {
+                throw new InvalidOperationException(
+                    $"Cannot free sampler descriptor slot {index}: slot is not currently allocated.");
+            }
+
+            liveSamplers[index] = false;
             freeSamplers.Push(index);
         }
     }

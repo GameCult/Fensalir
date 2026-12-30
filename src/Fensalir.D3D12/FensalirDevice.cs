@@ -16,6 +16,8 @@ public sealed unsafe class FensalirDevice : IDisposable
     public const int SwapChainBufferCount = 3;
     public const Format BackBufferFormat = Format.B8G8R8A8_UNorm;
 
+    private static readonly object DeviceCreationLock = new();
+
     private readonly IDXGIFactory4? factory;
     private readonly IDXGISwapChain3? swapChain;
     private readonly ID3D12InfoQueue? infoQueue;
@@ -38,6 +40,7 @@ public sealed unsafe class FensalirDevice : IDisposable
         ShaderModel highestShaderModel,
         string adapterDescription,
         bool debugLayerEnabled,
+        bool gpuBasedValidationEnabled,
         ID3D12InfoQueue? infoQueue,
         IDXGIFactory4? factory,
         IDXGISwapChain3? swapChain,
@@ -50,6 +53,7 @@ public sealed unsafe class FensalirDevice : IDisposable
         HighestShaderModel = highestShaderModel;
         AdapterDescription = adapterDescription;
         DebugLayerEnabled = debugLayerEnabled;
+        GpuBasedValidationEnabled = gpuBasedValidationEnabled;
         this.infoQueue = infoQueue;
         this.factory = factory;
         this.swapChain = swapChain;
@@ -89,6 +93,8 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     public bool DebugLayerEnabled { get; }
 
+    public bool GpuBasedValidationEnabled { get; }
+
     public bool IsHeadless { get; }
 
     public uint Width { get; private set; }
@@ -97,22 +103,50 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     public int CurrentBackBufferIndex => swapChain is null ? 0 : (int)swapChain.CurrentBackBufferIndex;
 
-    public static FensalirDevice CreateHeadless(uint width, uint height, bool enableDebugLayer = false) =>
-        CreateInternal(IntPtr.Zero, width, height, enableDebugLayer);
+    public static FensalirDevice CreateHeadless(
+        uint width,
+        uint height,
+        bool enableDebugLayer = false,
+        bool enableGpuBasedValidation = false) =>
+        CreateInternal(IntPtr.Zero, width, height, enableDebugLayer, enableGpuBasedValidation);
 
-    public static FensalirDevice CreateWindowed(IntPtr hwnd, uint width, uint height, bool enableDebugLayer = false)
+    public static FensalirDevice CreateWindowed(
+        IntPtr hwnd,
+        uint width,
+        uint height,
+        bool enableDebugLayer = false,
+        bool enableGpuBasedValidation = false)
     {
         if (hwnd == IntPtr.Zero)
         {
             throw new ArgumentException("Window handle cannot be zero for windowed mode.", nameof(hwnd));
         }
 
-        return CreateInternal(hwnd, width, height, enableDebugLayer);
+        return CreateInternal(hwnd, width, height, enableDebugLayer, enableGpuBasedValidation);
     }
 
-    private static FensalirDevice CreateInternal(IntPtr hwnd, uint width, uint height, bool enableDebugLayer)
+    private static FensalirDevice CreateInternal(
+        IntPtr hwnd,
+        uint width,
+        uint height,
+        bool enableDebugLayer,
+        bool enableGpuBasedValidation)
+    {
+        lock (DeviceCreationLock)
+        {
+            return CreateInternalLocked(hwnd, width, height, enableDebugLayer, enableGpuBasedValidation);
+        }
+    }
+
+    private static FensalirDevice CreateInternalLocked(
+        IntPtr hwnd,
+        uint width,
+        uint height,
+        bool enableDebugLayer,
+        bool enableGpuBasedValidation)
     {
         var debugEnabled = false;
+        var gbvEnabled = false;
         if (enableDebugLayer)
         {
             if (D3D12GetDebugInterface(out ID3D12Debug? debug).Success && debug is not null)
@@ -121,6 +155,13 @@ public sealed unsafe class FensalirDevice : IDisposable
                 {
                     debug.EnableDebugLayer();
                     debugEnabled = true;
+
+                    using var debug1 = debug.QueryInterfaceOrNull<ID3D12Debug1>();
+                    if (debug1 is not null)
+                    {
+                        debug1.SetEnableGPUBasedValidation(enableGpuBasedValidation);
+                        gbvEnabled = enableGpuBasedValidation;
+                    }
                 }
             }
         }
@@ -131,7 +172,6 @@ public sealed unsafe class FensalirDevice : IDisposable
             throw new InvalidOperationException("Failed to create IDXGIFactory4.");
         }
 
-        IDXGIAdapter1? chosenAdapter = null;
         ID3D12Device? device = null;
         var adapterDescription = "Unknown";
 
@@ -171,7 +211,6 @@ public sealed unsafe class FensalirDevice : IDisposable
             }
         }
 
-        _ = chosenAdapter;
         if (device is null)
         {
             throw new NotSupportedException("No D3D12 adapter supporting FeatureLevel 12.0 was found.");
@@ -179,13 +218,14 @@ public sealed unsafe class FensalirDevice : IDisposable
 
         // Enforce Shader Model 6.6 minimum (required for ResourceDescriptorHeap / SamplerDescriptorHeap).
         var smData = new FeatureDataShaderModel { HighestShaderModel = ShaderModel.Model6_6 };
-        device.CheckFeatureSupport(Vortice.Direct3D12.Feature.ShaderModel, ref smData);
-        if (smData.HighestShaderModel < ShaderModel.Model6_6)
+        var smSupported = device.CheckFeatureSupport(Vortice.Direct3D12.Feature.ShaderModel, ref smData);
+        if (!smSupported || smData.HighestShaderModel < ShaderModel.Model6_6)
         {
             var found = smData.HighestShaderModel;
             device.Dispose();
             throw new NotSupportedException(
-                $"Fensalir v2 requires Shader Model 6.6+ for bindless descriptor heaps. Adapter '{adapterDescription}' reports {found}.");
+                $"Fensalir v2 requires Shader Model 6.6+ for bindless descriptor heaps. " +
+                $"Adapter '{adapterDescription}' CheckFeatureSupport={smSupported}, HighestShaderModel={found}.");
         }
 
         ID3D12InfoQueue? infoQueue = null;
@@ -232,6 +272,7 @@ public sealed unsafe class FensalirDevice : IDisposable
             smData.HighestShaderModel,
             adapterDescription,
             debugEnabled,
+            gbvEnabled,
             infoQueue,
             retainedFactory,
             swapChain,

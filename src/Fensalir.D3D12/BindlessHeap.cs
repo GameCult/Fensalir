@@ -1,0 +1,236 @@
+using Fensalir.Contracts;
+using Vortice.Direct3D12;
+using static Vortice.Direct3D12.D3D12;
+
+namespace Fensalir.D3D12;
+
+/// <summary>
+/// Single shader-visible CBV_SRV_UAV descriptor heap (65,536 slots),
+/// single shader-visible Sampler heap (256 slots),
+/// and single Root Signature v1.1 with 32-bit root constants ONLY (zero descriptor tables).
+/// </summary>
+public sealed class BindlessHeap : IDisposable
+{
+    public const uint MaxResourceDescriptors = 65_536;
+    public const uint MaxSamplerDescriptors = 256;
+    public const uint RootConstantCount = 32;
+
+    private readonly ID3D12Device device;
+    private readonly ID3D12DescriptorHeap resourceHeap;
+    private readonly ID3D12DescriptorHeap samplerHeap;
+    private readonly uint resourceIncrementSize;
+    private readonly uint samplerIncrementSize;
+    private readonly CpuDescriptorHandle resourceCpuStart;
+    private readonly CpuDescriptorHandle samplerCpuStart;
+
+    private readonly Stack<uint> freeResources = new();
+    private readonly Stack<uint> freeSamplers = new();
+    private readonly object sync = new();
+    private uint nextResourceIndex;
+    private uint nextSamplerIndex;
+
+    public BindlessHeap(ID3D12Device device)
+    {
+        this.device = device ?? throw new ArgumentNullException(nameof(device));
+
+        resourceHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
+            DescriptorHeapType.ConstantBufferViewShaderResourceViewUnorderedAccessView,
+            MaxResourceDescriptors,
+            DescriptorHeapFlags.ShaderVisible));
+        resourceHeap.Name = "Fensalir.BindlessResourceHeap";
+        resourceIncrementSize = device.GetDescriptorHandleIncrementSize(
+            DescriptorHeapType.ConstantBufferViewShaderResourceViewUnorderedAccessView);
+        resourceCpuStart = resourceHeap.GetCPUDescriptorHandleForHeapStart();
+
+        samplerHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
+            DescriptorHeapType.Sampler,
+            MaxSamplerDescriptors,
+            DescriptorHeapFlags.ShaderVisible));
+        samplerHeap.Name = "Fensalir.BindlessSamplerHeap";
+        samplerIncrementSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.Sampler);
+        samplerCpuStart = samplerHeap.GetCPUDescriptorHandleForHeapStart();
+
+        RootSignature = CreateBindlessRootSignature(device);
+    }
+
+    public ID3D12DescriptorHeap ResourceHeap => resourceHeap;
+
+    public ID3D12DescriptorHeap SamplerHeap => samplerHeap;
+
+    public ID3D12RootSignature RootSignature { get; }
+
+    public int LiveResourceCount
+    {
+        get
+        {
+            lock (sync)
+            {
+                return (int)nextResourceIndex - freeResources.Count;
+            }
+        }
+    }
+
+    public int LiveSamplerCount
+    {
+        get
+        {
+            lock (sync)
+            {
+                return (int)nextSamplerIndex - freeSamplers.Count;
+            }
+        }
+    }
+
+    public BindlessSrv AllocateSrv(ID3D12Resource resource, ShaderResourceViewDescription? desc = null)
+    {
+        var index = RentResourceSlot();
+        device.CreateShaderResourceView(resource, desc, GetResourceCpuHandle(index));
+        return new BindlessSrv(index);
+    }
+
+    public BindlessUav AllocateUav(ID3D12Resource resource, ID3D12Resource? counterResource = null, UnorderedAccessViewDescription? desc = null)
+    {
+        var index = RentResourceSlot();
+        device.CreateUnorderedAccessView(resource, counterResource, desc, GetResourceCpuHandle(index));
+        return new BindlessUav(index);
+    }
+
+    public BindlessSampler AllocateSampler(SamplerDescription desc)
+    {
+        var index = RentSamplerSlot();
+        device.CreateSampler(ref desc, GetSamplerCpuHandle(index));
+        return new BindlessSampler(index);
+    }
+
+    public void Free(BindlessSrv srv)
+    {
+        if (!srv.IsValid)
+        {
+            return;
+        }
+
+        ReleaseResourceSlot(srv.Index);
+    }
+
+    public void Free(BindlessUav uav)
+    {
+        if (!uav.IsValid)
+        {
+            return;
+        }
+
+        ReleaseResourceSlot(uav.Index);
+    }
+
+    public void Free(BindlessSampler sampler)
+    {
+        if (!sampler.IsValid)
+        {
+            return;
+        }
+
+        ReleaseSamplerSlot(sampler.Index);
+    }
+
+    public void Bind(ID3D12GraphicsCommandList commandList)
+    {
+        commandList.SetDescriptorHeaps(2, [resourceHeap, samplerHeap]);
+    }
+
+    private uint RentResourceSlot()
+    {
+        lock (sync)
+        {
+            if (freeResources.TryPop(out var recycled))
+            {
+                return recycled;
+            }
+
+            if (nextResourceIndex >= MaxResourceDescriptors)
+            {
+                throw new InvalidOperationException(
+                    $"Bindless resource heap exhausted ({MaxResourceDescriptors} descriptors).");
+            }
+
+            return nextResourceIndex++;
+        }
+    }
+
+    private void ReleaseResourceSlot(uint index)
+    {
+        if (index >= MaxResourceDescriptors)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, "Descriptor index out of bounds.");
+        }
+
+        lock (sync)
+        {
+            freeResources.Push(index);
+        }
+    }
+
+    private uint RentSamplerSlot()
+    {
+        lock (sync)
+        {
+            if (freeSamplers.TryPop(out var recycled))
+            {
+                return recycled;
+            }
+
+            if (nextSamplerIndex >= MaxSamplerDescriptors)
+            {
+                throw new InvalidOperationException(
+                    $"Bindless sampler heap exhausted ({MaxSamplerDescriptors} descriptors).");
+            }
+
+            return nextSamplerIndex++;
+        }
+    }
+
+    private void ReleaseSamplerSlot(uint index)
+    {
+        if (index >= MaxSamplerDescriptors)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, "Sampler index out of bounds.");
+        }
+
+        lock (sync)
+        {
+            freeSamplers.Push(index);
+        }
+    }
+
+    private CpuDescriptorHandle GetResourceCpuHandle(uint index) =>
+        resourceCpuStart + (int)(index * resourceIncrementSize);
+
+    private CpuDescriptorHandle GetSamplerCpuHandle(uint index) =>
+        samplerCpuStart + (int)(index * samplerIncrementSize);
+
+    private static ID3D12RootSignature CreateBindlessRootSignature(ID3D12Device device)
+    {
+        // One root parameter: 32 x 32-bit root constants at register(b0, space0).
+        // Zero descriptor tables — shaders index ResourceDescriptorHeap[] / SamplerDescriptorHeap[] directly.
+        var parameters = new[]
+        {
+            new RootParameter1(new RootConstants(shaderRegister: 0, registerSpace: 0, num32BitValues: RootConstantCount), ShaderVisibility.All),
+        };
+
+        var flags = RootSignatureFlags.ConstantBufferViewShaderResourceViewUnorderedAccessViewHeapDirectlyIndexed |
+                    RootSignatureFlags.SamplerHeapDirectlyIndexed;
+
+        var versionedDesc = new VersionedRootSignatureDescription(
+            new RootSignatureDescription1(flags, parameters, []));
+
+        var rootSignature = device.CreateRootSignature(0, versionedDesc);
+        rootSignature.Name = "Fensalir.BindlessRootSignatureV1_1";
+        return rootSignature;
+    }
+
+    public void Dispose()
+    {
+        RootSignature.Dispose();
+        samplerHeap.Dispose();
+        resourceHeap.Dispose();
+    }
+}

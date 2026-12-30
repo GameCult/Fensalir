@@ -1,0 +1,114 @@
+using System.Diagnostics;
+using Fensalir.Contracts;
+using Fensalir.Contracts.Input;
+using Fensalir.D3D12;
+using Fensalir.Host.Platform;
+using Fensalir.Host.Runtime;
+
+namespace Fensalir.Host;
+
+public static class FensalirHost
+{
+    public static int Main(string[] args) => Run(args);
+
+    public static int Run(string[] args)
+    {
+        var headless = false;
+        string? capturePath = null;
+        string? clientAssembly = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_ASSEMBLY");
+        string? reloadPointer = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_RELOAD_POINTER");
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--headless":
+                    headless = true;
+                    break;
+                case "--capture" when i + 1 < args.Length:
+                    capturePath = args[++i];
+                    break;
+                case "--client-assembly" when i + 1 < args.Length:
+                    clientAssembly = args[++i];
+                    break;
+                case "--reload-pointer" when i + 1 < args.Length:
+                    reloadPointer = args[++i];
+                    break;
+            }
+        }
+
+        if (headless && !string.IsNullOrWhiteSpace(capturePath))
+        {
+            try
+            {
+                IReadOnlyList<string> validationErrors = [];
+                AsyncComputeProofRunner.CaptureProofPng(
+                    capturePath,
+                    width: 512,
+                    height: 512,
+                    timeSeconds: 0.0f,
+                    enableDebugLayer: true,
+                    onValidationErrors: errors => validationErrors = errors);
+                if (validationErrors.Count > 0)
+                {
+                    foreach (var err in validationErrors)
+                    {
+                        Console.Error.WriteLine($"D3D12 validation error: {err}");
+                    }
+
+                    return 2;
+                }
+
+                Console.WriteLine($"Captured SM 6.6 bindless proof frame: {Path.GetFullPath(capturePath)}");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Headless capture failed ({ex.GetType().Name}): {ex.Message}");
+                return 1;
+            }
+        }
+
+        var options = new FensalirRuntimeOptions(headless, capturePath);
+        using var loader = new ClientRuntimeLoader(options, clientAssembly, reloadPointer);
+        try
+        {
+            loader.Load();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Client runtime failed to start ({ex.GetType().Name}): {ex.Message}");
+            return 1;
+        }
+
+        if (headless)
+        {
+            loader.Update(1.0f / 60.0f, new InputState());
+            return 0;
+        }
+
+        var input = new InputState();
+        using var window = Win32Window.Create("Fensalir v2", 1280, 720, input);
+        using var device = FensalirDevice.CreateWindowed(window.Handle, 1280, 720, enableDebugLayer: false);
+        using var frameRing = new FrameRing(device.Device);
+        var clock = Stopwatch.StartNew();
+        var lastSeconds = clock.Elapsed.TotalSeconds;
+
+        while (window.PumpMessages())
+        {
+            var now = clock.Elapsed.TotalSeconds;
+            var dt = (float)Math.Max(0.0, now - lastSeconds);
+            lastSeconds = now;
+
+            loader.Update(dt, input);
+            input.BeginFrame();
+            var slot = frameRing.BeginFrame();
+            _ = slot;
+            device.Present(1);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        device.WaitForIdle();
+        return 0;
+    }
+}

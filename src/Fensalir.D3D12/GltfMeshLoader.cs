@@ -29,7 +29,11 @@ public struct PbrMaterialGpu
     public uint NormalSrv;
     public uint EmissiveSrv;
     public uint DoubleSided;
+    public uint AlphaMode;
+    public float AlphaCutoff;
     public uint Pad0;
+    public uint Pad1;
+    public uint Pad2;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -47,7 +51,9 @@ public readonly record struct PbrSubMesh(
     uint FirstIndex,
     uint IndexCount,
     uint MaterialIndex,
-    Matrix4x4 LocalTransform);
+    Matrix4x4 LocalTransform,
+    bool DoubleSided = false,
+    uint AlphaMode = 0);
 
 /// <summary>
 /// GPU-resident glTF 2.0 PBR mesh loaded via SharpGLTF.Core + StbImageSharp.
@@ -137,7 +143,8 @@ public sealed unsafe class GltfMeshLoader
         var subMeshes = new List<PbrSubMesh>();
         var materialGpus = new List<PbrMaterialGpu>();
         var materialIndexMap = new Dictionary<Material, uint>();
-        var textureSrvMap = new Dictionary<Image, uint>();
+        var materialFlagsMap = new Dictionary<uint, (bool DoubleSided, uint AlphaMode)>();
+        var textureSrvMap = new Dictionary<(Image Image, bool IsSrgb), uint>();
 
         var resources = new List<ID3D12Resource>();
         var uploadResources = new List<ID3D12Resource>();
@@ -175,18 +182,27 @@ public sealed unsafe class GltfMeshLoader
                 NormalSrv = InvalidBindless,
                 EmissiveSrv = InvalidBindless,
                 DoubleSided = 0,
+                AlphaMode = 0,
+                AlphaCutoff = 0.5f,
             };
 
             if (mat is not null)
             {
                 gpu.DoubleSided = mat.DoubleSided ? 1u : 0u;
+                gpu.AlphaMode = mat.Alpha switch
+                {
+                    SharpGLTF.Schema2.AlphaMode.MASK => 1u,
+                    SharpGLTF.Schema2.AlphaMode.BLEND => 2u,
+                    _ => 0u,
+                };
+                gpu.AlphaCutoff = mat.AlphaCutoff;
                 var baseChannel = mat.FindChannel("BaseColor");
                 if (baseChannel is not null)
                 {
                     gpu.BaseColorFactor = baseChannel.Value.Color;
                     if (baseChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.BaseColorSrv = GetOrUploadImage(baseChannel.Value.Texture.PrimaryImage);
+                        gpu.BaseColorSrv = GetOrUploadImage(baseChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
                     }
                 }
 
@@ -199,7 +215,7 @@ public sealed unsafe class GltfMeshLoader
                     gpu.RoughnessFactor = roughness;
                     if (mrChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.MetallicRoughnessSrv = GetOrUploadImage(mrChannel.Value.Texture.PrimaryImage);
+                        gpu.MetallicRoughnessSrv = GetOrUploadImage(mrChannel.Value.Texture.PrimaryImage, isSrgb: false, isNormalMap: false);
                     }
                 }
 
@@ -209,7 +225,7 @@ public sealed unsafe class GltfMeshLoader
                     gpu.NormalScale = normalChannel.Value.GetFactor("NormalScale");
                     if (normalChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.NormalSrv = GetOrUploadImage(normalChannel.Value.Texture.PrimaryImage);
+                        gpu.NormalSrv = GetOrUploadImage(normalChannel.Value.Texture.PrimaryImage, isSrgb: false, isNormalMap: true);
                     }
                 }
 
@@ -222,13 +238,14 @@ public sealed unsafe class GltfMeshLoader
                     gpu.EmissiveFactorAndMetallic.Z = c.Z;
                     if (emissiveChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.EmissiveSrv = GetOrUploadImage(emissiveChannel.Value.Texture.PrimaryImage);
+                        gpu.EmissiveSrv = GetOrUploadImage(emissiveChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
                     }
                 }
             }
 
             var index = (uint)materialGpus.Count;
             materialGpus.Add(gpu);
+            materialFlagsMap[index] = (gpu.DoubleSided != 0u, gpu.AlphaMode);
             if (mat is not null)
             {
                 materialIndexMap[mat] = index;
@@ -237,9 +254,10 @@ public sealed unsafe class GltfMeshLoader
             return index;
         }
 
-        uint GetOrUploadImage(Image image)
+        uint GetOrUploadImage(Image image, bool isSrgb, bool isNormalMap)
         {
-            if (textureSrvMap.TryGetValue(image, out var existing))
+            var key = (image, isSrgb);
+            if (textureSrvMap.TryGetValue(key, out var existing))
             {
                 return existing;
             }
@@ -254,13 +272,15 @@ public sealed unsafe class GltfMeshLoader
             var decoded = ImageResult.FromStream(stream, ColorComponents.RedGreenBlueAlpha);
             var width = (uint)Math.Max(1, decoded.Width);
             var height = (uint)Math.Max(1, decoded.Height);
+            var mipCount = ComputeMipCount(width, height);
+            var format = isSrgb ? Format.R8G8B8A8_UNorm_SRgb : Format.R8G8B8A8_UNorm;
 
             var texDesc = ResourceDescription.Texture2D(
-                Format.R8G8B8A8_UNorm,
+                format,
                 width,
                 height,
                 arraySize: 1,
-                mipLevels: 1,
+                mipLevels: (ushort)mipCount,
                 sampleCount: 1,
                 sampleQuality: 0);
 
@@ -271,23 +291,48 @@ public sealed unsafe class GltfMeshLoader
             texResource.Name = $"Fensalir.GltfTex.{image.Name ?? textureSrvMap.Count.ToString()}";
             resources.Add(texResource);
 
-            var rowBytes = (ulong)width * 4UL;
-            var alignedRowPitch = (rowBytes + 255UL) & ~255UL;
-            var uploadSize = alignedRowPitch * height;
+            // Build full CPU mip pyramid (sRGB downsampled in linear space, normal maps renormalized).
+            var mips = GenerateMipChain(decoded.Data, (int)width, (int)height, (int)mipCount, isSrgb, isNormalMap);
+
+            var footprints = new PlacedSubresourceFootPrint[mipCount];
+            ulong uploadCursor = 0;
+            for (var mip = 0; mip < mips.Count; mip++)
+            {
+                var (_, mw, mh) = mips[mip];
+                var rowBytes = (ulong)mw * 4UL;
+                var alignedRowPitch = (rowBytes + 255UL) & ~255UL;
+                uploadCursor = (uploadCursor + 511UL) & ~511UL;
+
+                footprints[mip] = new PlacedSubresourceFootPrint
+                {
+                    Offset = uploadCursor,
+                    Footprint = new SubresourceFootPrint(format, (uint)mw, (uint)mh, 1, (uint)alignedRowPitch),
+                };
+                uploadCursor += alignedRowPitch * (ulong)mh;
+            }
+
             var uploadBuf = device.CreateCommittedResource(
                 HeapType.Upload,
-                ResourceDescription.Buffer(uploadSize),
+                ResourceDescription.Buffer(uploadCursor),
                 ResourceStates.GenericRead);
             uploadResources.Add(uploadBuf);
 
             var mapped = (byte*)uploadBuf.Map<byte>(0);
             try
             {
-                var src = decoded.Data.AsSpan();
-                for (var y = 0; y < (int)height; y++)
+                for (var mip = 0; mip < mips.Count; mip++)
                 {
-                    src.Slice(y * (int)rowBytes, (int)rowBytes)
-                        .CopyTo(new Span<byte>(mapped + y * (int)alignedRowPitch, (int)rowBytes));
+                    var (data, mw, mh) = mips[mip];
+                    var fp = footprints[mip];
+                    var rowBytes = mw * 4;
+                    var pitch = (int)fp.Footprint.RowPitch;
+                    var dstBase = mapped + fp.Offset;
+                    var src = data.AsSpan();
+                    for (var y = 0; y < mh; y++)
+                    {
+                        src.Slice(y * rowBytes, rowBytes)
+                            .CopyTo(new Span<byte>(dstBase + y * pitch, rowBytes));
+                    }
                 }
             }
             finally
@@ -295,13 +340,13 @@ public sealed unsafe class GltfMeshLoader
                 uploadBuf.Unmap(0, null);
             }
 
-            var srcLoc = new TextureCopyLocation(uploadBuf, new PlacedSubresourceFootPrint
+            for (uint mip = 0; mip < mipCount; mip++)
             {
-                Offset = 0,
-                Footprint = new SubresourceFootPrint(Format.R8G8B8A8_UNorm, width, height, 1, (uint)alignedRowPitch),
-            });
-            var dstLoc = new TextureCopyLocation(texResource, 0);
-            uploadCmd.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+                var srcLoc = new TextureCopyLocation(uploadBuf, footprints[mip]);
+                var dstLoc = new TextureCopyLocation(texResource, mip);
+                uploadCmd.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+            }
+
             uploadCmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
                 texResource,
                 ResourceStates.CopyDest,
@@ -309,13 +354,13 @@ public sealed unsafe class GltfMeshLoader
 
             var srv = bindless.AllocateSrv(texResource, new ShaderResourceViewDescription
             {
-                Format = Format.R8G8B8A8_UNorm,
+                Format = format,
                 ViewDimension = ShaderResourceViewDimension.Texture2D,
                 Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+                Texture2D = new Texture2DShaderResourceView { MipLevels = mipCount },
             });
             allocatedSrvs.Add(srv);
-            textureSrvMap[image] = srv.Index;
+            textureSrvMap[key] = srv.Index;
             return srv.Index;
         }
 
@@ -368,7 +413,8 @@ public sealed unsafe class GltfMeshLoader
                         indices.Add(baseVertex + idx);
                     }
 
-                    subMeshes.Add(new PbrSubMesh(firstIndex, (uint)primIndices.Count, matIndex, worldMatrix));
+                    var (isDoubleSided, alphaMode) = materialFlagsMap[matIndex];
+                    subMeshes.Add(new PbrSubMesh(firstIndex, (uint)primIndices.Count, matIndex, worldMatrix, isDoubleSided, alphaMode));
                 }
             }
 
@@ -453,6 +499,126 @@ public sealed unsafe class GltfMeshLoader
 
             throw;
         }
+    }
+
+    private static uint ComputeMipCount(uint width, uint height)
+    {
+        var maxDim = Math.Max(width, height);
+        uint mips = 1;
+        while (maxDim > 1)
+        {
+            maxDim >>= 1;
+            mips++;
+        }
+        return mips;
+    }
+
+    private static List<(byte[] Data, int Width, int Height)> GenerateMipChain(
+        byte[] level0,
+        int width,
+        int height,
+        int mipCount,
+        bool isSrgb,
+        bool isNormalMap)
+    {
+        var chain = new List<(byte[], int, int)>(mipCount) { (level0, width, height) };
+        var prev = level0;
+        var pw = width;
+        var ph = height;
+
+        for (var mip = 1; mip < mipCount; mip++)
+        {
+            var nw = Math.Max(1, pw >> 1);
+            var nh = Math.Max(1, ph >> 1);
+            var next = new byte[nw * nh * 4];
+
+            for (var y = 0; y < nh; y++)
+            {
+                var sy0 = Math.Min(y * 2, ph - 1);
+                var sy1 = Math.Min(sy0 + 1, ph - 1);
+                for (var x = 0; x < nw; x++)
+                {
+                    var sx0 = Math.Min(x * 2, pw - 1);
+                    var sx1 = Math.Min(sx0 + 1, pw - 1);
+
+                    var i00 = (sy0 * pw + sx0) * 4;
+                    var i10 = (sy0 * pw + sx1) * 4;
+                    var i01 = (sy1 * pw + sx0) * 4;
+                    var i11 = (sy1 * pw + sx1) * 4;
+                    var dst = (y * nw + x) * 4;
+
+                    if (isSrgb)
+                    {
+                        var r = (SrgbToLinearLut[prev[i00]] + SrgbToLinearLut[prev[i10]] + SrgbToLinearLut[prev[i01]] + SrgbToLinearLut[prev[i11]]) * 0.25f;
+                        var g = (SrgbToLinearLut[prev[i00 + 1]] + SrgbToLinearLut[prev[i10 + 1]] + SrgbToLinearLut[prev[i01 + 1]] + SrgbToLinearLut[prev[i11 + 1]]) * 0.25f;
+                        var b = (SrgbToLinearLut[prev[i00 + 2]] + SrgbToLinearLut[prev[i10 + 2]] + SrgbToLinearLut[prev[i01 + 2]] + SrgbToLinearLut[prev[i11 + 2]]) * 0.25f;
+                        var a = (prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >> 2;
+
+                        next[dst] = LinearToSrgbByte(r);
+                        next[dst + 1] = LinearToSrgbByte(g);
+                        next[dst + 2] = LinearToSrgbByte(b);
+                        next[dst + 3] = (byte)a;
+                    }
+                    else if (isNormalMap)
+                    {
+                        var nx = (prev[i00] + prev[i10] + prev[i01] + prev[i11]) * (0.25f / 127.5f) - 1.0f;
+                        var ny = (prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1]) * (0.25f / 127.5f) - 1.0f;
+                        var nz = (prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2]) * (0.25f / 127.5f) - 1.0f;
+                        var len = MathF.Sqrt(nx * nx + ny * ny + nz * nz);
+                        if (len > 1e-5f)
+                        {
+                            var inv = 1.0f / len;
+                            nx *= inv;
+                            ny *= inv;
+                            nz *= inv;
+                        }
+                        else
+                        {
+                            nx = 0f; ny = 0f; nz = 1f;
+                        }
+
+                        next[dst] = (byte)Math.Clamp((int)MathF.Round((nx * 0.5f + 0.5f) * 255f), 0, 255);
+                        next[dst + 1] = (byte)Math.Clamp((int)MathF.Round((ny * 0.5f + 0.5f) * 255f), 0, 255);
+                        next[dst + 2] = (byte)Math.Clamp((int)MathF.Round((nz * 0.5f + 0.5f) * 255f), 0, 255);
+                        next[dst + 3] = 255;
+                    }
+                    else
+                    {
+                        next[dst] = (byte)((prev[i00] + prev[i10] + prev[i01] + prev[i11] + 2) >> 2);
+                        next[dst + 1] = (byte)((prev[i00 + 1] + prev[i10 + 1] + prev[i01 + 1] + prev[i11 + 1] + 2) >> 2);
+                        next[dst + 2] = (byte)((prev[i00 + 2] + prev[i10 + 2] + prev[i01 + 2] + prev[i11 + 2] + 2) >> 2);
+                        next[dst + 3] = (byte)((prev[i00 + 3] + prev[i10 + 3] + prev[i01 + 3] + prev[i11 + 3] + 2) >> 2);
+                    }
+                }
+            }
+
+            chain.Add((next, nw, nh));
+            prev = next;
+            pw = nw;
+            ph = nh;
+        }
+
+        return chain;
+    }
+
+    private static readonly float[] SrgbToLinearLut = BuildSrgbToLinearLut();
+
+    private static float[] BuildSrgbToLinearLut()
+    {
+        var lut = new float[256];
+        for (var i = 0; i < 256; i++)
+        {
+            var c = i / 255.0f;
+            lut[i] = c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+        return lut;
+    }
+
+    private static byte LinearToSrgbByte(float linear)
+    {
+        var c = Math.Clamp(linear, 0f, 1f);
+        var s = c <= 0.0031308f ? c * 12.92f : 1.055f * MathF.Pow(c, 1.0f / 2.4f) - 0.055f;
+        return (byte)Math.Clamp((int)MathF.Round(s * 255.0f), 0, 255);
     }
 
     private static bool IsNonRenderableHelperNode(string? name)

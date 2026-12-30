@@ -10,10 +10,14 @@ struct PbrRootConstants
     uint MaterialSrv;
     uint InstanceSrv;
     uint SamplerIdx;
+    uint ClampSamplerIdx;
     uint FirstIndex;
     uint BaseInstance;
-    uint Pad0;
-    uint Pad1;
+    uint IrradianceSrv;
+    uint PmremSrv;
+    uint BrdfLutSrv;
+    uint PmremMipCount;
+    uint ShadowDataSrv;
 };
 
 ConstantBuffer<PbrRootConstants> gRoot : register(b0);
@@ -41,7 +45,8 @@ struct VsOut
     float3 WorldPos : TEXCOORD0;
     float3 WorldNormal : TEXCOORD1;
     float2 Uv : TEXCOORD2;
-    nointerpolation uint MaterialIndex : TEXCOORD3;
+    float ViewDepth : TEXCOORD3;
+    nointerpolation uint MaterialIndex : TEXCOORD4;
 };
 
 VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
@@ -57,12 +62,14 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     // System.Numerics.Matrix4x4 is row-vector convention (v * M).
     float4 worldPos = mul(float4(v.Position, 1.0f), inst.World);
     float3 worldNormal = normalize(mul(float4(v.Normal, 0.0f), inst.NormalMatrix).xyz);
+    float4 clipPos = mul(worldPos, gRoot.ViewProj);
 
     VsOut o;
-    o.Position = mul(worldPos, gRoot.ViewProj);
+    o.Position = clipPos;
     o.WorldPos = worldPos.xyz;
     o.WorldNormal = worldNormal;
     o.Uv = v.Uv;
+    o.ViewDepth = clipPos.w;
     o.MaterialIndex = inst.MaterialIndex;
     return o;
 }

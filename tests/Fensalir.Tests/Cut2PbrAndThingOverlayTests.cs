@@ -83,7 +83,7 @@ public sealed class Cut2PbrAndThingOverlayTests
         var cameraPos = new Vector3(0.0f, 2.2f, 7.2f);
         var target = new Vector3(0.0f, -0.1f, 0.0f);
         var view = Matrix4x4.CreateLookAt(cameraPos, target, Vector3.UnitY);
-        var proj = Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI / 4.2f, (float)Width / Height, 0.1f, 100.0f);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(MathF.PI / 4.2f, (float)Width / Height, 0.1f, 100.0f);
         var viewProj = view * proj;
 
         var clearSpace = new Color4(0.012f, 0.018f, 0.036f, 1.0f);

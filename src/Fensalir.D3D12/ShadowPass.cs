@@ -1,0 +1,556 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Fensalir.Contracts;
+using Vortice.Direct3D;
+using Vortice.Direct3D12;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+
+namespace Fensalir.D3D12;
+
+[StructLayout(LayoutKind.Sequential)]
+public struct ShadowDataGpu
+{
+    public Matrix4x4 LightViewProj0;
+    public Matrix4x4 LightViewProj1;
+    public Matrix4x4 LightViewProj2;
+    public Matrix4x4 LightViewProj3;
+    public Vector4 SplitDistances;
+    public Vector4 LightDirAndNormalOffset;
+    public Vector4 LightColorAndIntensity;
+    public uint ShadowMapSrv;
+    public float ShadowMapSize;
+    public float DepthBias;
+    public float IblIntensity;
+}
+
+/// <summary>
+/// 4-split texel-snapped PSSM cascaded directional shadow map pass (2048x2048 x 4 Texture2DArray).
+/// Supports opaque back-face culled geometry and double-sided alpha-masked cutouts (banners, foliage).
+/// 100% SM 6.6 bindless root constants only.
+/// </summary>
+public sealed unsafe class ShadowPass : IDisposable
+{
+    public const int CascadeCount = 4;
+    public const uint DefaultShadowMapSize = 2048;
+
+    private readonly BindlessHeap bindless;
+    private readonly ID3D12PipelineState opaquePso;
+    private readonly ID3D12PipelineState doubleSidedMaskPso;
+    private readonly ID3D12DescriptorHeap dsvHeap;
+    private readonly uint dsvIncrementSize;
+    private readonly D3D12TrackedResource shadowArray;
+    private readonly BindlessSrv shadowArraySrv;
+    private readonly BindlessSampler anisoWrapSampler;
+
+    private readonly ID3D12Resource?[] instanceBuffers;
+    private readonly BindlessSrv[] instanceSrvs;
+    private readonly ID3D12Resource?[] shadowDataBuffers;
+    private readonly BindlessSrv[] shadowDataSrvs;
+    private readonly int frameCount;
+    private readonly int instanceCapacity = 4096;
+
+    public ShadowPass(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless,
+        uint shadowMapSize = DefaultShadowMapSize,
+        int frameCount = FrameRing.DefaultFrameCount)
+    {
+        ArgumentNullException.ThrowIfNull(fensalirDevice);
+        this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+
+        ShadowMapSize = Math.Max(256u, shadowMapSize);
+        this.frameCount = frameCount;
+        instanceBuffers = new ID3D12Resource?[frameCount];
+        instanceSrvs = new BindlessSrv[frameCount];
+        shadowDataBuffers = new ID3D12Resource?[frameCount];
+        shadowDataSrvs = new BindlessSrv[frameCount];
+
+        var device = fensalirDevice.Device;
+        var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+        var compiler = new DxcShaderCompiler();
+        var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+        var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
+
+        var opaqueDesc = new GraphicsPipelineStateDescription
+        {
+            RootSignature = bindless.RootSignature,
+            VertexShader = vs.ToArray(),
+            BlendState = BlendDescription.Opaque,
+            SampleMask = uint.MaxValue,
+            RasterizerState = new RasterizerDescription
+            {
+                FillMode = FillMode.Solid,
+                CullMode = CullMode.Back,
+                FrontCounterClockwise = false,
+                DepthClipEnable = true,
+                DepthBias = 250,
+                SlopeScaledDepthBias = 1.5f,
+            },
+            DepthStencilState = DepthStencilDescription.Default,
+            InputLayout = new InputLayoutDescription([]),
+            PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+            RenderTargetFormats = [],
+            DepthStencilFormat = Format.D32_Float,
+            SampleDescription = new SampleDescription(1, 0),
+        };
+        opaquePso = device.CreateGraphicsPipelineState(opaqueDesc);
+        opaquePso.Name = "Fensalir.ShadowOpaquePso";
+
+        var maskDesc = opaqueDesc;
+        maskDesc.PixelShader = ps.ToArray();
+        maskDesc.RasterizerState = new RasterizerDescription
+        {
+            FillMode = FillMode.Solid,
+            CullMode = CullMode.None,
+            FrontCounterClockwise = false,
+            DepthClipEnable = true,
+            DepthBias = 250,
+            SlopeScaledDepthBias = 1.5f,
+        };
+        doubleSidedMaskPso = device.CreateGraphicsPipelineState(maskDesc);
+        doubleSidedMaskPso.Name = "Fensalir.ShadowMaskPso";
+
+        var shadowTexDesc = ResourceDescription.Texture2D(
+            Format.R32_Typeless,
+            ShadowMapSize,
+            ShadowMapSize,
+            arraySize: CascadeCount,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.AllowDepthStencil);
+        var shadowRes = device.CreateCommittedResource(
+            HeapType.Default,
+            shadowTexDesc,
+            ResourceStates.DepthWrite,
+            new ClearValue(Format.D32_Float, 1.0f, 0));
+        shadowArray = new D3D12TrackedResource(shadowRes, ResourceStates.DepthWrite, "Fensalir.ShadowMapArray");
+
+        dsvHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
+            DescriptorHeapType.DepthStencilView, CascadeCount, DescriptorHeapFlags.None));
+        dsvHeap.Name = "Fensalir.ShadowDsvHeap";
+        dsvIncrementSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
+
+        var dsvStart = dsvHeap.GetCPUDescriptorHandleForHeapStart();
+        for (uint slice = 0; slice < CascadeCount; slice++)
+        {
+            var dsvDesc = new DepthStencilViewDescription
+            {
+                Format = Format.D32_Float,
+                ViewDimension = DepthStencilViewDimension.Texture2DArray,
+                Texture2DArray = new Texture2DArrayDepthStencilView
+                {
+                    MipSlice = 0,
+                    FirstArraySlice = slice,
+                    ArraySize = 1,
+                },
+            };
+            device.CreateDepthStencilView(shadowRes, dsvDesc, dsvStart + (int)(slice * dsvIncrementSize));
+        }
+
+        shadowArraySrv = bindless.AllocateSrv(shadowRes, new ShaderResourceViewDescription
+        {
+            Format = Format.R32_Float,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2DArray,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2DArray = new Texture2DArrayShaderResourceView
+            {
+                MostDetailedMip = 0,
+                MipLevels = 1,
+                FirstArraySlice = 0,
+                ArraySize = CascadeCount,
+            },
+        });
+
+        anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
+        {
+            Filter = Filter.Anisotropic,
+            AddressU = TextureAddressMode.Wrap,
+            AddressV = TextureAddressMode.Wrap,
+            AddressW = TextureAddressMode.Wrap,
+            MaxAnisotropy = 8,
+            MinLOD = 0,
+            MaxLOD = float.MaxValue,
+        });
+
+        var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
+        var sdStride = (ulong)Unsafe.SizeOf<ShadowDataGpu>();
+        for (var i = 0; i < frameCount; i++)
+        {
+            var instBuf = device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(instStride * (ulong)instanceCapacity),
+                ResourceStates.GenericRead);
+            instBuf.Name = $"Fensalir.ShadowInstances[{i}]";
+            instanceBuffers[i] = instBuf;
+            instanceSrvs[i] = bindless.AllocateSrv(instBuf, new ShaderResourceViewDescription
+            {
+                Format = Format.Unknown,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = (uint)instanceCapacity,
+                    StructureByteStride = (uint)instStride,
+                },
+            });
+
+            var sdBuf = device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(sdStride),
+                ResourceStates.GenericRead);
+            sdBuf.Name = $"Fensalir.ShadowData[{i}]";
+            shadowDataBuffers[i] = sdBuf;
+            shadowDataSrvs[i] = bindless.AllocateSrv(sdBuf, new ShaderResourceViewDescription
+            {
+                Format = Format.Unknown,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = 1,
+                    StructureByteStride = (uint)sdStride,
+                },
+            });
+        }
+    }
+
+    public uint ShadowMapSize { get; }
+    public D3D12TrackedResource ShadowMapArray => shadowArray;
+    public BindlessSrv ShadowMapSrv => shadowArraySrv;
+
+    public BindlessSrv GetShadowDataSrv(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        return shadowDataSrvs[frameSlotIndex];
+    }
+
+    public BindlessSrv Record(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        Vector3 cameraPos,
+        Vector3 cameraTarget,
+        Vector3 cameraUp,
+        float fovY,
+        float aspect,
+        float nearPlane,
+        float shadowFarPlane,
+        Vector3 directionToSun,
+        Vector3 sunColor,
+        float sunIntensity,
+        float iblIntensity,
+        IReadOnlyList<PbrMeshPass.DrawItem> drawItems,
+        float lambda = 0.75f,
+        float normalOffset = 0.04f,
+        float depthBias = 0.0008f)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var sunDir = Vector3.Normalize(directionToSun);
+        var splits = ComputePracticalSplits(nearPlane, shadowFarPlane, lambda);
+        var lightViewProjs = new Matrix4x4[CascadeCount];
+
+        var camForward = Vector3.Normalize(cameraTarget - cameraPos);
+        var camRight = Vector3.Normalize(Vector3.Cross(camForward, cameraUp));
+        var camTrueUp = Vector3.Normalize(Vector3.Cross(camRight, camForward));
+
+        var prevSplit = nearPlane;
+        for (var c = 0; c < CascadeCount; c++)
+        {
+            var nextSplit = splits[c];
+            lightViewProjs[c] = ComputeTexelSnappedLightMatrix(
+                cameraPos,
+                camForward,
+                camRight,
+                camTrueUp,
+                fovY,
+                aspect,
+                prevSplit,
+                nextSplit,
+                sunDir,
+                ShadowMapSize);
+            prevSplit = nextSplit;
+        }
+
+        // Write ShadowDataGpu for PbrMeshPass.
+        var sd = new ShadowDataGpu
+        {
+            LightViewProj0 = lightViewProjs[0],
+            LightViewProj1 = lightViewProjs[1],
+            LightViewProj2 = lightViewProjs[2],
+            LightViewProj3 = lightViewProjs[3],
+            SplitDistances = new Vector4(splits[0], splits[1], splits[2], splits[3]),
+            LightDirAndNormalOffset = new Vector4(sunDir, normalOffset),
+            LightColorAndIntensity = new Vector4(sunColor, sunIntensity),
+            ShadowMapSrv = shadowArraySrv.Index,
+            ShadowMapSize = ShadowMapSize,
+            DepthBias = depthBias,
+            IblIntensity = iblIntensity,
+        };
+
+        var sdBuf = shadowDataBuffers[frameSlotIndex]!;
+        var sdMapped = (byte*)sdBuf.Map<byte>(0);
+        try
+        {
+            *(ShadowDataGpu*)sdMapped = sd;
+        }
+        finally
+        {
+            sdBuf.Unmap(0, null);
+        }
+
+        // Collect instances (split into opaque back-face culled vs double-sided/alpha-mask).
+        var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
+        var opaqueCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst)>(drawItems.Count * 4);
+        var maskCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst)>(drawItems.Count * 2);
+
+        foreach (var item in drawItems)
+        {
+            foreach (var sub in item.Mesh.SubMeshes)
+            {
+                if (sub.AlphaMode == 2u)
+                {
+                    // Skip BLEND-transparent geometry in opaque shadow maps.
+                    continue;
+                }
+
+                var world = sub.LocalTransform * item.WorldTransform;
+                var baseInst = (uint)instances.Count;
+                instances.Add(new PbrInstanceGpu
+                {
+                    World = world,
+                    NormalMatrix = Matrix4x4.Identity,
+                    MaterialIndex = sub.MaterialIndex,
+                });
+
+                if (sub.DoubleSided || sub.AlphaMode == 1u)
+                {
+                    maskCmds.Add((item.Mesh, sub, baseInst));
+                }
+                else
+                {
+                    opaqueCmds.Add((item.Mesh, sub, baseInst));
+                }
+            }
+        }
+
+        if (instances.Count > instanceCapacity)
+        {
+            throw new InvalidOperationException(
+                $"ShadowPass instance count {instances.Count} exceeds capacity {instanceCapacity}.");
+        }
+
+        var instBuf = instanceBuffers[frameSlotIndex]!;
+        var instSrv = instanceSrvs[frameSlotIndex];
+        if (instances.Count > 0)
+        {
+            var mapped = (byte*)instBuf.Map<byte>(0);
+            try
+            {
+                var span = CollectionsMarshal.AsSpan(instances);
+                MemoryMarshal.AsBytes(span).CopyTo(new Span<byte>(mapped, span.Length * Unsafe.SizeOf<PbrInstanceGpu>()));
+            }
+            finally
+            {
+                instBuf.Unmap(0, null);
+            }
+        }
+
+        shadowArray.Transition(commandList, ResourceStates.DepthWrite);
+        commandList.RSSetViewport(new Viewport(0, 0, ShadowMapSize, ShadowMapSize, 0f, 1f));
+        commandList.RSSetScissorRect(new RectI(0, 0, (int)ShadowMapSize, (int)ShadowMapSize));
+        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        bindless.Bind(commandList);
+        commandList.SetGraphicsRootSignature(bindless.RootSignature);
+
+        var dsvStart = dsvHeap.GetCPUDescriptorHandleForHeapStart();
+        for (var c = 0; c < CascadeCount; c++)
+        {
+            var dsv = dsvStart + c * (int)dsvIncrementSize;
+            commandList.OMSetRenderTargets([], dsv);
+            commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 1.0f, 0);
+
+            if (opaqueCmds.Count > 0)
+            {
+                commandList.SetPipelineState(opaquePso);
+                foreach (var (mesh, sub, baseInst) in opaqueCmds)
+                {
+                    var rc = new ShadowRootConstants
+                    {
+                        LightViewProj = lightViewProjs[c],
+                        VertexSrv = mesh.VertexSrv.Index,
+                        IndexSrv = mesh.IndexSrv.Index,
+                        MaterialSrv = mesh.MaterialSrv.Index,
+                        InstanceSrv = instSrv.Index,
+                        SamplerIdx = anisoWrapSampler.Index,
+                        FirstIndex = sub.FirstIndex,
+                        BaseInstance = baseInst,
+                    };
+                    commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
+                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+                }
+            }
+
+            if (maskCmds.Count > 0)
+            {
+                commandList.SetPipelineState(doubleSidedMaskPso);
+                foreach (var (mesh, sub, baseInst) in maskCmds)
+                {
+                    var rc = new ShadowRootConstants
+                    {
+                        LightViewProj = lightViewProjs[c],
+                        VertexSrv = mesh.VertexSrv.Index,
+                        IndexSrv = mesh.IndexSrv.Index,
+                        MaterialSrv = mesh.MaterialSrv.Index,
+                        InstanceSrv = instSrv.Index,
+                        SamplerIdx = anisoWrapSampler.Index,
+                        FirstIndex = sub.FirstIndex,
+                        BaseInstance = baseInst,
+                    };
+                    commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
+                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+                }
+            }
+        }
+
+        shadowArray.Transition(commandList, ResourceStates.PixelShaderResource);
+        return shadowDataSrvs[frameSlotIndex];
+    }
+
+    private static float[] ComputePracticalSplits(float nearPlane, float farPlane, float lambda)
+    {
+        var splits = new float[CascadeCount];
+        var clipRange = farPlane - nearPlane;
+        var ratio = farPlane / MathF.Max(nearPlane, 0.001f);
+
+        for (var i = 0; i < CascadeCount; i++)
+        {
+            var p = (i + 1) / (float)CascadeCount;
+            var log = nearPlane * MathF.Pow(ratio, p);
+            var uniform = nearPlane + clipRange * p;
+            splits[i] = lambda * (log - uniform) + uniform;
+        }
+
+        return splits;
+    }
+
+    private static Matrix4x4 ComputeTexelSnappedLightMatrix(
+        Vector3 camPos,
+        Vector3 camForward,
+        Vector3 camRight,
+        Vector3 camUp,
+        float fovY,
+        float aspect,
+        float sliceNear,
+        float sliceFar,
+        Vector3 directionToSun,
+        uint shadowMapSize)
+    {
+        var tanHalfFov = MathF.Tan(fovY * 0.5f);
+        var hn = sliceNear * tanHalfFov;
+        var wn = hn * aspect;
+        var hf = sliceFar * tanHalfFov;
+        var wf = hf * aspect;
+
+        var nc = camPos + camForward * sliceNear;
+        var fc = camPos + camForward * sliceFar;
+
+        Span<Vector3> corners = stackalloc Vector3[8]
+        {
+            nc - camRight * wn - camUp * hn,
+            nc + camRight * wn - camUp * hn,
+            nc - camRight * wn + camUp * hn,
+            nc + camRight * wn + camUp * hn,
+            fc - camRight * wf - camUp * hf,
+            fc + camRight * wf - camUp * hf,
+            fc - camRight * wf + camUp * hf,
+            fc + camRight * wf + camUp * hf,
+        };
+
+        var center = Vector3.Zero;
+        for (var i = 0; i < 8; i++)
+        {
+            center += corners[i];
+        }
+        center /= 8.0f;
+
+        var radius = 0.0f;
+        for (var i = 0; i < 8; i++)
+        {
+            var dist = Vector3.Distance(corners[i], center);
+            if (dist > radius) radius = dist;
+        }
+        radius = MathF.Ceiling(radius * 16.0f) / 16.0f;
+
+        var up = MathF.Abs(Vector3.Dot(directionToSun, Vector3.UnitY)) > 0.99f
+            ? Vector3.UnitZ
+            : Vector3.UnitY;
+
+        var lightViewRaw = Matrix4x4.CreateLookAt(center + directionToSun * radius, center, up);
+
+        // Snap cascade origin to shadow map texel grid to prevent shimmering.
+        var texelWorldSize = (radius * 2.0f) / shadowMapSize;
+        var originLight = Vector3.Transform(Vector3.Zero, lightViewRaw);
+        var snappedX = MathF.Floor(originLight.X / texelWorldSize) * texelWorldSize;
+        var snappedY = MathF.Floor(originLight.Y / texelWorldSize) * texelWorldSize;
+        var snapOffsetX = snappedX - originLight.X;
+        var snapOffsetY = snappedY - originLight.Y;
+
+        var lightView = lightViewRaw;
+        lightView.M41 += snapOffsetX;
+        lightView.M42 += snapOffsetY;
+
+        // Generous Z extent so tall occluders behind the frustum still cast shadows inside it.
+        var zBack = MathF.Max(radius * 4.0f, 60.0f);
+        var lightProj = Matrix4x4.CreateOrthographicOffCenter(
+            -radius, radius,
+            -radius, radius,
+            -zBack, zBack);
+
+        return lightView * lightProj;
+    }
+
+    public void Dispose()
+    {
+        for (var i = 0; i < frameCount; i++)
+        {
+            if (shadowDataSrvs[i].IsValid) bindless.Free(shadowDataSrvs[i]);
+            if (instanceSrvs[i].IsValid) bindless.Free(instanceSrvs[i]);
+            shadowDataBuffers[i]?.Dispose();
+            instanceBuffers[i]?.Dispose();
+            shadowDataBuffers[i] = null;
+            instanceBuffers[i] = null;
+        }
+
+        bindless.Free(anisoWrapSampler);
+        bindless.Free(shadowArraySrv);
+        shadowArray.Dispose();
+        dsvHeap.Dispose();
+        doubleSidedMaskPso.Dispose();
+        opaquePso.Dispose();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ShadowRootConstants
+    {
+        public Matrix4x4 LightViewProj;
+        public uint VertexSrv;
+        public uint IndexSrv;
+        public uint MaterialSrv;
+        public uint InstanceSrv;
+        public uint SamplerIdx;
+        public uint FirstIndex;
+        public uint BaseInstance;
+        public uint Pad0;
+    }
+}

@@ -58,12 +58,25 @@ public sealed class Cut5TaaAndIndirectTests
             },
         };
 
+        var vertices2 = new PbrVertex[]
+        {
+            new() { Position = new Vector3(-0.30f, -0.30f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(0f, 1f) },
+            new() { Position = new Vector3( 0.30f, -0.30f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(1f, 1f) },
+            new() { Position = new Vector3( 0.30f,  0.30f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(1f, 0f) },
+            new() { Position = new Vector3(-0.30f,  0.30f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(0f, 0f) },
+        };
+        var indices2 = new uint[] { 0, 1, 2, 0, 2, 3 };
+
         using var vb = CreateUploadedStructuredBuffer(device.Device, vertices, "Test.IndirectVB");
         using var ib = CreateUploadedStructuredBuffer(device.Device, indices, "Test.IndirectIB");
+        using var vb2 = CreateUploadedStructuredBuffer(device.Device, vertices2, "Test.IndirectVB2");
+        using var ib2 = CreateUploadedStructuredBuffer(device.Device, indices2, "Test.IndirectIB2");
         using var mb = CreateUploadedStructuredBuffer(device.Device, materials, "Test.IndirectMB");
 
         var vbSrv = bindless.AllocateSrv(vb, StructuredSrvDesc((uint)vertices.Length, (uint)Unsafe.SizeOf<PbrVertex>()));
         var ibSrv = bindless.AllocateSrv(ib, StructuredSrvDesc((uint)indices.Length, sizeof(uint)));
+        var vb2Srv = bindless.AllocateSrv(vb2, StructuredSrvDesc((uint)vertices2.Length, (uint)Unsafe.SizeOf<PbrVertex>()));
+        var ib2Srv = bindless.AllocateSrv(ib2, StructuredSrvDesc((uint)indices2.Length, sizeof(uint)));
         var mbSrv = bindless.AllocateSrv(mb, StructuredSrvDesc((uint)materials.Length, (uint)Unsafe.SizeOf<PbrMaterialGpu>()));
 
         try
@@ -85,13 +98,23 @@ public sealed class Cut5TaaAndIndirectTests
                     IndexCount = (uint)indices.Length,
                     MaterialIndex = 0u,
                 },
+                new MeshDrawTemplateGpu
+                {
+                    VertexSrv = vb2Srv.Index,
+                    IndexSrv = ib2Srv.Index,
+                    MaterialSrv = mbSrv.Index,
+                    FirstIndex = 0u,
+                    IndexCount = (uint)indices2.Length,
+                    MaterialIndex = 0u,
+                },
             };
 
             // Build 64 instances:
-            //   [0..15]  Static inside frustum (left half, X in [-4.5, -1.5])
-            //   [16..31] Moving inside frustum (right half, X in [1.5, 4.5], moved +0.6m in X from prev frame)
+            //   [0..15]  Static inside frustum (left half, X in [-4.5, -1.5], template 0)
+            //   [16..31] Moving inside frustum (right half, X in [1.5, 4.5], moved +0.6m in X, template 1)
             //   [32..47] Behind the camera (Z = 20..35)
-            //   [48..63] Far outside left/right/top/bottom frustum (X/Y = ±50)
+            //   [48..55] Beyond the far plane (cameraPos.z = 12, far = 50 -> far at z = -38; placed at z = -45..-52)
+            //   [56..63] Far outside left/right/top/bottom frustum (X/Y = ±50)
             const float moveDeltaX = 0.6f;
             var instances = new IndirectInstanceGpu[64];
             for (var i = 0; i < 16; i++)
@@ -125,7 +148,7 @@ public sealed class Cut5TaaAndIndirectTests
                     NormalMatrix = Matrix4x4.Identity,
                     BoundsCenter = pos,
                     BoundsRadius = 0.5f,
-                    MeshIndex = 0u,
+                    MeshIndex = 1u,
                     MaterialIndex = 0u,
                 };
             }
@@ -146,14 +169,31 @@ public sealed class Cut5TaaAndIndirectTests
                 };
             }
 
-            for (var i = 0; i < 16; i++)
+            // Far-plane culled instances (z < -38).
+            for (var i = 0; i < 8; i++)
+            {
+                var pos = new Vector3(0f, 0f, -45f - i * 1.0f);
+                var model = Matrix4x4.CreateTranslation(pos);
+                instances[48 + i] = new IndirectInstanceGpu
+                {
+                    Model = model,
+                    PrevModel = model,
+                    NormalMatrix = Matrix4x4.Identity,
+                    BoundsCenter = pos,
+                    BoundsRadius = 0.5f,
+                    MeshIndex = 1u,
+                    MaterialIndex = 0u,
+                };
+            }
+
+            for (var i = 0; i < 8; i++)
             {
                 var sign = (i & 1) == 0 ? 1f : -1f;
                 var pos = (i & 2) == 0
                     ? new Vector3(sign * 50f, 0f, 0f)
                     : new Vector3(0f, sign * 50f, 0f);
                 var model = Matrix4x4.CreateTranslation(pos);
-                instances[48 + i] = new IndirectInstanceGpu
+                instances[56 + i] = new IndirectInstanceGpu
                 {
                     Model = model,
                     PrevModel = model,
@@ -320,6 +360,283 @@ public sealed class Cut5TaaAndIndirectTests
         }
         finally
         {
+            bindless.Free(mbSrv);
+            bindless.Free(ib2Srv);
+            bindless.Free(vb2Srv);
+            bindless.Free(ibSrv);
+            bindless.Free(vbSrv);
+        }
+    }
+
+    [Fact]
+    public void TaaAndRcas_DynamicCameraAndRcasMaxSharpness_ReprojectsCleanlyWithoutBlowup()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var skyPass = new SkyPass(device, bindless);
+        using var taaPass = new TaaPass(device, bindless, w, h);
+        using var indirectPass = new IndirectDrawPass(device, bindless, maxInstances: 8, maxTemplates: 2, frameCount: frameRing.FrameCount);
+
+        // Minimal CCW quad in front of the camera surrounded by procedural sky.
+        var vertices = new PbrVertex[]
+        {
+            new() { Position = new Vector3(-1.2f, -1.2f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(0f, 1f) },
+            new() { Position = new Vector3( 1.2f, -1.2f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(1f, 1f) },
+            new() { Position = new Vector3( 1.2f,  1.2f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(1f, 0f) },
+            new() { Position = new Vector3(-1.2f,  1.2f, 0f), Normal = Vector3.UnitZ, Uv = new Vector2(0f, 0f) },
+        };
+        var indices = new uint[] { 0, 1, 2, 0, 2, 3 };
+        var materials = new PbrMaterialGpu[]
+        {
+            new()
+            {
+                BaseColorFactor = new Vector4(0.75f, 0.55f, 0.35f, 1.0f),
+                EmissiveFactorAndMetallic = new Vector4(0f, 0f, 0f, 0.0f),
+                RoughnessFactor = 0.45f,
+                NormalScale = 1.0f,
+                BaseColorSrv = uint.MaxValue,
+                MetallicRoughnessSrv = uint.MaxValue,
+                NormalSrv = uint.MaxValue,
+                EmissiveSrv = uint.MaxValue,
+                DoubleSided = 0u,
+                AlphaMode = 0u,
+                AlphaCutoff = 0.5f,
+            },
+        };
+
+        using var vb = CreateUploadedStructuredBuffer(device.Device, vertices, "Test.DynCamVB");
+        using var ib = CreateUploadedStructuredBuffer(device.Device, indices, "Test.DynCamIB");
+        using var mb = CreateUploadedStructuredBuffer(device.Device, materials, "Test.DynCamMB");
+        var vbSrv = bindless.AllocateSrv(vb, StructuredSrvDesc((uint)vertices.Length, (uint)Unsafe.SizeOf<PbrVertex>()));
+        var ibSrv = bindless.AllocateSrv(ib, StructuredSrvDesc((uint)indices.Length, sizeof(uint)));
+        var mbSrv = bindless.AllocateSrv(mb, StructuredSrvDesc((uint)materials.Length, (uint)Unsafe.SizeOf<PbrMaterialGpu>()));
+
+        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrReadbackSize);
+        using var hdrReadback = device.Device.CreateCommittedResource(
+            HeapType.Readback,
+            ResourceDescription.Buffer(hdrReadbackSize),
+            ResourceStates.CopyDest);
+
+        // Flat constant (0.5, 0.5, 0.5, 1.0) HDR texture to test RCAS at Sharpness = 1.0.
+        var flatUploadBytes = new byte[hdrReadbackSize];
+        var half05 = (Half)0.5f;
+        var half10 = (Half)1.0f;
+        for (uint y = 0; y < h; y++)
+        {
+            var row = MemoryMarshal.Cast<byte, Half>(
+                flatUploadBytes.AsSpan((int)(y * hdrFootprint.Footprint.RowPitch), (int)(w * 8u)));
+            for (int x = 0; x < w; x++)
+            {
+                row[x * 4 + 0] = half05;
+                row[x * 4 + 1] = half05;
+                row[x * 4 + 2] = half05;
+                row[x * 4 + 3] = half10;
+            }
+        }
+        using var flatUpload = device.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(hdrReadbackSize),
+            ResourceStates.GenericRead);
+        var flatDst = flatUpload.Map<byte>(0, (int)hdrReadbackSize);
+        flatUploadBytes.AsSpan().CopyTo(flatDst);
+        flatUpload.Unmap(0, null);
+
+        using var flatTexRes = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(PbrMeshPass.HdrFormat, w, h, 1, 1),
+            ResourceStates.CopyDest);
+        var flatTex = new D3D12TrackedResource(flatTexRes, ResourceStates.CopyDest, "Test.FlatHdr");
+        var flatSrv = bindless.AllocateSrv(flatTexRes, new ShaderResourceViewDescription
+        {
+            Format = PbrMeshPass.HdrFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        try
+        {
+            var templates = new[]
+            {
+                new MeshDrawTemplateGpu
+                {
+                    VertexSrv = vbSrv.Index,
+                    IndexSrv = ibSrv.Index,
+                    MaterialSrv = mbSrv.Index,
+                    FirstIndex = 0u,
+                    IndexCount = (uint)indices.Length,
+                    MaterialIndex = 0u,
+                },
+            };
+            var instances = new[]
+            {
+                new IndirectInstanceGpu
+                {
+                    Model = Matrix4x4.Identity,
+                    PrevModel = Matrix4x4.Identity,
+                    NormalMatrix = Matrix4x4.Identity,
+                    BoundsCenter = Vector3.Zero,
+                    BoundsRadius = 2.0f,
+                    MeshIndex = 0u,
+                    MaterialIndex = 0u,
+                },
+            };
+
+            var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1.0f, 0.5f, 100.0f);
+            var sunDir = Vector3.Normalize(new Vector3(0.2f, 0.85f, 0.5f));
+            var prevViewProj = Matrix4x4.Identity;
+
+            // Part A: 2 frames with a moving & rotating camera (non-zero velocity on geometry AND sky).
+            for (uint frameIndex = 0; frameIndex < 2; frameIndex++)
+            {
+                var camPos = frameIndex == 0 ? new Vector3(0f, 0f, 6.0f) : new Vector3(0.8f, 0.25f, 5.7f);
+                var camTarget = frameIndex == 0 ? Vector3.Zero : new Vector3(-0.35f, 0.15f, 0.0f);
+                var view = Matrix4x4.CreateLookAt(camPos, camTarget, Vector3.UnitY);
+                var viewProj = view * proj;
+                if (frameIndex == 0)
+                {
+                    prevViewProj = viewProj;
+                }
+                Assert.True(Matrix4x4.Invert(viewProj, out var invViewProj));
+
+                var slot = frameRing.BeginFrame();
+                var camSrv = pbrPass.UpdateFrameCamera(
+                    slot.Index, viewProj, prevViewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                    CommandListType.Direct, slot.DirectAllocator);
+                indirectPass.RecordCull(cmd, slot.Index, camSrv, instances, templates);
+                pbrPass.RecordIndirectDepthPrepass(cmd, slot.Index, indirectPass, 8, clearDepth: true, transitionForComputeRead: false);
+                pbrPass.RecordIndirect(cmd, slot.Index, indirectPass, 8, new Color4(0f, 0f, 0f, 1f), usedDepthPrepass: true, clearTargets: true);
+                skyPass.Record(cmd, pbrPass, invViewProj, sunDir, new Vector3(1f, 0.95f, 0.88f), sunIntensity: 16f, skyExposure: 1.4f);
+
+                taaPass.Record(
+                    cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
+                    pbrPass.DepthTarget, pbrPass.DepthSrv,
+                    pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                    frameIndex: frameIndex, alpha: 0.15f, varianceGamma: 1.15f, rcasSharpness: 0.30f);
+
+                if (frameIndex == 1)
+                {
+                    taaPass.OutputHdr.Transition(cmd, ResourceStates.CopySource);
+                    cmd.CopyTextureRegion(
+                        new TextureCopyLocation(hdrReadback, hdrFootprint),
+                        0, 0, 0,
+                        new TextureCopyLocation(taaPass.OutputHdr.Resource, 0),
+                        null);
+                }
+
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+                prevViewProj = viewProj;
+            }
+            device.WaitForIdle();
+
+            var errorsA = device.DrainValidationErrors();
+            Assert.True(errorsA.Count == 0, $"Expected 0 GBV errors in dynamic camera TAA test, got {errorsA.Count}:\n{string.Join("\n", errorsA)}");
+
+            var spanA = hdrReadback.Map<byte>(0, (int)hdrReadbackSize);
+            try
+            {
+                double lumaSum = 0.0;
+                var nonFinite = 0;
+                for (uint y = 0; y < h; y++)
+                {
+                    var row = MemoryMarshal.Cast<byte, Half>(
+                        spanA.Slice((int)(y * hdrFootprint.Footprint.RowPitch), (int)(w * 8u)));
+                    for (int x = 0; x < w; x++)
+                    {
+                        var r = (float)row[x * 4 + 0];
+                        var g = (float)row[x * 4 + 1];
+                        var b = (float)row[x * 4 + 2];
+                        if (!float.IsFinite(r) || !float.IsFinite(g) || !float.IsFinite(b))
+                        {
+                            nonFinite++;
+                            continue;
+                        }
+                        lumaSum += 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    }
+                }
+                Assert.Equal(0, nonFinite);
+                var meanLuma = (float)(lumaSum / (w * h));
+                Assert.True(meanLuma > 0.05f && meanLuma < 20.0f, $"Expected valid dynamic camera TAA brightness, got {meanLuma:F4}");
+            }
+            finally
+            {
+                hdrReadback.Unmap(0, null);
+            }
+
+            // Part B: RCAS at Sharpness = 1.0 on flat constant HDR (0.5, 0.5, 0.5) must stay within 1e-3.
+            taaPass.ResetHistory();
+            var slotB = frameRing.BeginFrame();
+            var camSrvB = pbrPass.UpdateFrameCamera(
+                slotB.Index, Matrix4x4.Identity, Matrix4x4.Identity, Matrix4x4.Identity, Vector3.Zero, Vector2.Zero, Vector2.Zero);
+
+            using var cmdB = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct, slotB.DirectAllocator);
+            cmdB.CopyTextureRegion(
+                new TextureCopyLocation(flatTexRes, 0),
+                0, 0, 0,
+                new TextureCopyLocation(flatUpload, hdrFootprint),
+                null);
+            flatTex.Transition(cmdB, ResourceStates.NonPixelShaderResource);
+
+            taaPass.Record(
+                cmdB, camSrvB, flatTex, flatSrv,
+                pbrPass.DepthTarget, pbrPass.DepthSrv,
+                pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                frameIndex: 0u, alpha: 1.0f, varianceGamma: 1.15f, rcasSharpness: 1.0f);
+
+            taaPass.OutputHdr.Transition(cmdB, ResourceStates.CopySource);
+            cmdB.CopyTextureRegion(
+                new TextureCopyLocation(hdrReadback, hdrFootprint),
+                0, 0, 0,
+                new TextureCopyLocation(taaPass.OutputHdr.Resource, 0),
+                null);
+            cmdB.Close();
+            device.DirectQueue.ExecuteCommandList(cmdB);
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var errorsB = device.DrainValidationErrors();
+            Assert.True(errorsB.Count == 0, $"Expected 0 GBV errors in RCAS max-sharpness test, got {errorsB.Count}:\n{string.Join("\n", errorsB)}");
+
+            var spanB = hdrReadback.Map<byte>(0, (int)hdrReadbackSize);
+            try
+            {
+                var maxErr = 0f;
+                for (uint y = 0; y < h; y++)
+                {
+                    var row = MemoryMarshal.Cast<byte, Half>(
+                        spanB.Slice((int)(y * hdrFootprint.Footprint.RowPitch), (int)(w * 8u)));
+                    for (int x = 0; x < w; x++)
+                    {
+                        for (int c = 0; c < 3; c++)
+                        {
+                            var v = (float)row[x * 4 + c];
+                            Assert.True(float.IsFinite(v), $"Non-finite RCAS output at ({x},{y},{c})");
+                            var err = MathF.Abs(v - 0.5f);
+                            if (err > maxErr) maxErr = err;
+                        }
+                    }
+                }
+                Assert.True(maxErr < 1e-3f, $"Expected RCAS at Sharpness=1.0 on flat (0.5,0.5,0.5) to stay within 1e-3, got maxErr={maxErr:F6}");
+            }
+            finally
+            {
+                hdrReadback.Unmap(0, null);
+            }
+        }
+        finally
+        {
+            bindless.Free(flatSrv);
+            flatTex.Dispose();
             bindless.Free(mbSrv);
             bindless.Free(ibSrv);
             bindless.Free(vbSrv);

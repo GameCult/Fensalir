@@ -156,7 +156,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
             var reverseZDepthWrite = DepthStencilDescription.Default;
             reverseZDepthWrite.DepthFunc = ComparisonFunction.GreaterEqual;
 
-            var opaqueDesc = new GraphicsPipelineStateDescription
+            var reverseZDepthReadOnly = DepthStencilDescription.Default;
+            reverseZDepthReadOnly.DepthWriteMask = DepthWriteMask.Zero;
+            reverseZDepthReadOnly.DepthFunc = ComparisonFunction.GreaterEqual;
+
+            GraphicsPipelineStateDescription CreatePbrPsoDesc(CullMode cullMode, DepthStencilDescription depthState) => new()
             {
                 RootSignature = bindless.RootSignature,
                 VertexShader = vs.ToArray(),
@@ -166,101 +170,69 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 RasterizerState = new RasterizerDescription
                 {
                     FillMode = FillMode.Solid,
-                    CullMode = CullMode.Back,
+                    CullMode = cullMode,
                     FrontCounterClockwise = true,
                     DepthClipEnable = true,
                 },
-                DepthStencilState = reverseZDepthWrite,
+                DepthStencilState = depthState,
                 InputLayout = new InputLayoutDescription([]),
                 PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
                 RenderTargetFormats = [HdrFormat, VelocityFormat],
                 DepthStencilFormat = DepthFormat,
                 SampleDescription = new SampleDescription(1, 0),
             };
-            opaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(opaqueDesc);
+
+            GraphicsPipelineStateDescription CreateDepthPrepassPsoDesc(
+                byte[] vertexShaderBytecode,
+                byte[]? pixelShaderBytecode,
+                CullMode cullMode) => new()
+            {
+                RootSignature = bindless.RootSignature,
+                VertexShader = vertexShaderBytecode,
+                PixelShader = pixelShaderBytecode,
+                BlendState = BlendDescription.Opaque,
+                SampleMask = uint.MaxValue,
+                RasterizerState = new RasterizerDescription
+                {
+                    FillMode = FillMode.Solid,
+                    CullMode = cullMode,
+                    FrontCounterClockwise = true,
+                    DepthClipEnable = true,
+                },
+                DepthStencilState = reverseZDepthWrite,
+                InputLayout = new InputLayoutDescription([]),
+                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+                RenderTargetFormats = [],
+                DepthStencilFormat = DepthFormat,
+                SampleDescription = new SampleDescription(1, 0),
+            };
+
+            opaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(CullMode.Back, reverseZDepthWrite));
             opaquePso.Name = "Fensalir.PbrMeshOpaquePso";
 
-            var doubleSidedDesc = opaqueDesc;
-            doubleSidedDesc.RasterizerState = new RasterizerDescription
-            {
-                FillMode = FillMode.Solid,
-                CullMode = CullMode.None,
-                FrontCounterClockwise = true,
-                DepthClipEnable = true,
-            };
-            doubleSidedPso = fensalirDevice.Device.CreateGraphicsPipelineState(doubleSidedDesc);
+            doubleSidedPso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(CullMode.None, reverseZDepthWrite));
             doubleSidedPso.Name = "Fensalir.PbrMeshDoubleSidedPso";
 
-            var reverseZDepthReadOnly = DepthStencilDescription.Default;
-            reverseZDepthReadOnly.DepthWriteMask = DepthWriteMask.Zero;
-            reverseZDepthReadOnly.DepthFunc = ComparisonFunction.GreaterEqual;
-
-            var opaquePrepassShadedDesc = opaqueDesc;
-            opaquePrepassShadedDesc.DepthStencilState = reverseZDepthReadOnly;
-            opaquePrepassShadedPso = fensalirDevice.Device.CreateGraphicsPipelineState(opaquePrepassShadedDesc);
+            opaquePrepassShadedPso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(CullMode.Back, reverseZDepthReadOnly));
             opaquePrepassShadedPso.Name = "Fensalir.PbrMeshOpaquePrepassShadedPso";
 
-            var doubleSidedPrepassShadedDesc = doubleSidedDesc;
-            doubleSidedPrepassShadedDesc.DepthStencilState = reverseZDepthReadOnly;
-            doubleSidedPrepassShadedPso = fensalirDevice.Device.CreateGraphicsPipelineState(doubleSidedPrepassShadedDesc);
+            doubleSidedPrepassShadedPso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(CullMode.None, reverseZDepthReadOnly));
             doubleSidedPrepassShadedPso.Name = "Fensalir.PbrMeshDoubleSidedPrepassShadedPso";
 
-            var depthPrepassOpaqueDesc = new GraphicsPipelineStateDescription
-            {
-                RootSignature = bindless.RootSignature,
-                VertexShader = depthVs.ToArray(),
-                BlendState = BlendDescription.Opaque,
-                SampleMask = uint.MaxValue,
-                RasterizerState = new RasterizerDescription
-                {
-                    FillMode = FillMode.Solid,
-                    CullMode = CullMode.Back,
-                    FrontCounterClockwise = true,
-                    DepthClipEnable = true,
-                },
-                DepthStencilState = reverseZDepthWrite,
-                InputLayout = new InputLayoutDescription([]),
-                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [],
-                DepthStencilFormat = DepthFormat,
-                SampleDescription = new SampleDescription(1, 0),
-            };
-            depthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(depthPrepassOpaqueDesc);
+            depthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(depthVs.ToArray(), null, CullMode.Back));
             depthPrepassOpaquePso.Name = "Fensalir.DepthPrepassOpaquePso";
 
-            var depthPrepassMaskDesc = depthPrepassOpaqueDesc;
-            depthPrepassMaskDesc.PixelShader = depthPs.ToArray();
-            depthPrepassMaskDesc.RasterizerState = new RasterizerDescription
-            {
-                FillMode = FillMode.Solid,
-                CullMode = CullMode.None,
-                FrontCounterClockwise = true,
-                DepthClipEnable = true,
-            };
-            depthPrepassMaskPso = fensalirDevice.Device.CreateGraphicsPipelineState(depthPrepassMaskDesc);
+            depthPrepassMaskPso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(depthVs.ToArray(), depthPs.ToArray(), CullMode.None));
             depthPrepassMaskPso.Name = "Fensalir.DepthPrepassMaskPso";
 
-            var indirectDepthPrepassDesc = new GraphicsPipelineStateDescription
-            {
-                RootSignature = bindless.RootSignature,
-                VertexShader = vs.ToArray(),
-                BlendState = BlendDescription.Opaque,
-                SampleMask = uint.MaxValue,
-                RasterizerState = new RasterizerDescription
-                {
-                    FillMode = FillMode.Solid,
-                    CullMode = CullMode.Back,
-                    FrontCounterClockwise = true,
-                    DepthClipEnable = true,
-                },
-                DepthStencilState = reverseZDepthWrite,
-                InputLayout = new InputLayoutDescription([]),
-                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [],
-                DepthStencilFormat = DepthFormat,
-                SampleDescription = new SampleDescription(1, 0),
-            };
-            indirectDepthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(indirectDepthPrepassDesc);
+            indirectDepthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(vs.ToArray(), null, CullMode.Back));
             indirectDepthPrepassOpaquePso.Name = "Fensalir.IndirectDepthPrepassOpaquePso";
 
             anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
@@ -624,6 +596,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         bool transitionForComputeRead = true)
     {
         ArgumentNullException.ThrowIfNull(indirectPass);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
         depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
 
         var dsv = dsvHeap!.GetCPUDescriptorHandleForHeapStart();

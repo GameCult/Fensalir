@@ -168,9 +168,13 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         PbrFrameCameraGpu cam = camBuf[0];
 
         float2 currNdc = float2(currUv.x * 2.0f - 1.0f, 1.0f - currUv.y * 2.0f);
-        float4 worldH = mul(float4(currNdc, 0.0001f, 1.0f), cam.InvViewProjUnjittered);
-        float3 worldP = worldH.xyz / max(abs(worldH.w), 1e-6f) * (worldH.w < 0.0f ? -1.0f : 1.0f);
-        float4 prevClip = mul(float4(worldP, 1.0f), cam.PrevViewProjUnjittered);
+        float4 nearH = mul(float4(currNdc, 0.5f, 1.0f), cam.InvViewProjUnjittered);
+        float4 farH = mul(float4(currNdc, 0.05f, 1.0f), cam.InvViewProjUnjittered);
+        float3 nearP = nearH.xyz / max(abs(nearH.w), 1e-6f) * (nearH.w < 0.0f ? -1.0f : 1.0f);
+        float3 farP = farH.xyz / max(abs(farH.w), 1e-6f) * (farH.w < 0.0f ? -1.0f : 1.0f);
+        float3 rayDir = normalize(farP - nearP);
+        // Transform pure direction (w = 0) so sky reprojection has zero camera translation parallax.
+        float4 prevClip = mul(float4(rayDir, 0.0f), cam.PrevViewProjUnjittered);
         float2 prevNdc = prevClip.xy / max(prevClip.w, 1e-6f);
         velocityUv = (currNdc - prevNdc) * float2(0.5f, -0.5f);
     }

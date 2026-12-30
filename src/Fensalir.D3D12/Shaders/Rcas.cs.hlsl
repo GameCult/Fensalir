@@ -64,10 +64,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     // Adaptive lobe weight limited to prevent ringing/overshoot.
     float hitMin = min(mn4L, eL) / max(4.0f * mx4L, 1e-5f);
-    float hitMax = (1.0f - max(mx4L, eL)) / max(4.0f * mn4L - 4.0f, -1e-5f);
+    float hitMax = (1.0f - max(mx4L, eL)) / min(4.0f * mn4L - 4.0f, -1e-5f);
     float lobeL = max(-hitMin, min(hitMax, 0.0f));
     float rcasLimit = lerp(0.0f, -0.1875f, saturate(gRoot.Sharpness));
-    float lobe = max(rcasLimit, min(lobeL, 0.0f)) * saturate(gRoot.Sharpness) * 1.35f;
+    float lobe = max(rcasLimit, min(lobeL, 0.0f));
 
     // Gentle high-contrast dampening to keep HDR highlights clean.
     float norm = 1.0f / max(1.0f + 4.0f * lobe, 1e-4f);

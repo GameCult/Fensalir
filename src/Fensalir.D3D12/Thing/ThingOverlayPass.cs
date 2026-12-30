@@ -30,17 +30,18 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     private readonly uint height;
 
     private ThingHostHandle* host;
-    private readonly ID3D12PipelineState rectPso;
-    private readonly ID3D12PipelineState hbDrawPso;
-    private readonly ID3D12PipelineState hbPaintPso;
-    private readonly BindlessSampler linearClampSampler;
+    private ID3D12PipelineState? rectPso;
+    private ID3D12PipelineState? hbDrawPso;
+    private ID3D12PipelineState? hbPaintPso;
+    private BindlessSampler linearClampSampler;
 
-    private readonly D3D12TrackedResource atlasTracked;
-    private ID3D12Resource atlasBuffer;
+    private D3D12TrackedResource? atlasTracked;
+    private ID3D12Resource? atlasBuffer;
     private BindlessSrv atlasSrv;
     private ulong currentAtlasEpoch;
 
-    private readonly PerFrameBuffers[] frameBuffers = new PerFrameBuffers[FrameRing.DefaultFrameCount];
+    private readonly int frameCount;
+    private readonly PerFrameBuffers?[] frameBuffers;
     private readonly Dictionary<int, List<ID3D12Resource>> slotAtlasUploads = [];
 
     private const int InitialInstanceCapacity = 2048;
@@ -54,13 +55,21 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         uint height,
         string clientName = "fensalir.host",
         string? fontPath = null,
-        uint totalTexels = DefaultAtlasTotalTexels)
+        uint totalTexels = DefaultAtlasTotalTexels,
+        int frameCount = FrameRing.DefaultFrameCount)
     {
         this.fensalirDevice = fensalirDevice ?? throw new ArgumentNullException(nameof(fensalirDevice));
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+
         this.width = Math.Max(1u, width);
         this.height = Math.Max(1u, height);
         this.totalTexels = totalTexels;
+        this.frameCount = frameCount;
+        frameBuffers = new PerFrameBuffers?[frameCount];
 
         var abi = ThingNative.thing_ffi_abi_version();
         if (abi != ThingNative.THING_FFI_ABI_VERSION)
@@ -101,49 +110,57 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             host = created;
         }
 
-        if (!string.IsNullOrWhiteSpace(fontPath) && File.Exists(fontPath))
+        try
         {
-            RegisterFace(File.ReadAllBytes(fontPath));
-        }
-
-        // Create GPU glyph atlas (Linear RGBA32I StructuredBuffer)
-        atlasBuffer = fensalirDevice.Device.CreateCommittedResource(
-            HeapType.Default,
-            ResourceDescription.Buffer((ulong)totalTexels * BytesPerTexel),
-            ResourceStates.Common);
-        atlasTracked = new D3D12TrackedResource(atlasBuffer, ResourceStates.Common, "Fensalir.ThingAtlas", ownsResource: false);
-        atlasSrv = bindless.AllocateSrv(atlasBuffer, new ShaderResourceViewDescription
-        {
-            Format = Format.Unknown,
-            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-            Shader4ComponentMapping = ShaderComponentMapping.Default,
-            Buffer = new BufferShaderResourceView
+            if (!string.IsNullOrWhiteSpace(fontPath) && File.Exists(fontPath))
             {
-                FirstElement = 0,
-                NumElements = totalTexels,
-                StructureByteStride = BytesPerTexel,
-            },
-        });
+                RegisterFace(File.ReadAllBytes(fontPath));
+            }
 
-        for (var i = 0; i < frameBuffers.Length; i++)
-        {
-            frameBuffers[i] = new PerFrameBuffers(fensalirDevice.Device, bindless, i);
+            // Create GPU glyph atlas (Linear RGBA32I StructuredBuffer)
+            atlasBuffer = fensalirDevice.Device.CreateCommittedResource(
+                HeapType.Default,
+                ResourceDescription.Buffer((ulong)totalTexels * BytesPerTexel),
+                ResourceStates.Common);
+            atlasTracked = new D3D12TrackedResource(atlasBuffer, ResourceStates.Common, "Fensalir.ThingAtlas", ownsResource: false);
+            atlasSrv = bindless.AllocateSrv(atlasBuffer, new ShaderResourceViewDescription
+            {
+                Format = Format.Unknown,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = totalTexels,
+                    StructureByteStride = BytesPerTexel,
+                },
+            });
+
+            for (var i = 0; i < frameBuffers.Length; i++)
+            {
+                frameBuffers[i] = new PerFrameBuffers(fensalirDevice.Device, bindless, i);
+            }
+
+            linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
+
+            // Compile ThingRect + runtime HarfBuzz 15.2.0 HLSL shaders
+            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var compiler = new DxcShaderCompiler();
+            var rectVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ThingRect.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+            var rectPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ThingRect.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
+
+            var (hbDrawVs, hbDrawPs) = CompileHarfBuzzShaders(compiler, includePaint: false);
+            var (hbPaintVs, hbPaintPs) = CompileHarfBuzzShaders(compiler, includePaint: true);
+
+            rectPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, rectVs, rectPs, "Fensalir.ThingRectPso");
+            hbDrawPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, hbDrawVs, hbDrawPs, "Fensalir.ThingHbDrawPso");
+            hbPaintPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, hbPaintVs, hbPaintPs, "Fensalir.ThingHbPaintPso");
         }
-
-        linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
-
-        // Compile ThingRect + runtime HarfBuzz 15.2.0 HLSL shaders
-        var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
-        var compiler = new DxcShaderCompiler();
-        var rectVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ThingRect.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
-        var rectPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ThingRect.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
-
-        var (hbDrawVs, hbDrawPs) = CompileHarfBuzzShaders(compiler, includePaint: false);
-        var (hbPaintVs, hbPaintPs) = CompileHarfBuzzShaders(compiler, includePaint: true);
-
-        rectPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, rectVs, rectPs, "Fensalir.ThingRectPso");
-        hbDrawPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, hbDrawVs, hbDrawPs, "Fensalir.ThingHbDrawPso");
-        hbPaintPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, hbPaintVs, hbPaintPs, "Fensalir.ThingHbPaintPso");
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     public string HarfBuzzVersion { get; }
@@ -152,6 +169,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public uint LastInstanceCount { get; private set; }
     public uint LastAtlasChunkCount { get; private set; }
     public uint SkippedEmbedCount { get; private set; }
+    public uint SkippedImageCount { get; private set; }
     public List<string> LastDiagnostics { get; } = [];
 
     public (uint FaceId, uint FontId) RegisterFace(byte[] fontBytes, uint faceIndex = 0u)
@@ -246,8 +264,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         float scale = 1.0f)
     {
         EnsureAlive();
-
-        // Free staging upload buffers from this frame slot's previous completed submission.
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
         if (slotAtlasUploads.TryGetValue(frameSlotIndex, out var oldUploads))
         {
             foreach (var res in oldUploads)
@@ -291,7 +309,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         ApplyAtlasDelta(commandList, oldUploads, in gpu->atlas_delta);
 
-        var fb = frameBuffers[Math.Clamp(frameSlotIndex, 0, frameBuffers.Length - 1)];
+        var fb = frameBuffers[frameSlotIndex]!;
         fb.Upload(gpu);
 
         LastBatchCount = gpu->batches_len;
@@ -337,6 +355,12 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 continue;
             }
 
+            if (batch.kind == ThingNative.THING_BATCH_IMAGE)
+            {
+                SkippedImageCount++;
+                continue;
+            }
+
             if (batch.has_scissor != 0u)
             {
                 var left = Math.Clamp((int)MathF.Floor(batch.scissor.x * scale), 0, (int)width);
@@ -364,14 +388,13 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             {
                 case ThingNative.THING_BATCH_SOLID_RECT:
                 case ThingNative.THING_BATCH_GRADIENT_RECT:
-                case ThingNative.THING_BATCH_IMAGE:
-                    commandList.SetPipelineState(rectPso);
+                    commandList.SetPipelineState(rectPso!);
                     break;
                 case ThingNative.THING_BATCH_HBGPU_DRAW:
-                    commandList.SetPipelineState(hbDrawPso);
+                    commandList.SetPipelineState(hbDrawPso!);
                     break;
                 case ThingNative.THING_BATCH_HBGPU_PAINT:
-                    commandList.SetPipelineState(hbPaintPso);
+                    commandList.SetPipelineState(hbPaintPso!);
                     break;
                 default:
                     continue;
@@ -407,7 +430,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             return;
         }
 
-        atlasTracked.Transition(commandList, ResourceStates.CopyDest);
+        atlasTracked!.Transition(commandList, ResourceStates.CopyDest);
 
         for (uint i = 0; i < delta.chunks_len; i++)
         {
@@ -440,10 +463,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 uploadBuf.Unmap(0, null);
             }
 
-            commandList.CopyBufferRegion(atlasBuffer, dstOffsetBytes, uploadBuf, 0, chunk.byte_len);
+            commandList.CopyBufferRegion(atlasBuffer!, dstOffsetBytes, uploadBuf, 0, chunk.byte_len);
         }
 
-        atlasTracked.Transition(commandList, ResourceStates.PixelShaderResource);
+        atlasTracked!.Transition(commandList, ResourceStates.PixelShaderResource);
     }
 
     private static (ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps) CompileHarfBuzzShaders(
@@ -775,17 +798,33 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         slotAtlasUploads.Clear();
 
-        foreach (var fb in frameBuffers)
+        for (var i = 0; i < frameBuffers.Length; i++)
         {
-            fb.Dispose();
+            frameBuffers[i]?.Dispose();
+            frameBuffers[i] = null;
         }
 
-        bindless.Free(atlasSrv);
-        atlasBuffer.Dispose();
-        bindless.Free(linearClampSampler);
-        hbPaintPso.Dispose();
-        hbDrawPso.Dispose();
-        rectPso.Dispose();
+        if (atlasSrv.IsValid)
+        {
+            bindless.Free(atlasSrv);
+            atlasSrv = default;
+        }
+
+        atlasBuffer?.Dispose();
+        atlasBuffer = null;
+
+        if (linearClampSampler.IsValid)
+        {
+            bindless.Free(linearClampSampler);
+            linearClampSampler = default;
+        }
+
+        hbPaintPso?.Dispose();
+        hbPaintPso = null;
+        hbDrawPso?.Dispose();
+        hbDrawPso = null;
+        rectPso?.Dispose();
+        rectPso = null;
 
         if (host != null)
         {
@@ -821,14 +860,14 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         public void Upload(ThingGpuFrameView* gpu)
         {
-            CopyBuffer(instanceBuffer, gpu->instances_ptr, gpu->instances_len, InitialInstanceCapacity, Unsafe.SizeOf<ThingGpuInstance>());
-            ClipCount = Math.Min(gpu->clips_len, (uint)InitialClipCapacity);
-            CopyBuffer(clipBuffer, gpu->clips_ptr, ClipCount, InitialClipCapacity, Unsafe.SizeOf<ThingGpuClipRect>());
-            StopCount = Math.Min(gpu->stops_len, (uint)InitialStopCapacity);
-            CopyBuffer(stopBuffer, gpu->stops_ptr, StopCount, InitialStopCapacity, Unsafe.SizeOf<ThingGradientStop>());
+            CopyBuffer(instanceBuffer, gpu->instances_ptr, gpu->instances_len, InitialInstanceCapacity, Unsafe.SizeOf<ThingGpuInstance>(), "instances");
+            CopyBuffer(clipBuffer, gpu->clips_ptr, gpu->clips_len, InitialClipCapacity, Unsafe.SizeOf<ThingGpuClipRect>(), "clips");
+            ClipCount = gpu->clips_len;
+            CopyBuffer(stopBuffer, gpu->stops_ptr, gpu->stops_len, InitialStopCapacity, Unsafe.SizeOf<ThingGradientStop>(), "stops");
+            StopCount = gpu->stops_len;
         }
 
-        private static void CopyBuffer(ID3D12Resource buffer, void* src, uint count, int capacity, int stride)
+        private static void CopyBuffer(ID3D12Resource buffer, void* src, uint count, int capacity, int stride, string label)
         {
             if (src == null || count == 0u)
             {
@@ -837,7 +876,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
             if (count > capacity)
             {
-                throw new InvalidOperationException($"Thing overlay buffer overflow: {count} > {capacity}.");
+                throw new InvalidOperationException($"Thing overlay {label} buffer overflow: {count} > {capacity}.");
             }
 
             var byteLen = (ulong)count * (ulong)stride;

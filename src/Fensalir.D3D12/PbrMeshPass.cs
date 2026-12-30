@@ -28,14 +28,28 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private D3D12TrackedResource depthTarget;
     private BindlessSrv hdrColorSrv;
 
-    private readonly ID3D12Resource?[] instanceBuffers = new ID3D12Resource?[FrameRing.DefaultFrameCount];
-    private readonly BindlessSrv[] instanceSrvs = new BindlessSrv[FrameRing.DefaultFrameCount];
+    private readonly ID3D12Resource?[] instanceBuffers;
+    private readonly BindlessSrv[] instanceSrvs;
+    private readonly int frameCount;
     private readonly int instanceCapacity = 1024;
 
-    public PbrMeshPass(FensalirDevice fensalirDevice, BindlessHeap bindless, uint width, uint height)
+    public PbrMeshPass(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless,
+        uint width,
+        uint height,
+        int frameCount = FrameRing.DefaultFrameCount)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+
+        this.frameCount = frameCount;
+        instanceBuffers = new ID3D12Resource?[frameCount];
+        instanceSrvs = new BindlessSrv[frameCount];
 
         Width = Math.Max(1u, width);
         Height = Math.Max(1u, height);
@@ -56,7 +70,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             {
                 FillMode = FillMode.Solid,
                 CullMode = CullMode.None,
-                FrontCounterClockwise = false,
+                FrontCounterClockwise = true,
                 DepthClipEnable = true,
             },
             DepthStencilState = DepthStencilDescription.Default,
@@ -82,7 +96,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         (hdrColor, hdrColorSrv, depthTarget) = CreateTargets(fensalirDevice.Device, Width, Height);
 
         var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
-        for (var i = 0; i < FrameRing.DefaultFrameCount; i++)
+        for (var i = 0; i < frameCount; i++)
         {
             var buf = fensalirDevice.Device.CreateCommittedResource(
                 HeapType.Upload,
@@ -120,9 +134,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
         IReadOnlyList<DrawItem> drawItems,
         Color4 clearColor)
     {
-        var slotIdx = Math.Clamp(frameSlotIndex, 0, instanceBuffers.Length - 1);
-        var instBuf = instanceBuffers[slotIdx]!;
-        var instSrv = instanceSrvs[slotIdx];
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        var instBuf = instanceBuffers[frameSlotIndex]!;
+        var instSrv = instanceSrvs[frameSlotIndex];
 
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var commands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);

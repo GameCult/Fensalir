@@ -16,7 +16,7 @@ public sealed class Cut2PbrAndThingOverlayTests
     private const uint Height = 720;
 
     private const string NakovalnyaGlb = @"F:\Projects\Aetheria\GameData\Mods\aetheria.nakovalnya\ship.glb";
-    private const string ScarabGlb = @"F:\Projects\Aetheria\GameData\Mods\aetheria.scarab-corvette\ship.glb";
+    private const string ArsenalDepotGlb = @"F:\Projects\Aetheria\GameData\Mods\aetheria.arsenal-depot\ship.glb";
 
     [Fact]
     public void ThingGpuInstance_LayoutMatchesAbiV2_116Bytes()
@@ -29,7 +29,7 @@ public sealed class Cut2PbrAndThingOverlayTests
     public void Cut2_RenderRealShipsAndThingOverlay_10Frames_ZeroValidationErrors()
     {
         Assert.True(File.Exists(NakovalnyaGlb), $"Missing Nakovalnya GLB: {NakovalnyaGlb}");
-        Assert.True(File.Exists(ScarabGlb), $"Missing Scarab GLB: {ScarabGlb}");
+        Assert.True(File.Exists(ArsenalDepotGlb), $"Missing Arsenal Depot GLB: {ArsenalDepotGlb}");
 
         var repoRoot = FindRepoRoot();
         var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
@@ -44,7 +44,7 @@ public sealed class Cut2PbrAndThingOverlayTests
             enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
-        using var pbrPass = new PbrMeshPass(device, bindless, Width, Height);
+        using var pbrPass = new PbrMeshPass(device, bindless, Width, Height, frameCount: frameRing.FrameCount);
         using var postPass = new PostPass(device, bindless, Width, Height);
         using var thingPass = new ThingOverlayPass(
             device,
@@ -52,10 +52,11 @@ public sealed class Cut2PbrAndThingOverlayTests
             Width,
             Height,
             clientName: "fensalir.cut2",
-            fontPath: fontPath);
+            fontPath: fontPath,
+            frameCount: frameRing.FrameCount);
 
         using var nakovalnya = GltfMeshLoader.LoadFromFile(device, bindless, NakovalnyaGlb);
-        using var scarab = GltfMeshLoader.LoadFromFile(device, bindless, ScarabGlb);
+        using var arsenalDepot = GltfMeshLoader.LoadFromFile(device, bindless, ArsenalDepotGlb);
 
         // Configure Thing 2.1 theme colors for HUD card & border.
         thingPass.SetThemeColors(
@@ -77,7 +78,7 @@ public sealed class Cut2PbrAndThingOverlayTests
 
         // Normalize both ships to comparable visual scale so both read clearly side by side.
         var nakScale = 2.6f / MathF.Max(nakovalnya.BoundingRadius, 0.001f);
-        var scarabScale = 1.6f / MathF.Max(scarab.BoundingRadius, 0.001f);
+        var depotScale = 2.1f / MathF.Max(arsenalDepot.BoundingRadius, 0.001f);
 
         var cameraPos = new Vector3(0.0f, 2.2f, 7.2f);
         var target = new Vector3(0.0f, -0.1f, 0.0f);
@@ -107,12 +108,12 @@ public sealed class Cut2PbrAndThingOverlayTests
                 Matrix4x4.CreateRotationY(angle) *
                 Matrix4x4.CreateTranslation(0.9f, -0.35f, 0.0f);
 
-            var scarabWorld =
-                Matrix4x4.CreateTranslation(-scarab.Center) *
-                Matrix4x4.CreateScale(scarabScale) *
-                Matrix4x4.CreateRotationX(-0.08f) *
-                Matrix4x4.CreateRotationY(angle + 0.65f) *
-                Matrix4x4.CreateTranslation(-2.6f, 0.45f, 0.8f);
+            var depotWorld =
+                Matrix4x4.CreateTranslation(-arsenalDepot.Center) *
+                Matrix4x4.CreateScale(depotScale) *
+                Matrix4x4.CreateRotationX(0.08f) *
+                Matrix4x4.CreateRotationY(-angle * 0.6f + 0.5f) *
+                Matrix4x4.CreateTranslation(-2.6f, 0.15f, 0.4f);
 
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
                 CommandListType.Direct,
@@ -127,7 +128,7 @@ public sealed class Cut2PbrAndThingOverlayTests
                 cameraPos,
                 [
                     new PbrMeshPass.DrawItem(nakovalnya, nakWorld),
-                    new PbrMeshPass.DrawItem(scarab, scarabWorld),
+                    new PbrMeshPass.DrawItem(arsenalDepot, depotWorld),
                 ],
                 clearSpace);
 
@@ -378,7 +379,7 @@ public sealed class Cut2PbrAndThingOverlayTests
         // children (3)
         w.Array(3);
         WriteTextNode("hud-title", "AETHERIA // FENSALIR v2");
-        WriteTextNode("hud-ships", "NAKOVALNYA + SCARAB CORVETTE");
+        WriteTextNode("hud-ships", "NAKOVALNYA + ARSENAL DEPOT");
         WriteTextNode("hud-pipe", "SM 6.6 BINDLESS | ACES 2.0 | THING 2.1");
 
         // commands (0)

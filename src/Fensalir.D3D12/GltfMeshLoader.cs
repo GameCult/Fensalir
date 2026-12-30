@@ -132,7 +132,6 @@ public sealed unsafe class GltfMeshLoader
             throw new FileNotFoundException($"glTF asset not found: {glbPath}", glbPath);
         }
 
-        var model = ModelRoot.Load(glbPath);
         var vertices = new List<PbrVertex>();
         var indices = new List<uint>();
         var subMeshes = new List<PbrSubMesh>();
@@ -150,11 +149,15 @@ public sealed unsafe class GltfMeshLoader
             CommandListType.Direct,
             uploadAllocator);
         uploadCmd.Name = $"Fensalir.GltfUpload.{Path.GetFileName(glbPath)}";
+        var cmdClosed = false;
 
-        var boundsMin = new Vector3(float.PositiveInfinity);
-        var boundsMax = new Vector3(float.NegativeInfinity);
+        try
+        {
+            var model = ModelRoot.Load(glbPath);
+            var boundsMin = new Vector3(float.PositiveInfinity);
+            var boundsMax = new Vector3(float.NegativeInfinity);
 
-        uint GetOrCreateMaterial(Material? mat)
+            uint GetOrCreateMaterial(Material? mat)
         {
             if (mat is not null && materialIndexMap.TryGetValue(mat, out var existing))
             {
@@ -320,6 +323,11 @@ public sealed unsafe class GltfMeshLoader
         var nodes = model.DefaultScene?.VisualChildren ?? model.LogicalNodes;
         void VisitNode(SharpGLTF.Schema2.Node node)
         {
+            if (IsNonRenderableHelperNode(node.Name))
+            {
+                return;
+            }
+
             if (node.Mesh is not null)
             {
                 var worldMatrix = node.WorldMatrix;
@@ -377,9 +385,6 @@ public sealed unsafe class GltfMeshLoader
 
         if (vertices.Count == 0 || indices.Count == 0 || subMeshes.Count == 0)
         {
-            uploadCmd.Close();
-            foreach (var r in uploadResources) r.Dispose();
-            foreach (var r in resources) r.Dispose();
             throw new InvalidOperationException($"glTF asset '{glbPath}' contains no drawable triangle geometry.");
         }
 
@@ -402,6 +407,7 @@ public sealed unsafe class GltfMeshLoader
         _ = matBuf;
 
         uploadCmd.Close();
+        cmdClosed = true;
         fensalirDevice.DirectQueue.ExecuteCommandList(uploadCmd);
         fensalirDevice.WaitForIdle();
 
@@ -409,6 +415,7 @@ public sealed unsafe class GltfMeshLoader
         {
             upload.Dispose();
         }
+        uploadResources.Clear();
 
         return new GltfGpuMesh(
             bindless,
@@ -421,6 +428,48 @@ public sealed unsafe class GltfMeshLoader
             boundsMax,
             resources,
             allocatedSrvs);
+        }
+        catch
+        {
+            if (!cmdClosed)
+            {
+                try { uploadCmd.Close(); } catch { }
+            }
+
+            foreach (var srv in allocatedSrvs)
+            {
+                bindless.Free(srv);
+            }
+
+            foreach (var upload in uploadResources)
+            {
+                upload.Dispose();
+            }
+
+            foreach (var resource in resources)
+            {
+                resource.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    private static bool IsNonRenderableHelperNode(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        var trimmed = name.Trim();
+        return trimmed.Equals("Map Icon", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("map", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("collider", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("collision", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("collider", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("map_icon", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("map icon", StringComparison.OrdinalIgnoreCase);
     }
 
     private static (ID3D12Resource Buffer, BindlessSrv Srv) CreateStructuredBuffer<T>(

@@ -90,9 +90,10 @@ float3 PerturbNormal(float3 worldPos, float3 baseN, float2 uv, float3 mapNormal,
         return n;
     }
 
-    float3 t = normalize(dp1 * duv2.y - dp2 * duv1.y);
+    float invSign = (det < 0.0f) ? -1.0f : 1.0f;
+    float3 t = normalize((dp1 * duv2.y - dp2 * duv1.y) * invSign);
     t = normalize(t - n * dot(n, t));
-    float3 b = cross(n, t);
+    float3 b = cross(n, t) * invSign;
 
     float3 tsN = mapNormal * 2.0f - 1.0f;
     tsN.xy *= scale;

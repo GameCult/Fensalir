@@ -58,7 +58,7 @@ public sealed class AsyncComputeQueue : IDisposable
     /// Records compute work on CommandListType.Compute, executes it on ComputeQueue,
     /// signals computeToDirectFence, and returns a typed <see cref="ComputeToken"/>.
     /// </summary>
-    public ComputeToken Submit(
+    internal ComputeToken Submit(
         ID3D12CommandAllocator computeAllocator,
         BindlessHeap bindlessHeap,
         Action<ID3D12GraphicsCommandList> record)

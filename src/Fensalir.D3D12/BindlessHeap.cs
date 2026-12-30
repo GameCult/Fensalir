@@ -86,22 +86,46 @@ public sealed class BindlessHeap : IDisposable
     public BindlessSrv AllocateSrv(ID3D12Resource resource, ShaderResourceViewDescription? desc = null)
     {
         var index = RentResourceSlot();
-        device.CreateShaderResourceView(resource, desc, GetResourceCpuHandle(index));
-        return new BindlessSrv(index);
+        try
+        {
+            device.CreateShaderResourceView(resource, desc, GetResourceCpuHandle(index));
+            return new BindlessSrv(index);
+        }
+        catch
+        {
+            ReleaseResourceSlot(index);
+            throw;
+        }
     }
 
     public BindlessUav AllocateUav(ID3D12Resource resource, ID3D12Resource? counterResource = null, UnorderedAccessViewDescription? desc = null)
     {
         var index = RentResourceSlot();
-        device.CreateUnorderedAccessView(resource, counterResource, desc, GetResourceCpuHandle(index));
-        return new BindlessUav(index);
+        try
+        {
+            device.CreateUnorderedAccessView(resource, counterResource, desc, GetResourceCpuHandle(index));
+            return new BindlessUav(index);
+        }
+        catch
+        {
+            ReleaseResourceSlot(index);
+            throw;
+        }
     }
 
     public BindlessSampler AllocateSampler(SamplerDescription desc)
     {
         var index = RentSamplerSlot();
-        device.CreateSampler(ref desc, GetSamplerCpuHandle(index));
-        return new BindlessSampler(index);
+        try
+        {
+            device.CreateSampler(ref desc, GetSamplerCpuHandle(index));
+            return new BindlessSampler(index);
+        }
+        catch
+        {
+            ReleaseSamplerSlot(index);
+            throw;
+        }
     }
 
     public void Free(BindlessSrv srv)

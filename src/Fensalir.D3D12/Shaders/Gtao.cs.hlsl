@@ -90,9 +90,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 viewNormal = ReconstructViewNormal(depthTex, int2(px), viewPos, invSize);
     float3 viewDir = normalize(-viewPos);
 
-    // Screen-space radius scaled by projected distance.
+    // Screen-space radius scaled by projected distance derived from InvProj._22 (= tan(fovY * 0.5)).
     float dist = max(-viewPos.z, 0.1f);
-    float projScale = gRoot.Height * 0.5f * rcp(tan(0.5f * 0.959931f)); // approx FOV
+    float projScale = gRoot.Height * 0.5f * rcp(max(abs(gRoot.InvProj._22), 1e-5f));
     float pixelRadius = clamp(gRoot.Radius * projScale / dist, 3.0f, 48.0f);
 
     float noise = InterleavedGradientNoise(float2(px));

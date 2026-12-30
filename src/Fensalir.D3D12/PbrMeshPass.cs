@@ -49,10 +49,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly ID3D12PipelineState? doubleSidedPrepassShadedPso;
     private readonly ID3D12PipelineState? depthPrepassOpaquePso;
     private readonly ID3D12PipelineState? depthPrepassMaskPso;
-    private readonly BindlessSampler anisoWrapSampler = BindlessSampler.Invalid;
-    private readonly BindlessSampler linearClampSampler = BindlessSampler.Invalid;
+    private BindlessSampler anisoWrapSampler = BindlessSampler.Invalid;
+    private BindlessSampler linearClampSampler = BindlessSampler.Invalid;
     private readonly ID3D12DescriptorHeap? rtvHeap;
     private readonly ID3D12DescriptorHeap? dsvHeap;
+    private uint dsvIncrementSize;
 
     private D3D12TrackedResource? hdrColor;
     private D3D12TrackedResource? depthTarget;
@@ -231,8 +232,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
             rtvHeap.Name = "Fensalir.PbrHdrRtvHeap";
 
             dsvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
-                DescriptorHeapType.DepthStencilView, 1, DescriptorHeapFlags.None));
+                DescriptorHeapType.DepthStencilView, 2, DescriptorHeapFlags.None));
             dsvHeap.Name = "Fensalir.PbrDsvHeap";
+            dsvIncrementSize = fensalirDevice.Device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
 
             (hdrColor, hdrColorSrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
 
@@ -313,6 +315,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public BindlessSrv DepthSrv => depthSrv;
     public CpuDescriptorHandle HdrRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle DepthDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart();
+    public CpuDescriptorHandle DepthReadOnlyDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize;
 
     public readonly record struct DrawItem(GltfGpuMesh Mesh, Matrix4x4 WorldTransform);
 
@@ -559,7 +562,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         if (usedDepthPrepass)
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthRead);
-            commandList.OMSetRenderTargets(rtv, dsv);
+            commandList.OMSetRenderTargets(rtv, DepthReadOnlyDsv);
             commandList.ClearRenderTargetView(rtv, clearColor);
         }
         else
@@ -681,9 +684,21 @@ public sealed unsafe class PbrMeshPass : IDisposable
             {
                 Format = DepthFormat,
                 ViewDimension = DepthStencilViewDimension.Texture2D,
+                Flags = DepthStencilViewFlags.None,
                 Texture2D = new Texture2DDepthStencilView { MipSlice = 0 },
             },
             dsvHeap!.GetCPUDescriptorHandleForHeapStart());
+
+        device.CreateDepthStencilView(
+            depthRes,
+            new DepthStencilViewDescription
+            {
+                Format = DepthFormat,
+                ViewDimension = DepthStencilViewDimension.Texture2D,
+                Flags = DepthStencilViewFlags.ReadOnlyDepth,
+                Texture2D = new Texture2DDepthStencilView { MipSlice = 0 },
+            },
+            dsvHeap.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize);
 
         var dSrv = bindless.AllocateSrv(depthRes, new ShaderResourceViewDescription
         {
@@ -743,8 +758,16 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
         hdrColor?.Dispose();
         depthTarget?.Dispose();
-        bindless.Free(linearClampSampler);
-        bindless.Free(anisoWrapSampler);
+        if (linearClampSampler.IsValid)
+        {
+            bindless.Free(linearClampSampler);
+            linearClampSampler = BindlessSampler.Invalid;
+        }
+        if (anisoWrapSampler.IsValid)
+        {
+            bindless.Free(anisoWrapSampler);
+            anisoWrapSampler = BindlessSampler.Invalid;
+        }
         dsvHeap?.Dispose();
         rtvHeap?.Dispose();
         depthPrepassMaskPso?.Dispose();

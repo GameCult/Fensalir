@@ -103,11 +103,11 @@ void main(
         float3 c01 = normalize(ReconstructViewPos(float2(uvMin.x, uvMax.y), 0.5f, p.InvProj)); // bottom-left
         float3 c11 = normalize(ReconstructViewPos(float2(uvMax.x, uvMax.y), 0.5f, p.InvProj)); // bottom-right
 
-        // Inward-pointing plane normals passing through view origin (0,0,0).
-        float3 planeL = normalize(cross(c00, c01));
-        float3 planeR = normalize(cross(c11, c10));
-        float3 planeT = normalize(cross(c10, c00));
-        float3 planeB = normalize(cross(c01, c11));
+        // Inward-pointing plane normals passing through view origin (0,0,0) in RH view space.
+        float3 planeL = normalize(cross(c01, c00));
+        float3 planeR = normalize(cross(c10, c11));
+        float3 planeT = normalize(cross(c00, c10));
+        float3 planeB = normalize(cross(c11, c01));
 
         // Reverse-Z: maxDepth is closest (-z smallest), minDepth is farthest (-z largest).
         float nearZ = -ReconstructViewPos((uvMin + uvMax) * 0.5f, maxDepth, p.InvProj).z;

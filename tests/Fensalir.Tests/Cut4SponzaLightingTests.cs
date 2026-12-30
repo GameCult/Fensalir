@@ -18,6 +18,190 @@ public sealed class Cut4SponzaLightingTests
     private const string SponzaGltfPath = @"F:\Temp\sponza\Models\Sponza\glTF\Sponza.gltf";
 
     [Fact]
+    public void LightClusterPass_SmallRangePointLights_InwardFrustumPlanes_CullAndAdmitAccurately()
+    {
+        const uint w = 128;
+        const uint h = 128; // 8x8 tiles of 16x16
+        const uint tilesX = w / LightClusterPass.TileSize;
+        const uint tilesY = h / LightClusterPass.TileSize;
+        const uint totalTiles = tilesX * tilesY;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var asyncCompute = new AsyncComputeQueue(
+            device.Device,
+            device.ComputeQueue,
+            device.DirectQueue,
+            frameRing.CurrentSlot.ComputeAllocator);
+        using var lightCluster = new LightClusterPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+
+        var view = Matrix4x4.CreateLookAt(Vector3.Zero, new Vector3(0f, 0f, -10f), Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1.0f, 0.1f, 100.0f);
+        Assert.True(Matrix4x4.Invert(proj, out var invProj));
+
+        // Reverse-Z depth for viewZ = -10.0m.
+        var clipZ = Vector4.Transform(new Vector4(0f, 0f, -10f, 1f), proj);
+        var reverseZAt10 = clipZ.Z / clipZ.W;
+
+        // Upload a uniform depth texture at z = -10.0m.
+        var rowPitch = ((w * 4u) + 255u) & ~255u;
+        var uploadBytes = new byte[rowPitch * h];
+        for (uint y = 0; y < h; y++)
+        {
+            var row = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
+                uploadBytes.AsSpan((int)(y * rowPitch), (int)(w * 4u)));
+            row.Fill(reverseZAt10);
+        }
+
+        using var depthUpload = device.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer((ulong)uploadBytes.Length),
+            ResourceStates.GenericRead);
+        var dstSpan = depthUpload.Map<byte>(0, uploadBytes.Length);
+        uploadBytes.AsSpan().CopyTo(dstSpan);
+        depthUpload.Unmap(0, null);
+
+        using var depthTex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R32_Float, w, h, 1, 1),
+            ResourceStates.CopyDest);
+        var depthSrv = bindless.AllocateSrv(depthTex, new ShaderResourceViewDescription
+        {
+            Format = Format.R32_Float,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        try
+        {
+            Vector3 WorldAtUvAndDepth(float u, float v, float linearDist)
+            {
+                var ndcX = u * 2.0f - 1.0f;
+                var ndcY = 1.0f - v * 2.0f;
+                var ray = Vector4.Transform(new Vector4(ndcX, ndcY, 0.5f, 1.0f), invProj);
+                var dir = new Vector3(ray.X / ray.W, ray.Y / ray.W, ray.Z / ray.W);
+                var scale = linearDist / MathF.Abs(dir.Z);
+                return dir * scale;
+            }
+
+            // (a) Small-range light (0.8m) dead-center in tile (2, 3).
+            var light0Pos = WorldAtUvAndDepth(2.5f / tilesX, 3.5f / tilesY, 10.0f);
+            // (b) Small-range light (1.5m) on the edge between tiles (5, 2) and (6, 2).
+            var light1Pos = WorldAtUvAndDepth(6.0f / tilesX, 2.5f / tilesY, 10.0f);
+
+            var lights = new[]
+            {
+                PunctualLightGpu.CreatePoint(light0Pos, range: 0.8f, color: Vector3.One, intensity: 10f),
+                PunctualLightGpu.CreatePoint(light1Pos, range: 1.5f, color: Vector3.One, intensity: 10f),
+            };
+
+            var headerSize = (ulong)totalTiles * 8UL;
+            var indicesSize = (ulong)totalTiles * LightClusterPass.MaxLightsPerTile * 4UL;
+            using var headerReadback = device.Device.CreateCommittedResource(
+                HeapType.Readback,
+                ResourceDescription.Buffer(headerSize),
+                ResourceStates.CopyDest);
+            using var indicesReadback = device.Device.CreateCommittedResource(
+                HeapType.Readback,
+                ResourceDescription.Buffer(indicesSize),
+                ResourceStates.CopyDest);
+
+            var slot = frameRing.BeginFrame();
+            using var cmdInit = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct,
+                slot.DirectAllocator);
+            cmdInit.CopyTextureRegion(
+                new TextureCopyLocation(depthTex, 0),
+                0, 0, 0,
+                new TextureCopyLocation(depthUpload, new PlacedSubresourceFootPrint
+                {
+                    Offset = 0,
+                    Footprint = new SubresourceFootPrint
+                    {
+                        Format = Format.R32_Float,
+                        Width = w,
+                        Height = h,
+                        Depth = 1,
+                        RowPitch = rowPitch,
+                    },
+                }),
+                null);
+            cmdInit.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                depthTex, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource));
+            cmdInit.Close();
+            device.DirectQueue.ExecuteCommandList(cmdInit);
+            var directToken = asyncCompute.SignalFromDirectQueue();
+
+            var computeToken = asyncCompute.SubmitAfterDirect(slot, bindless, directToken, computeCmd =>
+            {
+                lightCluster.RecordCompute(computeCmd, slot.Index, depthSrv, view, invProj, lights);
+            });
+            asyncCompute.WaitOnDirectQueue(computeToken);
+
+            using var cmdRead = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct,
+                slot.DirectAllocator);
+            lightCluster.TileHeaderBuffer.Transition(cmdRead, ResourceStates.CopySource);
+            lightCluster.TileIndicesBuffer.Transition(cmdRead, ResourceStates.CopySource);
+            cmdRead.CopyResource(headerReadback, lightCluster.TileHeaderBuffer.Resource);
+            cmdRead.CopyResource(indicesReadback, lightCluster.TileIndicesBuffer.Resource);
+            lightCluster.TileHeaderBuffer.Transition(cmdRead, ResourceStates.Common);
+            lightCluster.TileIndicesBuffer.Transition(cmdRead, ResourceStates.Common);
+            cmdRead.Close();
+            device.DirectQueue.ExecuteCommandList(cmdRead);
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            var headerSpan = headerReadback.Map<byte>(0, (int)headerSize);
+            var indicesSpan = indicesReadback.Map<byte>(0, (int)indicesSize);
+            try
+            {
+                var headers = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(headerSpan).ToArray();
+                var indices = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(indicesSpan).ToArray();
+
+                uint[] GetTileLights(uint tx, uint ty)
+                {
+                    var tid = ty * tilesX + tx;
+                    var offset = headers[(int)(tid * 2)];
+                    var count = headers[(int)(tid * 2 + 1)];
+                    var result = new uint[count];
+                    for (uint i = 0; i < count; i++)
+                    {
+                        result[i] = indices[(int)(offset + i)];
+                    }
+                    return result;
+                }
+
+                // (a) Light 0 (range 0.8m) must be in center tile (2, 3), excluded from distant tile (6, 6).
+                Assert.Contains(0u, GetTileLights(2, 3));
+                Assert.DoesNotContain(0u, GetTileLights(6, 6));
+
+                // (b) Light 1 (range 1.5m) on edge between (5, 2) and (6, 2) must be in BOTH adjacent tiles, excluded from distant (0, 7).
+                Assert.Contains(1u, GetTileLights(5, 2));
+                Assert.Contains(1u, GetTileLights(6, 2));
+                Assert.DoesNotContain(1u, GetTileLights(0, 7));
+            }
+            finally
+            {
+                indicesReadback.Unmap(0, null);
+                headerReadback.Unmap(0, null);
+            }
+        }
+        finally
+        {
+            if (depthSrv.IsValid)
+            {
+                bindless.Free(depthSrv);
+            }
+        }
+    }
+
+    [Fact]
     public void Cut4_RenderSponzaAtrium_PrepassAsyncGtaoContactShadowsTiledLightsSky_ZeroValidationErrors()
     {
         if (!File.Exists(SponzaGltfPath))

@@ -69,7 +69,7 @@ public sealed unsafe class SkyPass : IDisposable
         pbrPass.HdrColor.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthRead);
 
-        commandList.OMSetRenderTargets(pbrPass.HdrRtv, pbrPass.DepthDsv);
+        commandList.OMSetRenderTargets(pbrPass.HdrRtv, pbrPass.DepthReadOnlyDsv);
         commandList.RSSetViewport(new Viewport(0, 0, pbrPass.Width, pbrPass.Height, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)pbrPass.Width, (int)pbrPass.Height));
         commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);

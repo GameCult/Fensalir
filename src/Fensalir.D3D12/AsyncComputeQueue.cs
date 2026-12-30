@@ -12,8 +12,10 @@ public sealed class AsyncComputeQueue : IDisposable
     private readonly ID3D12CommandQueue computeQueue;
     private readonly ID3D12CommandQueue directQueue;
     private readonly ID3D12Fence computeToDirectFence;
+    private readonly ID3D12Fence directToComputeFence;
     private readonly ID3D12GraphicsCommandList commandList;
     private ulong nextFenceValue = 1;
+    private ulong nextDirectToComputeFenceValue = 1;
 
     public AsyncComputeQueue(
         ID3D12Device device,
@@ -27,6 +29,9 @@ public sealed class AsyncComputeQueue : IDisposable
         computeToDirectFence = device.CreateFence(0, FenceFlags.None);
         computeToDirectFence.Name = "Fensalir.ComputeToDirectFence";
 
+        directToComputeFence = device.CreateFence(0, FenceFlags.None);
+        directToComputeFence.Name = "Fensalir.DirectToComputeFence";
+
         commandList = device.CreateCommandList<ID3D12GraphicsCommandList>(
             CommandListType.Compute,
             initialAllocator);
@@ -37,6 +42,37 @@ public sealed class AsyncComputeQueue : IDisposable
     public ulong CompletedFenceValue => computeToDirectFence.CompletedValue;
 
     public ID3D12Fence Fence => computeToDirectFence;
+
+    /// <summary>
+    /// Signals a GPU fence on DirectQueue so AsyncComputeQueue can wait for DirectQueue work
+    /// (e.g. depth prepass) without any CPU stall.
+    /// </summary>
+    public ComputeToken SignalFromDirectQueue()
+    {
+        var tokenValue = nextDirectToComputeFenceValue++;
+        directQueue.Signal(directToComputeFence, tokenValue);
+        return new ComputeToken(tokenValue);
+    }
+
+    /// <summary>
+    /// Records compute work on CommandListType.Compute after waiting on the GPU for a DirectQueue token,
+    /// executes it on ComputeQueue, signals computeToDirectFence, and tracks the fence value on the slot.
+    /// Performs ZERO CPU blocking.
+    /// </summary>
+    public ComputeToken SubmitAfterDirect(
+        FrameRing.FrameSlot slot,
+        BindlessHeap bindlessHeap,
+        ComputeToken directWaitToken,
+        Action<ID3D12GraphicsCommandList> record)
+    {
+        ArgumentNullException.ThrowIfNull(slot);
+        if (directWaitToken.IsValid)
+        {
+            computeQueue.Wait(directToComputeFence, directWaitToken.FenceValue);
+        }
+
+        return Submit(slot, bindlessHeap, record);
+    }
 
     /// <summary>
     /// Records compute work on CommandListType.Compute using the given <see cref="FrameRing.FrameSlot"/>,
@@ -94,6 +130,7 @@ public sealed class AsyncComputeQueue : IDisposable
     public void Dispose()
     {
         commandList.Dispose();
+        directToComputeFence.Dispose();
         computeToDirectFence.Dispose();
     }
 }

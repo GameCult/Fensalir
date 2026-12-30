@@ -13,11 +13,7 @@ struct PbrRootConstants
     uint ClampSamplerIdx;
     uint FirstIndex;
     uint BaseInstance;
-    uint IrradianceSrv;
-    uint PmremSrv;
-    uint BrdfLutSrv;
-    uint PmremMipCount;
-    uint ShadowDataSrv;
+    uint FrameLightingSrv;
 };
 
 ConstantBuffer<PbrRootConstants> gRoot : register(b0);

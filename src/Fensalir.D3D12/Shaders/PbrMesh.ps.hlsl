@@ -1,11 +1,14 @@
 // SM 6.6 Bindless PBR Metallic-Roughness Pixel Shader
 // Hardware sRGB albedo/emissive, alpha-mask cutout, DDS IBL + split-sum GGX BRDF LUT,
-// 4-split PSSM cascaded shadows with 16-tap Vogel-disk PCF.
+// 4-split PSSM cascaded shadows with 16-tap Vogel-disk PCF,
+// Async Compute GTAO + specular occlusion, screen-space contact shadows,
+// and 16x16 tiled dynamic point/spot lights.
 
 static const float PI = 3.14159265359f;
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
+static const uint TILE_SIZE = 16u;
 
 struct PbrRootConstants
 {
@@ -19,14 +22,44 @@ struct PbrRootConstants
     uint ClampSamplerIdx;
     uint FirstIndex;
     uint BaseInstance;
+    uint FrameLightingSrv;
+};
+
+ConstantBuffer<PbrRootConstants> gRoot : register(b0);
+
+struct FrameLightingDataGpu
+{
     uint IrradianceSrv;
     uint PmremSrv;
     uint BrdfLutSrv;
     uint PmremMipCount;
     uint ShadowDataSrv;
+    uint AoSrv;
+    uint ContactShadowSrv;
+    uint LightBufferSrv;
+    uint TileLightHeaderSrv;
+    uint TileLightIndicesSrv;
+    uint TileCountX;
+    uint LightCount;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint Pad0;
+    uint Pad1;
 };
 
-ConstantBuffer<PbrRootConstants> gRoot : register(b0);
+struct PunctualLightGpu
+{
+    float3 Position;
+    float Range;
+    float3 Color;
+    float Intensity;
+    float3 Direction;
+    float InnerCos;
+    float OuterCos;
+    uint Type; // 0 = Point, 1 = Spot
+    uint Pad0;
+    uint Pad1;
+};
 
 struct PbrMaterial
 {
@@ -219,6 +252,11 @@ float SampleShadowCascade(ShadowDataGpu sd, float3 worldPos, float3 geomNormal, 
     return lerp(1.0f, lit, fade);
 }
 
+float ComputeSpecularOcclusion(float nDotV, float ao, float roughness)
+{
+    return saturate(pow(max(nDotV + ao, 1e-4f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
+}
+
 float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
 {
     StructuredBuffer<PbrMaterial> materials = ResourceDescriptorHeap[gRoot.MaterialSrv];
@@ -226,8 +264,10 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
     SamplerState smp = SamplerDescriptorHeap[gRoot.SamplerIdx];
     SamplerState clampSmp = SamplerDescriptorHeap[gRoot.ClampSamplerIdx];
 
+    StructuredBuffer<FrameLightingDataGpu> flBuf = ResourceDescriptorHeap[gRoot.FrameLightingSrv];
+    FrameLightingDataGpu fl = flBuf[0];
+
     // BaseColor texture is uploaded as R8G8B8A8_UNorm_SRgb (hardware linear filtering).
-    // glTF BaseColorFactor is already linear.
     float4 baseColor = mat.BaseColorFactor;
     if (mat.BaseColorSrv != INVALID_BINDLESS)
     {
@@ -266,7 +306,6 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         n = PerturbNormal(input.WorldPos, geomN, input.Uv, normSample, mat.NormalScale);
     }
 
-    // Emissive texture is uploaded as R8G8B8A8_UNorm_SRgb.
     float3 emissive = mat.EmissiveFactorAndMetallic.rgb;
     if (mat.EmissiveSrv != INVALID_BINDLESS)
     {
@@ -281,13 +320,21 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
     float3 color = 0.0f;
     float iblIntensity = 1.0f;
 
-    if (gRoot.ShadowDataSrv != INVALID_BINDLESS)
+    float contactShadow = 1.0f;
+    if (fl.ContactShadowSrv != INVALID_BINDLESS)
     {
-        StructuredBuffer<ShadowDataGpu> shadowDatas = ResourceDescriptorHeap[gRoot.ShadowDataSrv];
+        Texture2D<float> csTex = ResourceDescriptorHeap[fl.ContactShadowSrv];
+        int2 px = int2(input.Position.xy);
+        contactShadow = csTex.Load(int3(px, 0));
+    }
+
+    if (fl.ShadowDataSrv != INVALID_BINDLESS)
+    {
+        StructuredBuffer<ShadowDataGpu> shadowDatas = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = shadowDatas[0];
         float3 sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
         float3 sunRadiance = sd.LightColorAndIntensity.rgb * sd.LightColorAndIntensity.w;
-        float shadow = SampleShadowCascade(sd, input.WorldPos, geomN, input.ViewDepth, input.Position.xy);
+        float shadow = SampleShadowCascade(sd, input.WorldPos, geomN, input.ViewDepth, input.Position.xy) * contactShadow;
         color += EvalDirectionalLight(n, v, sunDir, sunRadiance, baseColor.rgb, metallic, roughness, f0) * shadow;
         iblIntensity = sd.IblIntensity;
     }
@@ -306,24 +353,80 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         color += EvalDirectionalLight(n, v, backDir, backRadiance, baseColor.rgb, metallic, roughness, f0);
     }
 
-    if (gRoot.IrradianceSrv != INVALID_BINDLESS &&
-        gRoot.PmremSrv != INVALID_BINDLESS &&
-        gRoot.BrdfLutSrv != INVALID_BINDLESS)
+    // Tiled dynamic point & spot lights.
+    if (fl.LightBufferSrv != INVALID_BINDLESS &&
+        fl.TileLightHeaderSrv != INVALID_BINDLESS &&
+        fl.TileLightIndicesSrv != INVALID_BINDLESS &&
+        fl.LightCount > 0u &&
+        fl.TileCountX > 0u)
     {
-        TextureCube<float4> irradianceTex = ResourceDescriptorHeap[gRoot.IrradianceSrv];
-        TextureCube<float4> pmremTex = ResourceDescriptorHeap[gRoot.PmremSrv];
-        Texture2D<float2> brdfLutTex = ResourceDescriptorHeap[gRoot.BrdfLutSrv];
+        StructuredBuffer<PunctualLightGpu> lights = ResourceDescriptorHeap[fl.LightBufferSrv];
+        StructuredBuffer<uint2> tileHeaders = ResourceDescriptorHeap[fl.TileLightHeaderSrv];
+        StructuredBuffer<uint> tileIndices = ResourceDescriptorHeap[fl.TileLightIndicesSrv];
+
+        uint2 tile = uint2(input.Position.xy) / TILE_SIZE;
+        uint tileIdx = tile.y * fl.TileCountX + tile.x;
+        uint2 header = tileHeaders[tileIdx];
+
+        for (uint i = 0u; i < header.y; i++)
+        {
+            uint lightIdx = tileIndices[header.x + i];
+            PunctualLightGpu light = lights[lightIdx];
+            float3 toLight = light.Position - input.WorldPos;
+            float d2 = dot(toLight, toLight);
+            float d = sqrt(max(d2, 1e-6f));
+            if (d >= light.Range)
+            {
+                continue;
+            }
+
+            float3 l = toLight / d;
+            float normDist = saturate(d / max(light.Range, 0.001f));
+            float win = saturate(1.0f - normDist * normDist * normDist * normDist);
+            float atten = (win * win) / (d2 + 0.01f);
+
+            if (light.Type == 1u)
+            {
+                float cosAngle = dot(-l, normalize(light.Direction));
+                float spotFactor = saturate((cosAngle - light.OuterCos) / max(light.InnerCos - light.OuterCos, 1e-4f));
+                atten *= spotFactor * spotFactor;
+            }
+
+            if (atten > 1e-5f)
+            {
+                float3 radiance = light.Color * (light.Intensity * atten);
+                color += EvalDirectionalLight(n, v, l, radiance, baseColor.rgb, metallic, roughness, f0);
+            }
+        }
+    }
+
+    float ao = 1.0f;
+    if (fl.AoSrv != INVALID_BINDLESS)
+    {
+        Texture2D<float> aoTex = ResourceDescriptorHeap[fl.AoSrv];
+        int2 px = int2(input.Position.xy);
+        ao = saturate(aoTex.Load(int3(px, 0)));
+    }
+
+    if (fl.IrradianceSrv != INVALID_BINDLESS &&
+        fl.PmremSrv != INVALID_BINDLESS &&
+        fl.BrdfLutSrv != INVALID_BINDLESS)
+    {
+        TextureCube<float4> irradianceTex = ResourceDescriptorHeap[fl.IrradianceSrv];
+        TextureCube<float4> pmremTex = ResourceDescriptorHeap[fl.PmremSrv];
+        Texture2D<float2> brdfLutTex = ResourceDescriptorHeap[fl.BrdfLutSrv];
 
         float3 r = reflect(-v, n);
-        float maxMip = max(float(gRoot.PmremMipCount) - 1.0f, 0.0f);
+        float maxMip = max(float(fl.PmremMipCount) - 1.0f, 0.0f);
         float3 irradiance = irradianceTex.SampleLevel(clampSmp, n, 0.0f).rgb;
         float3 prefiltered = pmremTex.SampleLevel(clampSmp, r, roughness * maxMip).rgb;
         float2 envBrdf = brdfLutTex.SampleLevel(clampSmp, float2(nDotV, roughness), 0.0f);
 
         float3 f = FresnelSchlickRoughness(nDotV, f0, roughness);
         float3 kD = (1.0f - f) * (1.0f - metallic);
-        float3 diffuseIbl = irradiance * baseColor.rgb * kD;
-        float3 specularIbl = prefiltered * (f * envBrdf.x + envBrdf.y);
+        float3 diffuseIbl = irradiance * baseColor.rgb * kD * ao;
+        float specAo = ComputeSpecularOcclusion(nDotV, ao, roughness);
+        float3 specularIbl = prefiltered * (f * envBrdf.x + envBrdf.y) * specAo;
 
         color += (diffuseIbl + specularIbl) * iblIntensity;
     }
@@ -332,8 +435,8 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         float hemi = 0.5f + 0.5f * n.y;
         float3 ambientIrradiance = lerp(float3(0.06f, 0.09f, 0.14f), float3(0.24f, 0.30f, 0.42f), hemi);
         float3 fresnelView = FresnelSchlick(nDotV, f0);
-        color += baseColor.rgb * ambientIrradiance * (1.0f - metallic * 0.65f);
-        color += fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f);
+        color += baseColor.rgb * ambientIrradiance * (1.0f - metallic * 0.65f) * ao;
+        color += fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * ComputeSpecularOcclusion(nDotV, ao, roughness);
     }
 
     color += emissive * 1.6f;

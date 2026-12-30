@@ -2,7 +2,7 @@
 // Hardware sRGB albedo/emissive, alpha-mask cutout, DDS IBL + split-sum GGX BRDF LUT,
 // 4-split PSSM cascaded shadows with 16-tap Vogel-disk PCF,
 // Async Compute GTAO + specular occlusion, screen-space contact shadows,
-// and 16x16 tiled dynamic point/spot lights.
+// 16x16 tiled dynamic point/spot lights, and jitter-free R16G16_Float motion vectors.
 
 static const float PI = 3.14159265359f;
 static const uint INVALID_BINDLESS = 0xffffffffu;
@@ -12,20 +12,33 @@ static const uint TILE_SIZE = 16u;
 
 struct PbrRootConstants
 {
-    row_major float4x4 ViewProj;
-    float3 CameraPos;
-    uint VertexSrv;
-    uint IndexSrv;
-    uint MaterialSrv;
-    uint InstanceSrv;
-    uint SamplerIdx;
-    uint ClampSamplerIdx;
-    uint FirstIndex;
-    uint BaseInstance;
-    uint FrameLightingSrv;
+    uint FrameCameraSrv;   // 0
+    uint FrameLightingSrv; // 1
+    uint VertexSrv;        // 2
+    uint IndexSrv;         // 3
+    uint MaterialSrv;      // 4
+    uint InstanceSrv;      // 5
+    uint SamplerIdx;       // 6
+    uint ClampSamplerIdx;  // 7
+    uint FirstIndex;       // 8
+    uint BaseInstance;     // 9
+    uint IndirectMode;     // 10
+    uint Pad0;             // 11
 };
 
 ConstantBuffer<PbrRootConstants> gRoot : register(b0);
+
+struct PbrFrameCameraGpu
+{
+    row_major float4x4 ViewProjJittered;
+    row_major float4x4 ViewProjUnjittered;
+    row_major float4x4 PrevViewProjUnjittered;
+    row_major float4x4 InvViewProjUnjittered;
+    float3 CameraPos;
+    float Pad0;
+    float2 JitterNdc;
+    float2 PrevJitterNdc;
+};
 
 struct FrameLightingDataGpu
 {
@@ -99,6 +112,15 @@ struct PsIn
     float2 Uv : TEXCOORD2;
     float ViewDepth : TEXCOORD3;
     nointerpolation uint MaterialIndex : TEXCOORD4;
+    nointerpolation uint MaterialSrv : TEXCOORD5;
+    float4 CurrClip : TEXCOORD6;
+    float4 PrevClip : TEXCOORD7;
+};
+
+struct PsOut
+{
+    float4 Color : SV_Target0;
+    float2 Velocity : SV_Target1;
 };
 
 float DistributionGgx(float nDotH, float roughness)
@@ -257,9 +279,12 @@ float ComputeSpecularOcclusion(float nDotV, float ao, float roughness)
     return saturate(pow(max(nDotV + ao, 1e-4f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao);
 }
 
-float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
 {
-    StructuredBuffer<PbrMaterial> materials = ResourceDescriptorHeap[gRoot.MaterialSrv];
+    StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
+    PbrFrameCameraGpu cam = camBuf[0];
+
+    StructuredBuffer<PbrMaterial> materials = ResourceDescriptorHeap[input.MaterialSrv];
     PbrMaterial mat = materials[input.MaterialIndex];
     SamplerState smp = SamplerDescriptorHeap[gRoot.SamplerIdx];
     SamplerState clampSmp = SamplerDescriptorHeap[gRoot.ClampSamplerIdx];
@@ -313,7 +338,7 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         emissive *= emTex.Sample(smp, input.Uv).rgb;
     }
 
-    float3 v = normalize(gRoot.CameraPos - input.WorldPos);
+    float3 v = normalize(cam.CameraPos - input.WorldPos);
     float nDotV = max(dot(n, v), 1e-4f);
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColor.rgb, metallic);
 
@@ -441,5 +466,13 @@ float4 main(PsIn input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
 
     color += emissive * 1.6f;
 
-    return float4(color, 1.0f);
+    // Jitter-free screen-space motion vector in UV delta (currUv - prevUv).
+    float2 currNdc = input.CurrClip.xy / max(input.CurrClip.w, 1e-6f);
+    float2 prevNdc = input.PrevClip.xy / max(input.PrevClip.w, 1e-6f);
+    float2 velocityUv = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+
+    PsOut o;
+    o.Color = float4(color, 1.0f);
+    o.Velocity = velocityUv;
+    return o;
 }

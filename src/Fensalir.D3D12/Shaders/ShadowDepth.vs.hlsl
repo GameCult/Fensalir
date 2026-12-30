@@ -26,6 +26,7 @@ struct PbrVertex
 struct PbrInstance
 {
     row_major float4x4 World;
+    row_major float4x4 PrevWorld;
     row_major float4x4 NormalMatrix;
     uint MaterialIndex;
     uint Pad0;

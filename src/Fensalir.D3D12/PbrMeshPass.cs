@@ -10,6 +10,19 @@ using Vortice.Mathematics;
 namespace Fensalir.D3D12;
 
 [StructLayout(LayoutKind.Sequential)]
+public struct PbrFrameCameraGpu
+{
+    public Matrix4x4 ViewProjJittered;
+    public Matrix4x4 ViewProjUnjittered;
+    public Matrix4x4 PrevViewProjUnjittered;
+    public Matrix4x4 InvViewProjUnjittered;
+    public Vector3 CameraPos;
+    public float Pad0;
+    public Vector2 JitterNdc;
+    public Vector2 PrevJitterNdc;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 public struct FrameLightingDataGpu
 {
     public uint IrradianceSrv;
@@ -32,12 +45,15 @@ public struct FrameLightingDataGpu
 
 /// <summary>
 /// Renders instanced glTF 2.0 PBR meshes into an HDR <see cref="Format.R16G16B16A16_Float"/> target
-/// with readable Reverse-Z <see cref="Format.R32_Typeless"/> depth (<see cref="Format.D32_Float"/> DSV +
+/// plus jitter-free <see cref="Format.R16G16_Float"/> motion vectors and readable Reverse-Z
+/// <see cref="Format.R32_Typeless"/> depth (<see cref="Format.D32_Float"/> DSV +
 /// <see cref="Format.R32_Float"/> SRV) using SM 6.6 bindless root constants ONLY.
+/// Supports both direct draws and GPU-driven <c>ExecuteIndirect</c> draws.
 /// </summary>
 public sealed unsafe class PbrMeshPass : IDisposable
 {
     public const Format HdrFormat = Format.R16G16B16A16_Float;
+    public const Format VelocityFormat = Format.R16G16_Float;
     public const Format DepthFormat = Format.D32_Float;
     public const Format DepthTypelessFormat = Format.R32_Typeless;
     public const Format DepthSrvFormat = Format.R32_Float;
@@ -49,21 +65,27 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly ID3D12PipelineState? doubleSidedPrepassShadedPso;
     private readonly ID3D12PipelineState? depthPrepassOpaquePso;
     private readonly ID3D12PipelineState? depthPrepassMaskPso;
+    private readonly ID3D12PipelineState? indirectDepthPrepassOpaquePso;
     private BindlessSampler anisoWrapSampler = BindlessSampler.Invalid;
     private BindlessSampler linearClampSampler = BindlessSampler.Invalid;
     private readonly ID3D12DescriptorHeap? rtvHeap;
     private readonly ID3D12DescriptorHeap? dsvHeap;
+    private uint rtvIncrementSize;
     private uint dsvIncrementSize;
 
     private D3D12TrackedResource? hdrColor;
+    private D3D12TrackedResource? velocityTarget;
     private D3D12TrackedResource? depthTarget;
     private BindlessSrv hdrColorSrv = BindlessSrv.Invalid;
+    private BindlessSrv velocitySrv = BindlessSrv.Invalid;
     private BindlessSrv depthSrv = BindlessSrv.Invalid;
 
     private readonly ID3D12Resource?[] instanceBuffers;
     private readonly BindlessSrv[] instanceSrvs;
     private readonly ID3D12Resource?[] prepassInstanceBuffers;
     private readonly BindlessSrv[] prepassInstanceSrvs;
+    private readonly ID3D12Resource?[] frameCameraBuffers;
+    private readonly BindlessSrv[] frameCameraSrvs;
     private readonly ID3D12Resource?[] frameLightingBuffers;
     private readonly BindlessSrv[] frameLightingSrvs;
     private readonly int frameCount;
@@ -110,10 +132,13 @@ public sealed unsafe class PbrMeshPass : IDisposable
         instanceSrvs = new BindlessSrv[frameCount];
         prepassInstanceBuffers = new ID3D12Resource?[frameCount];
         prepassInstanceSrvs = new BindlessSrv[frameCount];
+        frameCameraBuffers = new ID3D12Resource?[frameCount];
+        frameCameraSrvs = new BindlessSrv[frameCount];
         frameLightingBuffers = new ID3D12Resource?[frameCount];
         frameLightingSrvs = new BindlessSrv[frameCount];
         Array.Fill(instanceSrvs, BindlessSrv.Invalid);
         Array.Fill(prepassInstanceSrvs, BindlessSrv.Invalid);
+        Array.Fill(frameCameraSrvs, BindlessSrv.Invalid);
         Array.Fill(frameLightingSrvs, BindlessSrv.Invalid);
 
         Width = Math.Max(1u, width);
@@ -148,7 +173,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 DepthStencilState = reverseZDepthWrite,
                 InputLayout = new InputLayoutDescription([]),
                 PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [HdrFormat],
+                RenderTargetFormats = [HdrFormat, VelocityFormat],
                 DepthStencilFormat = DepthFormat,
                 SampleDescription = new SampleDescription(1, 0),
             };
@@ -215,6 +240,29 @@ public sealed unsafe class PbrMeshPass : IDisposable
             depthPrepassMaskPso = fensalirDevice.Device.CreateGraphicsPipelineState(depthPrepassMaskDesc);
             depthPrepassMaskPso.Name = "Fensalir.DepthPrepassMaskPso";
 
+            var indirectDepthPrepassDesc = new GraphicsPipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                VertexShader = vs.ToArray(),
+                BlendState = BlendDescription.Opaque,
+                SampleMask = uint.MaxValue,
+                RasterizerState = new RasterizerDescription
+                {
+                    FillMode = FillMode.Solid,
+                    CullMode = CullMode.Back,
+                    FrontCounterClockwise = true,
+                    DepthClipEnable = true,
+                },
+                DepthStencilState = reverseZDepthWrite,
+                InputLayout = new InputLayoutDescription([]),
+                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+                RenderTargetFormats = [],
+                DepthStencilFormat = DepthFormat,
+                SampleDescription = new SampleDescription(1, 0),
+            };
+            indirectDepthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(indirectDepthPrepassDesc);
+            indirectDepthPrepassOpaquePso.Name = "Fensalir.IndirectDepthPrepassOpaquePso";
+
             anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
             {
                 Filter = Filter.Anisotropic,
@@ -228,17 +276,19 @@ public sealed unsafe class PbrMeshPass : IDisposable
             linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
 
             rtvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
-                DescriptorHeapType.RenderTargetView, 1, DescriptorHeapFlags.None));
-            rtvHeap.Name = "Fensalir.PbrHdrRtvHeap";
+                DescriptorHeapType.RenderTargetView, 2, DescriptorHeapFlags.None));
+            rtvHeap.Name = "Fensalir.PbrRtvHeap";
+            rtvIncrementSize = fensalirDevice.Device.GetDescriptorHandleIncrementSize(DescriptorHeapType.RenderTargetView);
 
             dsvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
                 DescriptorHeapType.DepthStencilView, 2, DescriptorHeapFlags.None));
             dsvHeap.Name = "Fensalir.PbrDsvHeap";
             dsvIncrementSize = fensalirDevice.Device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
 
-            (hdrColor, hdrColorSrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
+            (hdrColor, hdrColorSrv, velocityTarget, velocitySrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
 
             var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
+            var camStride = (ulong)Unsafe.SizeOf<PbrFrameCameraGpu>();
             var flStride = (ulong)Unsafe.SizeOf<FrameLightingDataGpu>();
             for (var i = 0; i < frameCount; i++)
             {
@@ -280,6 +330,25 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     },
                 });
 
+                var camBuf = fensalirDevice.Device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(camStride),
+                    ResourceStates.GenericRead);
+                camBuf.Name = $"Fensalir.PbrFrameCamera[{i}]";
+                frameCameraBuffers[i] = camBuf;
+                frameCameraSrvs[i] = bindless.AllocateSrv(camBuf, new ShaderResourceViewDescription
+                {
+                    Format = Format.Unknown,
+                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Buffer = new BufferShaderResourceView
+                    {
+                        FirstElement = 0,
+                        NumElements = 1,
+                        StructureByteStride = (uint)camStride,
+                    },
+                });
+
                 var flBuf = fensalirDevice.Device.CreateCommittedResource(
                     HeapType.Upload,
                     ResourceDescription.Buffer(flStride),
@@ -311,13 +380,103 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public uint Height { get; private set; }
     public D3D12TrackedResource HdrColor => hdrColor!;
     public BindlessSrv HdrColorSrv => hdrColorSrv;
+    public D3D12TrackedResource VelocityTarget => velocityTarget!;
+    public BindlessSrv VelocitySrv => velocitySrv;
     public D3D12TrackedResource DepthTarget => depthTarget!;
     public BindlessSrv DepthSrv => depthSrv;
     public CpuDescriptorHandle HdrRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart();
+    public CpuDescriptorHandle VelocityRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)rtvIncrementSize;
     public CpuDescriptorHandle DepthDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle DepthReadOnlyDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize;
+    public BindlessSrv GetFrameCameraSrv(int frameSlotIndex) => frameCameraSrvs[frameSlotIndex];
 
-    public readonly record struct DrawItem(GltfGpuMesh Mesh, Matrix4x4 WorldTransform);
+    public readonly record struct DrawItem(GltfGpuMesh Mesh, Matrix4x4 WorldTransform, Matrix4x4? PrevWorldTransform = null)
+    {
+        public Matrix4x4 EffectivePrevWorldTransform => PrevWorldTransform ?? WorldTransform;
+    }
+
+    public BindlessSrv UpdateFrameCamera(
+        int frameSlotIndex,
+        Matrix4x4 viewProjUnjittered,
+        Matrix4x4 prevViewProjUnjittered,
+        Matrix4x4 viewProjJittered,
+        Vector3 cameraPos,
+        Vector2 jitterNdc,
+        Vector2 prevJitterNdc)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var invViewProjUnjittered = Matrix4x4.Invert(viewProjUnjittered, out var inv)
+            ? inv
+            : Matrix4x4.Identity;
+
+        var cam = new PbrFrameCameraGpu
+        {
+            ViewProjJittered = viewProjJittered,
+            ViewProjUnjittered = viewProjUnjittered,
+            PrevViewProjUnjittered = prevViewProjUnjittered,
+            InvViewProjUnjittered = invViewProjUnjittered,
+            CameraPos = cameraPos,
+            JitterNdc = jitterNdc,
+            PrevJitterNdc = prevJitterNdc,
+        };
+
+        var camBuf = frameCameraBuffers[frameSlotIndex]!;
+        var mapped = (byte*)camBuf.Map<byte>(0);
+        try
+        {
+            *(PbrFrameCameraGpu*)mapped = cam;
+        }
+        finally
+        {
+            camBuf.Unmap(0, null);
+        }
+
+        return frameCameraSrvs[frameSlotIndex];
+    }
+
+    private BindlessSrv UploadFrameLighting(
+        int frameSlotIndex,
+        IblResources? ibl,
+        BindlessSrv? shadowDataSrv,
+        BindlessSrv? aoSrv,
+        BindlessSrv? contactShadowSrv,
+        BindlessSrv? lightBufferSrv,
+        BindlessSrv? tileLightHeaderSrv,
+        BindlessSrv? tileLightIndicesSrv,
+        uint tileCountX,
+        uint lightCount)
+    {
+        var fl = new FrameLightingDataGpu
+        {
+            IrradianceSrv = ibl is not null ? ibl.IrradianceSrv.Index : uint.MaxValue,
+            PmremSrv = ibl is not null ? ibl.PmremSrv.Index : uint.MaxValue,
+            BrdfLutSrv = ibl is not null ? ibl.BrdfLutSrv.Index : uint.MaxValue,
+            PmremMipCount = ibl is not null ? ibl.PmremMipCount : 0u,
+            ShadowDataSrv = shadowDataSrv is { IsValid: true } s ? s.Index : uint.MaxValue,
+            AoSrv = aoSrv is { IsValid: true } a ? a.Index : uint.MaxValue,
+            ContactShadowSrv = contactShadowSrv is { IsValid: true } cs ? cs.Index : uint.MaxValue,
+            LightBufferSrv = lightBufferSrv is { IsValid: true } lb ? lb.Index : uint.MaxValue,
+            TileLightHeaderSrv = tileLightHeaderSrv is { IsValid: true } th ? th.Index : uint.MaxValue,
+            TileLightIndicesSrv = tileLightIndicesSrv is { IsValid: true } ti ? ti.Index : uint.MaxValue,
+            TileCountX = tileCountX,
+            LightCount = lightCount,
+            ViewportWidth = Width,
+            ViewportHeight = Height,
+        };
+        var flBuf = frameLightingBuffers[frameSlotIndex]!;
+        var flMapped = (byte*)flBuf.Map<byte>(0);
+        try
+        {
+            *(FrameLightingDataGpu*)flMapped = fl;
+        }
+        finally
+        {
+            flBuf.Unmap(0, null);
+        }
+        return frameLightingSrvs[frameSlotIndex];
+    }
 
     /// <summary>
     /// Renders the Reverse-Z depth prepass (opaque + alpha-masked primitives, color writes disabled).
@@ -351,10 +510,12 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 }
 
                 var world = sub.LocalTransform * item.WorldTransform;
+                var prevWorld = sub.LocalTransform * item.EffectivePrevWorldTransform;
                 var baseInst = (uint)instances.Count;
                 instances.Add(new PbrInstanceGpu
                 {
                     World = world,
+                    PrevWorld = prevWorld,
                     NormalMatrix = Matrix4x4.Identity,
                     MaterialIndex = sub.MaterialIndex,
                 });
@@ -451,6 +612,63 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
     }
 
+    /// <summary>
+    /// Executes GPU-culled indirect draws into the Reverse-Z depth prepass.
+    /// </summary>
+    public void RecordIndirectDepthPrepass(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        IndirectDrawPass indirectPass,
+        uint maxCommandCount,
+        bool clearDepth = true,
+        bool transitionForComputeRead = true)
+    {
+        ArgumentNullException.ThrowIfNull(indirectPass);
+        depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
+
+        var dsv = dsvHeap!.GetCPUDescriptorHandleForHeapStart();
+        commandList.OMSetRenderTargets([], dsv);
+        if (clearDepth)
+        {
+            commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
+        }
+        commandList.RSSetViewport(new Viewport(0, 0, Width, Height, 0f, 1f));
+        commandList.RSSetScissorRect(new RectI(0, 0, (int)Width, (int)Height));
+        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+
+        bindless.Bind(commandList);
+        commandList.SetGraphicsRootSignature(bindless.RootSignature);
+        commandList.SetPipelineState(indirectDepthPrepassOpaquePso!);
+
+        var rc = new PbrRootConstants
+        {
+            FrameCameraSrv = frameCameraSrvs[frameSlotIndex].Index,
+            FrameLightingSrv = frameLightingSrvs[frameSlotIndex].Index,
+            VertexSrv = indirectPass.GetTemplateSrv(frameSlotIndex).Index,
+            IndexSrv = 0u,
+            MaterialSrv = 0u,
+            InstanceSrv = indirectPass.GetInstanceSrv(frameSlotIndex).Index,
+            SamplerIdx = anisoWrapSampler.Index,
+            ClampSamplerIdx = linearClampSampler.Index,
+            FirstIndex = 0u,
+            BaseInstance = 0u,
+            IndirectMode = 1u,
+        };
+        commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
+        commandList.ExecuteIndirect(
+            indirectPass.CommandSignature,
+            maxCommandCount,
+            indirectPass.ArgBuffer.Resource,
+            0,
+            indirectPass.CountBuffer.Resource,
+            0);
+
+        if (transitionForComputeRead)
+        {
+            depthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        }
+    }
+
     public void Record(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
@@ -467,41 +685,37 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? tileLightHeaderSrv = null,
         BindlessSrv? tileLightIndicesSrv = null,
         uint tileCountX = 0u,
-        uint lightCount = 0u)
+        uint lightCount = 0u,
+        Matrix4x4? prevViewProj = null,
+        Matrix4x4? viewProjJittered = null,
+        Vector2? jitterNdc = null,
+        Vector2? prevJitterNdc = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
         var instBuf = instanceBuffers[frameSlotIndex]!;
         var instSrv = instanceSrvs[frameSlotIndex];
 
-        var fl = new FrameLightingDataGpu
-        {
-            IrradianceSrv = ibl is not null ? ibl.IrradianceSrv.Index : uint.MaxValue,
-            PmremSrv = ibl is not null ? ibl.PmremSrv.Index : uint.MaxValue,
-            BrdfLutSrv = ibl is not null ? ibl.BrdfLutSrv.Index : uint.MaxValue,
-            PmremMipCount = ibl is not null ? ibl.PmremMipCount : 0u,
-            ShadowDataSrv = shadowDataSrv is { IsValid: true } s ? s.Index : uint.MaxValue,
-            AoSrv = aoSrv is { IsValid: true } a ? a.Index : uint.MaxValue,
-            ContactShadowSrv = contactShadowSrv is { IsValid: true } cs ? cs.Index : uint.MaxValue,
-            LightBufferSrv = lightBufferSrv is { IsValid: true } lb ? lb.Index : uint.MaxValue,
-            TileLightHeaderSrv = tileLightHeaderSrv is { IsValid: true } th ? th.Index : uint.MaxValue,
-            TileLightIndicesSrv = tileLightIndicesSrv is { IsValid: true } ti ? ti.Index : uint.MaxValue,
-            TileCountX = tileCountX,
-            LightCount = lightCount,
-            ViewportWidth = Width,
-            ViewportHeight = Height,
-        };
-        var flBuf = frameLightingBuffers[frameSlotIndex]!;
-        var flMapped = (byte*)flBuf.Map<byte>(0);
-        try
-        {
-            *(FrameLightingDataGpu*)flMapped = fl;
-        }
-        finally
-        {
-            flBuf.Unmap(0, null);
-        }
-        var flSrv = frameLightingSrvs[frameSlotIndex];
+        var camSrv = UpdateFrameCamera(
+            frameSlotIndex,
+            viewProj,
+            prevViewProj ?? viewProj,
+            viewProjJittered ?? viewProj,
+            cameraPos,
+            jitterNdc ?? Vector2.Zero,
+            prevJitterNdc ?? Vector2.Zero);
+
+        var flSrv = UploadFrameLighting(
+            frameSlotIndex,
+            ibl,
+            shadowDataSrv,
+            aoSrv,
+            contactShadowSrv,
+            lightBufferSrv,
+            tileLightHeaderSrv,
+            tileLightIndicesSrv,
+            tileCountX,
+            lightCount);
 
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
@@ -512,6 +726,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             foreach (var sub in item.Mesh.SubMeshes)
             {
                 var world = sub.LocalTransform * item.WorldTransform;
+                var prevWorld = sub.LocalTransform * item.EffectivePrevWorldTransform;
                 var normalMat = Matrix4x4.Invert(world, out var inv)
                     ? Matrix4x4.Transpose(inv)
                     : Matrix4x4.Identity;
@@ -520,6 +735,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 instances.Add(new PbrInstanceGpu
                 {
                     World = world,
+                    PrevWorld = prevWorld,
                     NormalMatrix = normalMat,
                     MaterialIndex = sub.MaterialIndex,
                 });
@@ -556,23 +772,26 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
 
         hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
-        var rtv = rtvHeap!.GetCPUDescriptorHandleForHeapStart();
-        var dsv = dsvHeap!.GetCPUDescriptorHandleForHeapStart();
+        velocityTarget!.Transition(commandList, ResourceStates.RenderTarget);
+        var hdrRtv = HdrRtv;
+        var velRtv = VelocityRtv;
+        var dsv = DepthDsv;
 
         if (usedDepthPrepass)
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthRead);
-            commandList.OMSetRenderTargets(rtv, DepthReadOnlyDsv);
-            commandList.ClearRenderTargetView(rtv, clearColor);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv], DepthReadOnlyDsv);
         }
         else
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
-            commandList.OMSetRenderTargets(rtv, dsv);
-            commandList.ClearRenderTargetView(rtv, clearColor);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv], dsv);
             // Reverse-Z clear depth = 0.0f (far plane).
             commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
         }
+
+        commandList.ClearRenderTargetView(hdrRtv, clearColor);
+        commandList.ClearRenderTargetView(velRtv, new Color4(0f, 0f, 0f, 0f));
 
         commandList.RSSetViewport(new Viewport(0, 0, Width, Height, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)Width, (int)Height));
@@ -591,8 +810,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
             {
                 var rc = new PbrRootConstants
                 {
-                    ViewProj = viewProj,
-                    CameraPos = cameraPos,
+                    FrameCameraSrv = camSrv.Index,
+                    FrameLightingSrv = flSrv.Index,
                     VertexSrv = mesh.VertexSrv.Index,
                     IndexSrv = mesh.IndexSrv.Index,
                     MaterialSrv = mesh.MaterialSrv.Index,
@@ -601,9 +820,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     ClampSamplerIdx = linearClampSampler.Index,
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
-                    FrameLightingSrv = flSrv.Index,
+                    IndirectMode = 0u,
                 };
-                commandList.SetGraphicsRoot32BitConstants(0, 28, &rc, 0);
+                commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
@@ -615,8 +834,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
             {
                 var rc = new PbrRootConstants
                 {
-                    ViewProj = viewProj,
-                    CameraPos = cameraPos,
+                    FrameCameraSrv = camSrv.Index,
+                    FrameLightingSrv = flSrv.Index,
                     VertexSrv = mesh.VertexSrv.Index,
                     IndexSrv = mesh.IndexSrv.Index,
                     MaterialSrv = mesh.MaterialSrv.Index,
@@ -625,15 +844,118 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     ClampSamplerIdx = linearClampSampler.Index,
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
-                    FrameLightingSrv = flSrv.Index,
+                    IndirectMode = 0u,
                 };
-                commandList.SetGraphicsRoot32BitConstants(0, 28, &rc, 0);
+                commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
     }
 
-    private (D3D12TrackedResource Color, BindlessSrv ColorSrv, D3D12TrackedResource Depth, BindlessSrv DepthSrv) CreateTargets(
+    /// <summary>
+    /// Executes GPU-culled indirect draws through the main PBR + Velocity MRT pass.
+    /// Assumes <see cref="UpdateFrameCamera"/> has already been called for <paramref name="frameSlotIndex"/>.
+    /// </summary>
+    public void RecordIndirect(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        IndirectDrawPass indirectPass,
+        uint maxCommandCount,
+        Color4 clearColor,
+        IblResources? ibl = null,
+        BindlessSrv? shadowDataSrv = null,
+        bool usedDepthPrepass = false,
+        BindlessSrv? aoSrv = null,
+        BindlessSrv? contactShadowSrv = null,
+        BindlessSrv? lightBufferSrv = null,
+        BindlessSrv? tileLightHeaderSrv = null,
+        BindlessSrv? tileLightIndicesSrv = null,
+        uint tileCountX = 0u,
+        uint lightCount = 0u,
+        bool clearTargets = true)
+    {
+        ArgumentNullException.ThrowIfNull(indirectPass);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var flSrv = UploadFrameLighting(
+            frameSlotIndex,
+            ibl,
+            shadowDataSrv,
+            aoSrv,
+            contactShadowSrv,
+            lightBufferSrv,
+            tileLightHeaderSrv,
+            tileLightIndicesSrv,
+            tileCountX,
+            lightCount);
+
+        hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
+        velocityTarget!.Transition(commandList, ResourceStates.RenderTarget);
+        var hdrRtv = HdrRtv;
+        var velRtv = VelocityRtv;
+        var dsv = DepthDsv;
+
+        if (usedDepthPrepass)
+        {
+            depthTarget!.Transition(commandList, ResourceStates.DepthRead);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv], DepthReadOnlyDsv);
+        }
+        else
+        {
+            depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv], dsv);
+            if (clearTargets)
+            {
+                commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
+            }
+        }
+
+        if (clearTargets)
+        {
+            commandList.ClearRenderTargetView(hdrRtv, clearColor);
+            commandList.ClearRenderTargetView(velRtv, new Color4(0f, 0f, 0f, 0f));
+        }
+
+        commandList.RSSetViewport(new Viewport(0, 0, Width, Height, 0f, 1f));
+        commandList.RSSetScissorRect(new RectI(0, 0, (int)Width, (int)Height));
+        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+
+        bindless.Bind(commandList);
+        commandList.SetGraphicsRootSignature(bindless.RootSignature);
+        commandList.SetPipelineState(usedDepthPrepass ? opaquePrepassShadedPso! : opaquePso!);
+
+        var rc = new PbrRootConstants
+        {
+            FrameCameraSrv = frameCameraSrvs[frameSlotIndex].Index,
+            FrameLightingSrv = flSrv.Index,
+            VertexSrv = indirectPass.GetTemplateSrv(frameSlotIndex).Index,
+            IndexSrv = 0u,
+            MaterialSrv = 0u,
+            InstanceSrv = indirectPass.GetInstanceSrv(frameSlotIndex).Index,
+            SamplerIdx = anisoWrapSampler.Index,
+            ClampSamplerIdx = linearClampSampler.Index,
+            FirstIndex = 0u,
+            BaseInstance = 0u,
+            IndirectMode = 1u,
+        };
+        commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
+        commandList.ExecuteIndirect(
+            indirectPass.CommandSignature,
+            maxCommandCount,
+            indirectPass.ArgBuffer.Resource,
+            0,
+            indirectPass.CountBuffer.Resource,
+            0);
+    }
+
+    private (
+        D3D12TrackedResource Color,
+        BindlessSrv ColorSrv,
+        D3D12TrackedResource Velocity,
+        BindlessSrv VelocitySrv,
+        D3D12TrackedResource Depth,
+        BindlessSrv DepthSrv) CreateTargets(
         ID3D12Device device,
         uint width,
         uint height)
@@ -657,6 +979,30 @@ public sealed unsafe class PbrMeshPass : IDisposable
         var srv = bindless.AllocateSrv(colorRes, new ShaderResourceViewDescription
         {
             Format = HdrFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        var velDesc = ResourceDescription.Texture2D(
+            VelocityFormat,
+            width,
+            height,
+            arraySize: 1,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.AllowRenderTarget);
+        var velRes = device.CreateCommittedResource(
+            HeapType.Default,
+            velDesc,
+            ResourceStates.RenderTarget,
+            new ClearValue(VelocityFormat, new Color4(0f, 0f, 0f, 0f)));
+        var velTracked = new D3D12TrackedResource(velRes, ResourceStates.RenderTarget, "Fensalir.PbrVelocity");
+        device.CreateRenderTargetView(velRes, null, rtvHeap.GetCPUDescriptorHandleForHeapStart() + (int)rtvIncrementSize);
+        var vSrv = bindless.AllocateSrv(velRes, new ShaderResourceViewDescription
+        {
+            Format = VelocityFormat,
             ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
             Shader4ComponentMapping = ShaderComponentMapping.Default,
             Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
@@ -708,7 +1054,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
         });
 
-        return (colorTracked, srv, depthTracked, dSrv);
+        return (colorTracked, srv, velTracked, vSrv, depthTracked, dSrv);
     }
 
     public void Dispose()
@@ -728,6 +1074,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
             }
             frameLightingBuffers[i]?.Dispose();
             frameLightingBuffers[i] = null;
+
+            if (frameCameraSrvs[i].IsValid)
+            {
+                bindless.Free(frameCameraSrvs[i]);
+                frameCameraSrvs[i] = BindlessSrv.Invalid;
+            }
+            frameCameraBuffers[i]?.Dispose();
+            frameCameraBuffers[i] = null;
 
             if (prepassInstanceSrvs[i].IsValid)
             {
@@ -751,12 +1105,18 @@ public sealed unsafe class PbrMeshPass : IDisposable
             bindless.Free(depthSrv);
             depthSrv = BindlessSrv.Invalid;
         }
+        if (velocitySrv.IsValid)
+        {
+            bindless.Free(velocitySrv);
+            velocitySrv = BindlessSrv.Invalid;
+        }
         if (hdrColorSrv.IsValid)
         {
             bindless.Free(hdrColorSrv);
             hdrColorSrv = BindlessSrv.Invalid;
         }
         hdrColor?.Dispose();
+        velocityTarget?.Dispose();
         depthTarget?.Dispose();
         if (linearClampSampler.IsValid)
         {
@@ -770,6 +1130,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
         dsvHeap?.Dispose();
         rtvHeap?.Dispose();
+        indirectDepthPrepassOpaquePso?.Dispose();
         depthPrepassMaskPso?.Dispose();
         depthPrepassOpaquePso?.Dispose();
         doubleSidedPrepassShadedPso?.Dispose();
@@ -781,8 +1142,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct PbrRootConstants
     {
-        public Matrix4x4 ViewProj;
-        public Vector3 CameraPos;
+        public uint FrameCameraSrv;
+        public uint FrameLightingSrv;
         public uint VertexSrv;
         public uint IndexSrv;
         public uint MaterialSrv;
@@ -791,7 +1152,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         public uint ClampSamplerIdx;
         public uint FirstIndex;
         public uint BaseInstance;
-        public uint FrameLightingSrv;
+        public uint IndirectMode;
+        public uint Pad0;
     }
 
     [StructLayout(LayoutKind.Sequential)]

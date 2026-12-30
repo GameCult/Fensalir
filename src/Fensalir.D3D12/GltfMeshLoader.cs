@@ -40,6 +40,7 @@ public struct PbrMaterialGpu
 public struct PbrInstanceGpu
 {
     public Matrix4x4 World;
+    public Matrix4x4 PrevWorld;
     public Matrix4x4 NormalMatrix;
     public uint MaterialIndex;
     public uint Pad0;

@@ -86,15 +86,15 @@ public sealed class Cut4SponzaLightingTests
                 return dir * scale;
             }
 
-            // (a) Small-range light (0.8m) dead-center in tile (2, 3).
+            // (a) Small-range light (0.35m < ~0.69m tile half-width) dead-center in tile (2, 3).
             var light0Pos = WorldAtUvAndDepth(2.5f / tilesX, 3.5f / tilesY, 10.0f);
-            // (b) Small-range light (1.5m) on the edge between tiles (5, 2) and (6, 2).
+            // (b) Small-range light (0.5m < ~1.32m tile width) on the edge between tiles (5, 2) and (6, 2).
             var light1Pos = WorldAtUvAndDepth(6.0f / tilesX, 2.5f / tilesY, 10.0f);
 
             var lights = new[]
             {
-                PunctualLightGpu.CreatePoint(light0Pos, range: 0.8f, color: Vector3.One, intensity: 10f),
-                PunctualLightGpu.CreatePoint(light1Pos, range: 1.5f, color: Vector3.One, intensity: 10f),
+                PunctualLightGpu.CreatePoint(light0Pos, range: 0.35f, color: Vector3.One, intensity: 10f),
+                PunctualLightGpu.CreatePoint(light1Pos, range: 0.5f, color: Vector3.One, intensity: 10f),
             };
 
             var headerSize = (ulong)totalTiles * 8UL;

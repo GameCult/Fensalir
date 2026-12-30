@@ -19,21 +19,22 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public const Format DepthFormat = Format.D32_Float;
 
     private readonly BindlessHeap bindless;
-    private readonly ID3D12PipelineState opaquePso;
-    private readonly ID3D12PipelineState doubleSidedPso;
-    private readonly BindlessSampler anisoWrapSampler;
-    private readonly BindlessSampler linearClampSampler;
-    private readonly ID3D12DescriptorHeap rtvHeap;
-    private readonly ID3D12DescriptorHeap dsvHeap;
+    private readonly ID3D12PipelineState? opaquePso;
+    private readonly ID3D12PipelineState? doubleSidedPso;
+    private readonly BindlessSampler anisoWrapSampler = BindlessSampler.Invalid;
+    private readonly BindlessSampler linearClampSampler = BindlessSampler.Invalid;
+    private readonly ID3D12DescriptorHeap? rtvHeap;
+    private readonly ID3D12DescriptorHeap? dsvHeap;
 
-    private D3D12TrackedResource hdrColor;
-    private D3D12TrackedResource depthTarget;
-    private BindlessSrv hdrColorSrv;
+    private D3D12TrackedResource? hdrColor;
+    private D3D12TrackedResource? depthTarget;
+    private BindlessSrv hdrColorSrv = BindlessSrv.Invalid;
 
     private readonly ID3D12Resource?[] instanceBuffers;
     private readonly BindlessSrv[] instanceSrvs;
     private readonly int frameCount;
     private readonly int instanceCapacity = 4096;
+    private bool disposed;
 
     /// <summary>
     /// Creates a right-handed perspective projection matrix using Reverse-Z depth
@@ -73,102 +74,111 @@ public sealed unsafe class PbrMeshPass : IDisposable
         this.frameCount = frameCount;
         instanceBuffers = new ID3D12Resource?[frameCount];
         instanceSrvs = new BindlessSrv[frameCount];
+        Array.Fill(instanceSrvs, BindlessSrv.Invalid);
 
         Width = Math.Max(1u, width);
         Height = Math.Max(1u, height);
 
-        var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
-        var compiler = new DxcShaderCompiler();
-        var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PbrMesh.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
-        var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "PbrMesh.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
-
-        var reverseZDepth = DepthStencilDescription.Default;
-        reverseZDepth.DepthFunc = ComparisonFunction.GreaterEqual;
-
-        var opaqueDesc = new GraphicsPipelineStateDescription
+        try
         {
-            RootSignature = bindless.RootSignature,
-            VertexShader = vs.ToArray(),
-            PixelShader = ps.ToArray(),
-            BlendState = BlendDescription.Opaque,
-            SampleMask = uint.MaxValue,
-            RasterizerState = new RasterizerDescription
+            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var compiler = new DxcShaderCompiler();
+            var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PbrMesh.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+            var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "PbrMesh.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
+
+            var reverseZDepth = DepthStencilDescription.Default;
+            reverseZDepth.DepthFunc = ComparisonFunction.GreaterEqual;
+
+            var opaqueDesc = new GraphicsPipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                VertexShader = vs.ToArray(),
+                PixelShader = ps.ToArray(),
+                BlendState = BlendDescription.Opaque,
+                SampleMask = uint.MaxValue,
+                RasterizerState = new RasterizerDescription
+                {
+                    FillMode = FillMode.Solid,
+                    CullMode = CullMode.Back,
+                    FrontCounterClockwise = true,
+                    DepthClipEnable = true,
+                },
+                DepthStencilState = reverseZDepth,
+                InputLayout = new InputLayoutDescription([]),
+                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+                RenderTargetFormats = [HdrFormat],
+                DepthStencilFormat = DepthFormat,
+                SampleDescription = new SampleDescription(1, 0),
+            };
+            opaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(opaqueDesc);
+            opaquePso.Name = "Fensalir.PbrMeshOpaquePso";
+
+            var doubleSidedDesc = opaqueDesc;
+            doubleSidedDesc.RasterizerState = new RasterizerDescription
             {
                 FillMode = FillMode.Solid,
-                CullMode = CullMode.Back,
-                FrontCounterClockwise = false,
+                CullMode = CullMode.None,
+                FrontCounterClockwise = true,
                 DepthClipEnable = true,
-            },
-            DepthStencilState = reverseZDepth,
-            InputLayout = new InputLayoutDescription([]),
-            PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-            RenderTargetFormats = [HdrFormat],
-            DepthStencilFormat = DepthFormat,
-            SampleDescription = new SampleDescription(1, 0),
-        };
-        opaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(opaqueDesc);
-        opaquePso.Name = "Fensalir.PbrMeshOpaquePso";
+            };
+            doubleSidedPso = fensalirDevice.Device.CreateGraphicsPipelineState(doubleSidedDesc);
+            doubleSidedPso.Name = "Fensalir.PbrMeshDoubleSidedPso";
 
-        var doubleSidedDesc = opaqueDesc;
-        doubleSidedDesc.RasterizerState = new RasterizerDescription
-        {
-            FillMode = FillMode.Solid,
-            CullMode = CullMode.None,
-            FrontCounterClockwise = false,
-            DepthClipEnable = true,
-        };
-        doubleSidedPso = fensalirDevice.Device.CreateGraphicsPipelineState(doubleSidedDesc);
-        doubleSidedPso.Name = "Fensalir.PbrMeshDoubleSidedPso";
-
-        anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
-        {
-            Filter = Filter.Anisotropic,
-            AddressU = TextureAddressMode.Wrap,
-            AddressV = TextureAddressMode.Wrap,
-            AddressW = TextureAddressMode.Wrap,
-            MaxAnisotropy = 8,
-            MinLOD = 0,
-            MaxLOD = float.MaxValue,
-        });
-        linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
-
-        rtvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
-            DescriptorHeapType.RenderTargetView, 1, DescriptorHeapFlags.None));
-        rtvHeap.Name = "Fensalir.PbrHdrRtvHeap";
-
-        dsvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
-            DescriptorHeapType.DepthStencilView, 1, DescriptorHeapFlags.None));
-        dsvHeap.Name = "Fensalir.PbrDsvHeap";
-
-        (hdrColor, hdrColorSrv, depthTarget) = CreateTargets(fensalirDevice.Device, Width, Height);
-
-        var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
-        for (var i = 0; i < frameCount; i++)
-        {
-            var buf = fensalirDevice.Device.CreateCommittedResource(
-                HeapType.Upload,
-                ResourceDescription.Buffer(instStride * (ulong)instanceCapacity),
-                ResourceStates.GenericRead);
-            buf.Name = $"Fensalir.PbrInstances[{i}]";
-            instanceBuffers[i] = buf;
-            instanceSrvs[i] = bindless.AllocateSrv(buf, new ShaderResourceViewDescription
+            anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
             {
-                Format = Format.Unknown,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Buffer = new BufferShaderResourceView
-                {
-                    FirstElement = 0,
-                    NumElements = (uint)instanceCapacity,
-                    StructureByteStride = (uint)instStride,
-                },
+                Filter = Filter.Anisotropic,
+                AddressU = TextureAddressMode.Wrap,
+                AddressV = TextureAddressMode.Wrap,
+                AddressW = TextureAddressMode.Wrap,
+                MaxAnisotropy = 8,
+                MinLOD = 0,
+                MaxLOD = float.MaxValue,
             });
+            linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
+
+            rtvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
+                DescriptorHeapType.RenderTargetView, 1, DescriptorHeapFlags.None));
+            rtvHeap.Name = "Fensalir.PbrHdrRtvHeap";
+
+            dsvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
+                DescriptorHeapType.DepthStencilView, 1, DescriptorHeapFlags.None));
+            dsvHeap.Name = "Fensalir.PbrDsvHeap";
+
+            (hdrColor, hdrColorSrv, depthTarget) = CreateTargets(fensalirDevice.Device, Width, Height);
+
+            var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
+            for (var i = 0; i < frameCount; i++)
+            {
+                var buf = fensalirDevice.Device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(instStride * (ulong)instanceCapacity),
+                    ResourceStates.GenericRead);
+                buf.Name = $"Fensalir.PbrInstances[{i}]";
+                instanceBuffers[i] = buf;
+                instanceSrvs[i] = bindless.AllocateSrv(buf, new ShaderResourceViewDescription
+                {
+                    Format = Format.Unknown,
+                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Buffer = new BufferShaderResourceView
+                    {
+                        FirstElement = 0,
+                        NumElements = (uint)instanceCapacity,
+                        StructureByteStride = (uint)instStride,
+                    },
+                });
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
     public uint Width { get; private set; }
     public uint Height { get; private set; }
-    public D3D12TrackedResource HdrColor => hdrColor;
+    public D3D12TrackedResource HdrColor => hdrColor!;
     public BindlessSrv HdrColorSrv => hdrColorSrv;
 
     public readonly record struct DrawItem(GltfGpuMesh Mesh, Matrix4x4 WorldTransform);
@@ -240,11 +250,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
             }
         }
 
-        hdrColor.Transition(commandList, ResourceStates.RenderTarget);
-        depthTarget.Transition(commandList, ResourceStates.DepthWrite);
+        hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
+        depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
 
-        var rtv = rtvHeap.GetCPUDescriptorHandleForHeapStart();
-        var dsv = dsvHeap.GetCPUDescriptorHandleForHeapStart();
+        var rtv = rtvHeap!.GetCPUDescriptorHandleForHeapStart();
+        var dsv = dsvHeap!.GetCPUDescriptorHandleForHeapStart();
         commandList.OMSetRenderTargets(rtv, dsv);
         commandList.ClearRenderTargetView(rtv, clearColor);
         // Reverse-Z clear depth = 0.0f (far plane).
@@ -264,7 +274,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         if (opaqueCommands.Count > 0)
         {
-            commandList.SetPipelineState(opaquePso);
+            commandList.SetPipelineState(opaquePso!);
             foreach (var (mesh, sub, baseInst) in opaqueCommands)
             {
                 var rc = new PbrRootConstants
@@ -292,7 +302,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         if (doubleSidedCommands.Count > 0)
         {
-            commandList.SetPipelineState(doubleSidedPso);
+            commandList.SetPipelineState(doubleSidedPso!);
             foreach (var (mesh, sub, baseInst) in doubleSidedCommands)
             {
                 var rc = new PbrRootConstants
@@ -339,7 +349,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ResourceStates.RenderTarget,
             new ClearValue(HdrFormat, new Color4(0.01f, 0.015f, 0.028f, 1f)));
         var colorTracked = new D3D12TrackedResource(colorRes, ResourceStates.RenderTarget, "Fensalir.PbrHdrColor");
-        device.CreateRenderTargetView(colorRes, null, rtvHeap.GetCPUDescriptorHandleForHeapStart());
+        device.CreateRenderTargetView(colorRes, null, rtvHeap!.GetCPUDescriptorHandleForHeapStart());
         var srv = bindless.AllocateSrv(colorRes, new ShaderResourceViewDescription
         {
             Format = HdrFormat,
@@ -363,33 +373,44 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ResourceStates.DepthWrite,
             new ClearValue(DepthFormat, 0.0f, 0));
         var depthTracked = new D3D12TrackedResource(depthRes, ResourceStates.DepthWrite, "Fensalir.PbrDepth");
-        device.CreateDepthStencilView(depthRes, null, dsvHeap.GetCPUDescriptorHandleForHeapStart());
+        device.CreateDepthStencilView(depthRes, null, dsvHeap!.GetCPUDescriptorHandleForHeapStart());
 
         return (colorTracked, srv, depthTracked);
     }
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+
         for (var i = 0; i < instanceBuffers.Length; i++)
         {
             if (instanceSrvs[i].IsValid)
             {
                 bindless.Free(instanceSrvs[i]);
+                instanceSrvs[i] = BindlessSrv.Invalid;
             }
 
             instanceBuffers[i]?.Dispose();
             instanceBuffers[i] = null;
         }
 
-        bindless.Free(hdrColorSrv);
-        hdrColor.Dispose();
-        depthTarget.Dispose();
+        if (hdrColorSrv.IsValid)
+        {
+            bindless.Free(hdrColorSrv);
+            hdrColorSrv = BindlessSrv.Invalid;
+        }
+        hdrColor?.Dispose();
+        depthTarget?.Dispose();
         bindless.Free(linearClampSampler);
         bindless.Free(anisoWrapSampler);
-        dsvHeap.Dispose();
-        rtvHeap.Dispose();
-        doubleSidedPso.Dispose();
-        opaquePso.Dispose();
+        dsvHeap?.Dispose();
+        rtvHeap?.Dispose();
+        doubleSidedPso?.Dispose();
+        opaquePso?.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]

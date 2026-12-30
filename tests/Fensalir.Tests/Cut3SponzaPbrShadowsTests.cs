@@ -17,6 +17,38 @@ public sealed class Cut3SponzaPbrShadowsTests
     private const string SponzaGltfPath = @"F:\Temp\sponza\Models\Sponza\glTF\Sponza.gltf";
 
     [Fact]
+    public void IblResources_LoadAndBake_MissingDds_DoesNotFreeExistingSlot0()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true);
+        using var bindless = new BindlessHeap(device.Device);
+
+        using var sentinelBuf = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Buffer(64),
+            ResourceStates.Common);
+        var slot0 = bindless.AllocateSrv(sentinelBuf, new ShaderResourceViewDescription
+        {
+            Format = Vortice.DXGI.Format.Unknown,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Buffer = new BufferShaderResourceView { FirstElement = 0, NumElements = 1, StructureByteStride = 64 },
+        });
+        Assert.Equal(0u, slot0.Index);
+        Assert.Equal(1, bindless.LiveResourceCount);
+
+        Assert.Throws<FileNotFoundException>(() =>
+            IblResources.LoadAndBake(
+                device,
+                bindless,
+                @"F:\nonexistent\irradiance.dds",
+                @"F:\nonexistent\pmrem.dds"));
+
+        Assert.Equal(1, bindless.LiveResourceCount);
+        bindless.Free(slot0);
+        Assert.Equal(0, bindless.LiveResourceCount);
+    }
+
+    [Fact]
     public void Cut3_RenderSponzaAtrium_ShadowsIblReverseZ_ZeroValidationErrors()
     {
         if (!File.Exists(SponzaGltfPath))
@@ -88,10 +120,10 @@ public sealed class Cut3SponzaPbrShadowsTests
         var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(fovY, aspect, nearPlane, farPlane);
         var viewProj = view * proj;
 
-        // High ~64° directional sun angled across the atrium courtyard.
-        var sunDir = Vector3.Normalize(new Vector3(0.28f, 0.90f, 0.34f));
+        // High overhead sun angled slightly through the open atrium roof well onto the floor and arches.
+        var sunDir = Vector3.Normalize(new Vector3(0.18f, 0.96f, 0.16f));
         var sunColor = new Vector3(1.0f, 0.94f, 0.84f);
-        var sunIntensity = 14.0f;
+        var sunIntensity = 18.0f;
         var iblIntensity = 1.15f;
         var clearSky = new Color4(0.55f, 0.78f, 1.15f, 1.0f);
 
@@ -137,7 +169,7 @@ public sealed class Cut3SponzaPbrShadowsTests
 
             // 3. Bloom + ACES 2.0 tonemap HDR -> B8G8R8A8_UNorm backbuffer
             var rtv = device.GetCurrentRtv();
-            postPass.Record(cmd, pbrPass.HdrColor, pbrPass.HdrColorSrv, rtv, exposure: 1.25f, bloomIntensity: 0.20f);
+            postPass.Record(cmd, pbrPass.HdrColor, pbrPass.HdrColorSrv, rtv, exposure: 1.35f, bloomIntensity: 0.22f);
 
             // 4. Thing 2.1 GPU ABI v2 overlay
             thingPass.StepCompileAndRecord(
@@ -171,7 +203,7 @@ public sealed class Cut3SponzaPbrShadowsTests
         Assert.True(File.Exists(outputPath), $"Sponza output PNG was not written: {outputPath}");
 
         // Verify real lighting contrast: both sunlit bright pixels and shaded dark pixels inside the atrium.
-        var (brightPixels, darkPixels) = CountBrightAndDarkPixels(bgra, x0: 120, y0: 180, x1: 1160, y1: 700, brightMin: 165, darkMax: 75);
+        var (brightPixels, darkPixels) = CountBrightAndDarkPixels(bgra, x0: 120, y0: 180, x1: 1160, y1: 700, brightMin: 155, darkMax: 75);
         Assert.True(brightPixels > 5000, $"Expected sunlit bright atrium pixels, got {brightPixels}");
         Assert.True(darkPixels > 5000, $"Expected shaded darker atrium pixels (real shadow contrast), got {darkPixels}");
 

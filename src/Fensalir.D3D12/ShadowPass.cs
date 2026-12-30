@@ -36,13 +36,13 @@ public sealed unsafe class ShadowPass : IDisposable
     public const uint DefaultShadowMapSize = 2048;
 
     private readonly BindlessHeap bindless;
-    private readonly ID3D12PipelineState opaquePso;
-    private readonly ID3D12PipelineState doubleSidedMaskPso;
-    private readonly ID3D12DescriptorHeap dsvHeap;
+    private readonly ID3D12PipelineState? opaquePso;
+    private readonly ID3D12PipelineState? doubleSidedMaskPso;
+    private readonly ID3D12DescriptorHeap? dsvHeap;
     private readonly uint dsvIncrementSize;
-    private readonly D3D12TrackedResource shadowArray;
-    private readonly BindlessSrv shadowArraySrv;
-    private readonly BindlessSampler anisoWrapSampler;
+    private readonly D3D12TrackedResource? shadowArray;
+    private readonly BindlessSrv shadowArraySrv = BindlessSrv.Invalid;
+    private readonly BindlessSampler anisoWrapSampler = BindlessSampler.Invalid;
 
     private readonly ID3D12Resource?[] instanceBuffers;
     private readonly BindlessSrv[] instanceSrvs;
@@ -50,6 +50,7 @@ public sealed unsafe class ShadowPass : IDisposable
     private readonly BindlessSrv[] shadowDataSrvs;
     private readonly int frameCount;
     private readonly int instanceCapacity = 4096;
+    private bool disposed;
 
     public ShadowPass(
         FensalirDevice fensalirDevice,
@@ -70,161 +71,171 @@ public sealed unsafe class ShadowPass : IDisposable
         instanceSrvs = new BindlessSrv[frameCount];
         shadowDataBuffers = new ID3D12Resource?[frameCount];
         shadowDataSrvs = new BindlessSrv[frameCount];
+        Array.Fill(instanceSrvs, BindlessSrv.Invalid);
+        Array.Fill(shadowDataSrvs, BindlessSrv.Invalid);
 
-        var device = fensalirDevice.Device;
-        var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
-        var compiler = new DxcShaderCompiler();
-        var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
-        var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
-
-        var opaqueDesc = new GraphicsPipelineStateDescription
+        try
         {
-            RootSignature = bindless.RootSignature,
-            VertexShader = vs.ToArray(),
-            BlendState = BlendDescription.Opaque,
-            SampleMask = uint.MaxValue,
-            RasterizerState = new RasterizerDescription
+            var device = fensalirDevice.Device;
+            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var compiler = new DxcShaderCompiler();
+            var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+            var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
+
+            var opaqueDesc = new GraphicsPipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                VertexShader = vs.ToArray(),
+                BlendState = BlendDescription.Opaque,
+                SampleMask = uint.MaxValue,
+                RasterizerState = new RasterizerDescription
+                {
+                    FillMode = FillMode.Solid,
+                    CullMode = CullMode.Back,
+                    FrontCounterClockwise = true,
+                    DepthClipEnable = true,
+                    DepthBias = 250,
+                    SlopeScaledDepthBias = 1.5f,
+                },
+                DepthStencilState = DepthStencilDescription.Default,
+                InputLayout = new InputLayoutDescription([]),
+                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+                RenderTargetFormats = [],
+                DepthStencilFormat = Format.D32_Float,
+                SampleDescription = new SampleDescription(1, 0),
+            };
+            opaquePso = device.CreateGraphicsPipelineState(opaqueDesc);
+            opaquePso.Name = "Fensalir.ShadowOpaquePso";
+
+            var maskDesc = opaqueDesc;
+            maskDesc.PixelShader = ps.ToArray();
+            maskDesc.RasterizerState = new RasterizerDescription
             {
                 FillMode = FillMode.Solid,
-                CullMode = CullMode.Back,
-                FrontCounterClockwise = false,
+                CullMode = CullMode.None,
+                FrontCounterClockwise = true,
                 DepthClipEnable = true,
                 DepthBias = 250,
                 SlopeScaledDepthBias = 1.5f,
-            },
-            DepthStencilState = DepthStencilDescription.Default,
-            InputLayout = new InputLayoutDescription([]),
-            PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-            RenderTargetFormats = [],
-            DepthStencilFormat = Format.D32_Float,
-            SampleDescription = new SampleDescription(1, 0),
-        };
-        opaquePso = device.CreateGraphicsPipelineState(opaqueDesc);
-        opaquePso.Name = "Fensalir.ShadowOpaquePso";
-
-        var maskDesc = opaqueDesc;
-        maskDesc.PixelShader = ps.ToArray();
-        maskDesc.RasterizerState = new RasterizerDescription
-        {
-            FillMode = FillMode.Solid,
-            CullMode = CullMode.None,
-            FrontCounterClockwise = false,
-            DepthClipEnable = true,
-            DepthBias = 250,
-            SlopeScaledDepthBias = 1.5f,
-        };
-        doubleSidedMaskPso = device.CreateGraphicsPipelineState(maskDesc);
-        doubleSidedMaskPso.Name = "Fensalir.ShadowMaskPso";
-
-        var shadowTexDesc = ResourceDescription.Texture2D(
-            Format.R32_Typeless,
-            ShadowMapSize,
-            ShadowMapSize,
-            arraySize: CascadeCount,
-            mipLevels: 1,
-            sampleCount: 1,
-            sampleQuality: 0,
-            flags: ResourceFlags.AllowDepthStencil);
-        var shadowRes = device.CreateCommittedResource(
-            HeapType.Default,
-            shadowTexDesc,
-            ResourceStates.DepthWrite,
-            new ClearValue(Format.D32_Float, 1.0f, 0));
-        shadowArray = new D3D12TrackedResource(shadowRes, ResourceStates.DepthWrite, "Fensalir.ShadowMapArray");
-
-        dsvHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
-            DescriptorHeapType.DepthStencilView, CascadeCount, DescriptorHeapFlags.None));
-        dsvHeap.Name = "Fensalir.ShadowDsvHeap";
-        dsvIncrementSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
-
-        var dsvStart = dsvHeap.GetCPUDescriptorHandleForHeapStart();
-        for (uint slice = 0; slice < CascadeCount; slice++)
-        {
-            var dsvDesc = new DepthStencilViewDescription
-            {
-                Format = Format.D32_Float,
-                ViewDimension = DepthStencilViewDimension.Texture2DArray,
-                Texture2DArray = new Texture2DArrayDepthStencilView
-                {
-                    MipSlice = 0,
-                    FirstArraySlice = slice,
-                    ArraySize = 1,
-                },
             };
-            device.CreateDepthStencilView(shadowRes, dsvDesc, dsvStart + (int)(slice * dsvIncrementSize));
+            doubleSidedMaskPso = device.CreateGraphicsPipelineState(maskDesc);
+            doubleSidedMaskPso.Name = "Fensalir.ShadowMaskPso";
+
+            var shadowTexDesc = ResourceDescription.Texture2D(
+                Format.R32_Typeless,
+                ShadowMapSize,
+                ShadowMapSize,
+                arraySize: CascadeCount,
+                mipLevels: 1,
+                sampleCount: 1,
+                sampleQuality: 0,
+                flags: ResourceFlags.AllowDepthStencil);
+            var shadowRes = device.CreateCommittedResource(
+                HeapType.Default,
+                shadowTexDesc,
+                ResourceStates.DepthWrite,
+                new ClearValue(Format.D32_Float, 1.0f, 0));
+            shadowArray = new D3D12TrackedResource(shadowRes, ResourceStates.DepthWrite, "Fensalir.ShadowMapArray");
+
+            dsvHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
+                DescriptorHeapType.DepthStencilView, CascadeCount, DescriptorHeapFlags.None));
+            dsvHeap.Name = "Fensalir.ShadowDsvHeap";
+            dsvIncrementSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
+
+            var dsvStart = dsvHeap.GetCPUDescriptorHandleForHeapStart();
+            for (uint slice = 0; slice < CascadeCount; slice++)
+            {
+                var dsvDesc = new DepthStencilViewDescription
+                {
+                    Format = Format.D32_Float,
+                    ViewDimension = DepthStencilViewDimension.Texture2DArray,
+                    Texture2DArray = new Texture2DArrayDepthStencilView
+                    {
+                        MipSlice = 0,
+                        FirstArraySlice = slice,
+                        ArraySize = 1,
+                    },
+                };
+                device.CreateDepthStencilView(shadowRes, dsvDesc, dsvStart + (int)(slice * dsvIncrementSize));
+            }
+
+            shadowArraySrv = bindless.AllocateSrv(shadowRes, new ShaderResourceViewDescription
+            {
+                Format = Format.R32_Float,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2DArray,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2DArray = new Texture2DArrayShaderResourceView
+                {
+                    MostDetailedMip = 0,
+                    MipLevels = 1,
+                    FirstArraySlice = 0,
+                    ArraySize = CascadeCount,
+                },
+            });
+
+            anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
+            {
+                Filter = Filter.Anisotropic,
+                AddressU = TextureAddressMode.Wrap,
+                AddressV = TextureAddressMode.Wrap,
+                AddressW = TextureAddressMode.Wrap,
+                MaxAnisotropy = 8,
+                MinLOD = 0,
+                MaxLOD = float.MaxValue,
+            });
+
+            var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
+            var sdStride = (ulong)Unsafe.SizeOf<ShadowDataGpu>();
+            for (var i = 0; i < frameCount; i++)
+            {
+                var instBuf = device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(instStride * (ulong)instanceCapacity),
+                    ResourceStates.GenericRead);
+                instBuf.Name = $"Fensalir.ShadowInstances[{i}]";
+                instanceBuffers[i] = instBuf;
+                instanceSrvs[i] = bindless.AllocateSrv(instBuf, new ShaderResourceViewDescription
+                {
+                    Format = Format.Unknown,
+                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Buffer = new BufferShaderResourceView
+                    {
+                        FirstElement = 0,
+                        NumElements = (uint)instanceCapacity,
+                        StructureByteStride = (uint)instStride,
+                    },
+                });
+
+                var sdBuf = device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(sdStride),
+                    ResourceStates.GenericRead);
+                sdBuf.Name = $"Fensalir.ShadowData[{i}]";
+                shadowDataBuffers[i] = sdBuf;
+                shadowDataSrvs[i] = bindless.AllocateSrv(sdBuf, new ShaderResourceViewDescription
+                {
+                    Format = Format.Unknown,
+                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Buffer = new BufferShaderResourceView
+                    {
+                        FirstElement = 0,
+                        NumElements = 1,
+                        StructureByteStride = (uint)sdStride,
+                    },
+                });
+            }
         }
-
-        shadowArraySrv = bindless.AllocateSrv(shadowRes, new ShaderResourceViewDescription
+        catch
         {
-            Format = Format.R32_Float,
-            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2DArray,
-            Shader4ComponentMapping = ShaderComponentMapping.Default,
-            Texture2DArray = new Texture2DArrayShaderResourceView
-            {
-                MostDetailedMip = 0,
-                MipLevels = 1,
-                FirstArraySlice = 0,
-                ArraySize = CascadeCount,
-            },
-        });
-
-        anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
-        {
-            Filter = Filter.Anisotropic,
-            AddressU = TextureAddressMode.Wrap,
-            AddressV = TextureAddressMode.Wrap,
-            AddressW = TextureAddressMode.Wrap,
-            MaxAnisotropy = 8,
-            MinLOD = 0,
-            MaxLOD = float.MaxValue,
-        });
-
-        var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
-        var sdStride = (ulong)Unsafe.SizeOf<ShadowDataGpu>();
-        for (var i = 0; i < frameCount; i++)
-        {
-            var instBuf = device.CreateCommittedResource(
-                HeapType.Upload,
-                ResourceDescription.Buffer(instStride * (ulong)instanceCapacity),
-                ResourceStates.GenericRead);
-            instBuf.Name = $"Fensalir.ShadowInstances[{i}]";
-            instanceBuffers[i] = instBuf;
-            instanceSrvs[i] = bindless.AllocateSrv(instBuf, new ShaderResourceViewDescription
-            {
-                Format = Format.Unknown,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Buffer = new BufferShaderResourceView
-                {
-                    FirstElement = 0,
-                    NumElements = (uint)instanceCapacity,
-                    StructureByteStride = (uint)instStride,
-                },
-            });
-
-            var sdBuf = device.CreateCommittedResource(
-                HeapType.Upload,
-                ResourceDescription.Buffer(sdStride),
-                ResourceStates.GenericRead);
-            sdBuf.Name = $"Fensalir.ShadowData[{i}]";
-            shadowDataBuffers[i] = sdBuf;
-            shadowDataSrvs[i] = bindless.AllocateSrv(sdBuf, new ShaderResourceViewDescription
-            {
-                Format = Format.Unknown,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Buffer = new BufferShaderResourceView
-                {
-                    FirstElement = 0,
-                    NumElements = 1,
-                    StructureByteStride = (uint)sdStride,
-                },
-            });
+            Dispose();
+            throw;
         }
     }
 
     public uint ShadowMapSize { get; }
-    public D3D12TrackedResource ShadowMapArray => shadowArray;
+    public D3D12TrackedResource ShadowMapArray => shadowArray!;
     public BindlessSrv ShadowMapSrv => shadowArraySrv;
 
     public BindlessSrv GetShadowDataSrv(int frameSlotIndex)
@@ -366,14 +377,14 @@ public sealed unsafe class ShadowPass : IDisposable
             }
         }
 
-        shadowArray.Transition(commandList, ResourceStates.DepthWrite);
+        shadowArray!.Transition(commandList, ResourceStates.DepthWrite);
         commandList.RSSetViewport(new Viewport(0, 0, ShadowMapSize, ShadowMapSize, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)ShadowMapSize, (int)ShadowMapSize));
         commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         bindless.Bind(commandList);
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
 
-        var dsvStart = dsvHeap.GetCPUDescriptorHandleForHeapStart();
+        var dsvStart = dsvHeap!.GetCPUDescriptorHandleForHeapStart();
         for (var c = 0; c < CascadeCount; c++)
         {
             var dsv = dsvStart + c * (int)dsvIncrementSize;
@@ -382,7 +393,7 @@ public sealed unsafe class ShadowPass : IDisposable
 
             if (opaqueCmds.Count > 0)
             {
-                commandList.SetPipelineState(opaquePso);
+                commandList.SetPipelineState(opaquePso!);
                 foreach (var (mesh, sub, baseInst) in opaqueCmds)
                 {
                     var rc = new ShadowRootConstants
@@ -403,7 +414,7 @@ public sealed unsafe class ShadowPass : IDisposable
 
             if (maskCmds.Count > 0)
             {
-                commandList.SetPipelineState(doubleSidedMaskPso);
+                commandList.SetPipelineState(doubleSidedMaskPso!);
                 foreach (var (mesh, sub, baseInst) in maskCmds)
                 {
                     var rc = new ShadowRootConstants
@@ -522,10 +533,24 @@ public sealed unsafe class ShadowPass : IDisposable
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+
         for (var i = 0; i < frameCount; i++)
         {
-            if (shadowDataSrvs[i].IsValid) bindless.Free(shadowDataSrvs[i]);
-            if (instanceSrvs[i].IsValid) bindless.Free(instanceSrvs[i]);
+            if (shadowDataSrvs[i].IsValid)
+            {
+                bindless.Free(shadowDataSrvs[i]);
+                shadowDataSrvs[i] = BindlessSrv.Invalid;
+            }
+            if (instanceSrvs[i].IsValid)
+            {
+                bindless.Free(instanceSrvs[i]);
+                instanceSrvs[i] = BindlessSrv.Invalid;
+            }
             shadowDataBuffers[i]?.Dispose();
             instanceBuffers[i]?.Dispose();
             shadowDataBuffers[i] = null;
@@ -533,11 +558,14 @@ public sealed unsafe class ShadowPass : IDisposable
         }
 
         bindless.Free(anisoWrapSampler);
-        bindless.Free(shadowArraySrv);
-        shadowArray.Dispose();
-        dsvHeap.Dispose();
-        doubleSidedMaskPso.Dispose();
-        opaquePso.Dispose();
+        if (shadowArraySrv.IsValid)
+        {
+            bindless.Free(shadowArraySrv);
+        }
+        shadowArray?.Dispose();
+        dsvHeap?.Dispose();
+        doubleSidedMaskPso?.Dispose();
+        opaquePso?.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]

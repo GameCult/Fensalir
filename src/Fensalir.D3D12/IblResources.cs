@@ -22,6 +22,7 @@ public sealed unsafe class IblResources : IDisposable
     private readonly ID3D12Resource irradianceResource;
     private readonly ID3D12Resource pmremResource;
     private readonly ID3D12Resource brdfLutResource;
+    private bool disposed;
 
     private IblResources(
         BindlessHeap bindless,
@@ -62,10 +63,10 @@ public sealed unsafe class IblResources : IDisposable
         ID3D12Resource? irrRes = null;
         ID3D12Resource? pmremRes = null;
         ID3D12Resource? lutRes = null;
-        BindlessSrv irrSrv = default;
-        BindlessSrv pmremSrv = default;
-        BindlessSrv lutSrv = default;
-        BindlessUav lutUav = default;
+        BindlessSrv irrSrv = BindlessSrv.Invalid;
+        BindlessSrv pmremSrv = BindlessSrv.Invalid;
+        BindlessSrv lutSrv = BindlessSrv.Invalid;
+        BindlessUav lutUav = BindlessUav.Invalid;
         ID3D12PipelineState? brdfPso = null;
 
         using var allocator = device.CreateCommandAllocator(CommandListType.Direct);
@@ -149,7 +150,7 @@ public sealed unsafe class IblResources : IDisposable
             fensalirDevice.WaitForIdle();
 
             bindless.Free(lutUav);
-            lutUav = default;
+            lutUav = BindlessUav.Invalid;
             brdfPso.Dispose();
             brdfPso = null;
 
@@ -245,111 +246,123 @@ public sealed unsafe class IblResources : IDisposable
 
         var texResource = device.CreateCommittedResource(HeapType.Default, texDesc, ResourceStates.CopyDest);
         texResource.Name = debugName;
-
-        // Compute placed footprints (512-byte offset alignment, 256-byte row pitch alignment).
-        var subresourceCount = (int)(6u * mipCount);
-        var footprints = new PlacedSubresourceFootPrint[subresourceCount];
-        var srcOffsets = new int[subresourceCount];
-        var srcRowBytes = new int[subresourceCount];
-        var srcHeights = new int[subresourceCount];
-
-        ulong uploadCursor = 0;
-        var dataCursor = 148;
-
-        for (uint face = 0; face < 6; face++)
-        {
-            for (uint mip = 0; mip < mipCount; mip++)
-            {
-                var subIdx = (int)(face * mipCount + mip);
-                var mw = Math.Max(1u, width >> (int)mip);
-                var mh = Math.Max(1u, height >> (int)mip);
-                var rowBytes = (ulong)mw * bytesPerPixel;
-                var alignedRowPitch = (rowBytes + 255UL) & ~255UL;
-
-                // 512-byte placement alignment required by D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.
-                uploadCursor = (uploadCursor + 511UL) & ~511UL;
-
-                footprints[subIdx] = new PlacedSubresourceFootPrint
-                {
-                    Offset = uploadCursor,
-                    Footprint = new SubresourceFootPrint(dxgiFormat, mw, mh, 1, (uint)alignedRowPitch),
-                };
-                srcOffsets[subIdx] = dataCursor;
-                srcRowBytes[subIdx] = (int)rowBytes;
-                srcHeights[subIdx] = (int)mh;
-
-                uploadCursor += alignedRowPitch * mh;
-                dataCursor += (int)(rowBytes * mh);
-            }
-        }
-
-        if (dataCursor > bytes.Length)
-        {
-            texResource.Dispose();
-            throw new InvalidDataException($"DDS cubemap '{ddsPath}' is truncated: expected {dataCursor} bytes, got {bytes.Length}.");
-        }
-
-        var uploadBuf = device.CreateCommittedResource(
-            HeapType.Upload,
-            ResourceDescription.Buffer(uploadCursor),
-            ResourceStates.GenericRead);
-        uploadResources.Add(uploadBuf);
-
-        var mapped = (byte*)uploadBuf.Map<byte>(0);
         try
         {
-            var srcSpan = bytes.AsSpan();
-            for (var subIdx = 0; subIdx < subresourceCount; subIdx++)
-            {
-                var fp = footprints[subIdx];
-                var rowLen = srcRowBytes[subIdx];
-                var h = srcHeights[subIdx];
-                var dstBase = mapped + fp.Offset;
-                var srcBase = srcOffsets[subIdx];
-                var pitch = (int)fp.Footprint.RowPitch;
+            // Compute placed footprints (512-byte offset alignment, 256-byte row pitch alignment).
+            var subresourceCount = (int)(6u * mipCount);
+            var footprints = new PlacedSubresourceFootPrint[subresourceCount];
+            var srcOffsets = new int[subresourceCount];
+            var srcRowBytes = new int[subresourceCount];
+            var srcHeights = new int[subresourceCount];
 
-                for (var y = 0; y < h; y++)
+            ulong uploadCursor = 0;
+            var dataCursor = 148;
+
+            for (uint face = 0; face < 6; face++)
+            {
+                for (uint mip = 0; mip < mipCount; mip++)
                 {
-                    srcSpan.Slice(srcBase + y * rowLen, rowLen)
-                        .CopyTo(new Span<byte>(dstBase + y * pitch, rowLen));
+                    var subIdx = (int)(face * mipCount + mip);
+                    var mw = Math.Max(1u, width >> (int)mip);
+                    var mh = Math.Max(1u, height >> (int)mip);
+                    var rowBytes = (ulong)mw * bytesPerPixel;
+                    var alignedRowPitch = (rowBytes + 255UL) & ~255UL;
+
+                    // 512-byte placement alignment required by D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.
+                    uploadCursor = (uploadCursor + 511UL) & ~511UL;
+
+                    footprints[subIdx] = new PlacedSubresourceFootPrint
+                    {
+                        Offset = uploadCursor,
+                        Footprint = new SubresourceFootPrint(dxgiFormat, mw, mh, 1, (uint)alignedRowPitch),
+                    };
+                    srcOffsets[subIdx] = dataCursor;
+                    srcRowBytes[subIdx] = (int)rowBytes;
+                    srcHeights[subIdx] = (int)mh;
+
+                    uploadCursor += alignedRowPitch * mh;
+                    dataCursor += (int)(rowBytes * mh);
                 }
             }
-        }
-        finally
-        {
-            uploadBuf.Unmap(0, null);
-        }
 
-        for (uint subIdx = 0; subIdx < (uint)subresourceCount; subIdx++)
-        {
-            var srcLoc = new TextureCopyLocation(uploadBuf, footprints[subIdx]);
-            var dstLoc = new TextureCopyLocation(texResource, subIdx);
-            cmd.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
-        }
-
-        cmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
-            texResource,
-            ResourceStates.CopyDest,
-            ResourceStates.PixelShaderResource));
-
-        var srv = bindless.AllocateSrv(texResource, new ShaderResourceViewDescription
-        {
-            Format = dxgiFormat,
-            ViewDimension = ShaderResourceViewDimension.TextureCube,
-            Shader4ComponentMapping = ShaderComponentMapping.Default,
-            TextureCube = new TextureCubeShaderResourceView
+            if (dataCursor > bytes.Length)
             {
-                MostDetailedMip = 0,
-                MipLevels = mipCount,
-                ResourceMinLODClamp = 0.0f,
-            },
-        });
+                throw new InvalidDataException($"DDS cubemap '{ddsPath}' is truncated: expected {dataCursor} bytes, got {bytes.Length}.");
+            }
 
-        return (texResource, srv, mipCount);
+            var uploadBuf = device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(uploadCursor),
+                ResourceStates.GenericRead);
+            uploadResources.Add(uploadBuf);
+
+            var mapped = (byte*)uploadBuf.Map<byte>(0);
+            try
+            {
+                var srcSpan = bytes.AsSpan();
+                for (var subIdx = 0; subIdx < subresourceCount; subIdx++)
+                {
+                    var fp = footprints[subIdx];
+                    var rowLen = srcRowBytes[subIdx];
+                    var h = srcHeights[subIdx];
+                    var dstBase = mapped + fp.Offset;
+                    var srcBase = srcOffsets[subIdx];
+                    var pitch = (int)fp.Footprint.RowPitch;
+
+                    for (var y = 0; y < h; y++)
+                    {
+                        srcSpan.Slice(srcBase + y * rowLen, rowLen)
+                            .CopyTo(new Span<byte>(dstBase + y * pitch, rowLen));
+                    }
+                }
+            }
+            finally
+            {
+                uploadBuf.Unmap(0, null);
+            }
+
+            for (uint subIdx = 0; subIdx < (uint)subresourceCount; subIdx++)
+            {
+                var srcLoc = new TextureCopyLocation(uploadBuf, footprints[subIdx]);
+                var dstLoc = new TextureCopyLocation(texResource, subIdx);
+                cmd.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+            }
+
+            cmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                texResource,
+                ResourceStates.CopyDest,
+                ResourceStates.PixelShaderResource));
+
+            var srv = bindless.AllocateSrv(texResource, new ShaderResourceViewDescription
+            {
+                Format = dxgiFormat,
+                ViewDimension = ShaderResourceViewDimension.TextureCube,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                TextureCube = new TextureCubeShaderResourceView
+                {
+                    MostDetailedMip = 0,
+                    MipLevels = mipCount,
+                    ResourceMinLODClamp = 0.0f,
+                },
+            });
+
+            return (texResource, srv, mipCount);
+        }
+        catch
+        {
+            texResource.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+
         bindless.Free(BrdfLutSrv);
         bindless.Free(PmremSrv);
         bindless.Free(IrradianceSrv);

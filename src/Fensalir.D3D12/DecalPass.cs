@@ -24,6 +24,7 @@ public sealed unsafe class DecalPass : IDisposable
     private readonly BindlessSampler linearClampSampler = BindlessSampler.Invalid;
     private readonly ID3D12Resource?[] instanceBuffers;
     private readonly BindlessSrv[] instanceSrvs;
+    private readonly uint[] slotWriteCursors;
     private readonly int frameCount;
     private readonly uint maxDecals;
     private bool disposed;
@@ -51,6 +52,7 @@ public sealed unsafe class DecalPass : IDisposable
         this.maxDecals = maxDecals;
         instanceBuffers = new ID3D12Resource?[frameCount];
         instanceSrvs = new BindlessSrv[frameCount];
+        slotWriteCursors = new uint[frameCount];
         Array.Fill(instanceSrvs, BindlessSrv.Invalid);
 
         try
@@ -151,6 +153,14 @@ public sealed unsafe class DecalPass : IDisposable
         };
     }
 
+    public void BeginFrame(int frameSlotIndex)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        slotWriteCursors[frameSlotIndex] = 0;
+    }
+
     public void RecordDraw(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
@@ -166,6 +176,7 @@ public sealed unsafe class DecalPass : IDisposable
         float defaultDepthScale = DefaultDepthScale,
         float heatEmissionEnergy = DefaultHeatEmissionEnergy)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -176,17 +187,28 @@ public sealed unsafe class DecalPass : IDisposable
             return;
         }
 
-        var count = (uint)Math.Min(instances.Length, (int)maxDecals);
+        var baseInstance = slotWriteCursors[frameSlotIndex];
+        var remaining = baseInstance < maxDecals ? maxDecals - baseInstance : 0u;
+        var count = Math.Min((uint)instances.Length, remaining);
+        if (count == 0)
+        {
+            return;
+        }
+
+        var stride = Unsafe.SizeOf<DecalInstanceGpu>();
         var buf = instanceBuffers[frameSlotIndex]!;
-        var mapped = buf.Map<DecalInstanceGpu>(0, (int)count);
+        var mapped = buf.Map<byte>(0, (int)maxDecals * stride);
         try
         {
-            instances[..(int)count].CopyTo(mapped);
+            var dst = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, DecalInstanceGpu>(
+                mapped.Slice((int)baseInstance * stride, (int)count * stride));
+            instances[..(int)count].CopyTo(dst);
         }
         finally
         {
             buf.Unmap(0, null);
         }
+        slotWriteCursors[frameSlotIndex] = baseInstance + count;
 
         pbrPass.HdrColor.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthRead);
@@ -211,6 +233,7 @@ public sealed unsafe class DecalPass : IDisposable
         commandList.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(normalDepth), 8);
         commandList.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(defaultDepthScale), 9);
         commandList.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(heatEmissionEnergy), 10);
+        commandList.SetGraphicsRoot32BitConstant(0, baseInstance, 11);
 
         commandList.DrawInstanced(6, count, 0, 0);
     }

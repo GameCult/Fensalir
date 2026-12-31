@@ -20,6 +20,7 @@ struct DecalRootConstants
     float NormalDepth;       // 8
     float DefaultDepthScale; // 9
     float HeatEmissionEnergy;// 10
+    uint BaseInstance;       // 11
 };
 
 ConstantBuffer<DecalRootConstants> gRoot : register(b0);

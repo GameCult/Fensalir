@@ -14,6 +14,7 @@ struct DecalRootConstants
     float NormalDepth;       // 8
     float DefaultDepthScale; // 9
     float HeatEmissionEnergy;// 10
+    uint BaseInstance;       // 11
 };
 
 ConstantBuffer<DecalRootConstants> gRoot : register(b0);
@@ -73,7 +74,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     PbrFrameCameraGpu cam = camBuf[0];
 
     StructuredBuffer<DecalInstanceGpu> instances = ResourceDescriptorHeap[gRoot.InstanceSrv];
-    DecalInstanceGpu inst = instances[instanceId];
+    DecalInstanceGpu inst = instances[gRoot.BaseInstance + instanceId];
 
     float2 lp = kQuadPos[vertexId];
     float2 uv = kQuadUv[vertexId];

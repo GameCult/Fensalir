@@ -25,19 +25,32 @@ public sealed class Cut10aDecalsAndSkyVisTests
 
         var mapInfo = SkyVisibilityMapInfo.Centered(mapSizeM, res);
 
-        // Build half2x16 patch with a 20m tall vertical wall strictly in the East (+X) quadrant
-        // (wx in [11, 20], wz in [-6, 6]) so East ±22.5° rays hit it at r=12m while N/S/W rays stay clear.
+        // Build half2x16 patch with:
+        // 1) A 20m tall vertical wall strictly in the East (+X) quadrant (wx in [11, 20], wz in [-6, 6]).
+        // 2) Two isolated 1-texel tall spires (35m) at r=56m on the West rays w0/w1=(-cos 22.5°, ±sin 22.5°)
+        //    => (-51.7, ±21.4) => texels (76, 107) and (76, 149), proving 2x2 max-pooling preserves thin
+        //    distant occluders (average-pooling crushes a 1-texel 35m spike to 0.55m < 1.5m eye height => 0.000).
         var totalTexels = (int)(res * res);
         var packed = new uint[totalTexels / 2];
         var hZero = (ushort)BitConverter.HalfToUInt16Bits((Half)0.0f);
         var hWall = (ushort)BitConverter.HalfToUInt16Bits((Half)20.0f);
+        var hSpire = (ushort)BitConverter.HalfToUInt16Bits((Half)35.0f);
         for (var z = 0; z < (int)res; z++)
         {
             var wz = mapInfo.OriginZ + (z + 0.5f) * mapInfo.TexelSizeM;
             for (var x = 0; x < (int)res; x++)
             {
                 var wx = mapInfo.OriginX + (x + 0.5f) * mapInfo.TexelSizeM;
-                var h = (wx >= 11.0f && wx <= 20.0f && wz >= -6.0f && wz <= 6.0f) ? hWall : hZero;
+                var h = hZero;
+                if (wx >= 11.0f && wx <= 20.0f && wz >= -6.0f && wz <= 6.0f)
+                {
+                    h = hWall;
+                }
+                else if (x == 76 && (z == 107 || z == 149))
+                {
+                    h = hSpire;
+                }
+
                 var idx = z * (int)res + x;
                 if ((idx & 1) == 0)
                 {
@@ -134,8 +147,8 @@ public sealed class Cut10aDecalsAndSkyVisTests
             visRb.Unmap(0, null);
         }
 
-        Assert.True(sinE > 0.45f, $"Expected East wall to strongly block horizon (sin_E > 0.45), got {sinE:F3}");
-        Assert.True(sinW < 0.05f, $"Expected open West horizon (sin_W < 0.05), got {sinW:F3}");
+        Assert.True(sinE > 0.70f, $"Expected East wall to strongly block horizon (sin_E > 0.70), got {sinE:F3}");
+        Assert.True(sinW > 0.30f, $"Expected 1-texel West spire at r=56m preserved by max-pooling (sin_W > 0.30), got {sinW:F3}");
         Assert.True(sinS < 0.05f, $"Expected open South horizon (sin_S < 0.05), got {sinS:F3}");
         Assert.True(sinN < 0.05f, $"Expected open North horizon (sin_N < 0.05), got {sinN:F3}");
 
@@ -145,7 +158,7 @@ public sealed class Cut10aDecalsAndSkyVisTests
     [Fact]
     public void DecalPass_PomCombatHeatGlow_AndParallaxOffsetRenderCleanly()
     {
-        const uint w = 320;
+        const uint w = 480;
         const uint h = 180;
         const uint atlasSize = 512; // 4x4 grid of 128x128 tiles
 
@@ -153,7 +166,15 @@ public sealed class Cut10aDecalsAndSkyVisTests
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
         using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var shadowPass = new ShadowPass(device, bindless, shadowMapSize: 512, frameCount: frameRing.FrameCount);
         using var decalPass = new DecalPass(device, bindless, frameCount: frameRing.FrameCount);
+
+        var texDir = Path.Combine(AppContext.BaseDirectory, "Assets", "Textures");
+        using var ibl = IblResources.LoadAndBake(
+            device,
+            bindless,
+            Path.Combine(texDir, "studio3_irradiance.dds"),
+            Path.Combine(texDir, "studio3_pmrem.dds"));
 
         var (albTex, albSrv, albUp, nrmTex, nrmSrv, nrmUp, ormhTex, ormhSrv, ormhUp, atlasFp) =
             CreateCombatDecalAtlas(device.Device, bindless, atlasSize);
@@ -164,28 +185,59 @@ public sealed class Cut10aDecalsAndSkyVisTests
         using var _oT = ormhTex;
         using var _oU = ormhUp;
 
-        // Oblique camera looking at two decals side by side on the XY plane (facing +Z).
-        var camPos = new Vector3(0.55f, 0.35f, 2.2f);
+        // Oblique camera looking at 3 decals side-by-side on the XY plane (facing +Z).
+        var camPos = new Vector3(0.65f, 0.45f, 2.8f);
         var target = new Vector3(0f, 0f, 0f);
         var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
         var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(50f * (MathF.PI / 180f), (float)w / h, 0.1f, 50f);
         var viewProj = view * proj;
 
-        var decals = new[]
-        {
-            // Left decal: hot fresh armor hit (tile 12, heatGlow = 1.0)
-            DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(-0.65f, 0f, 0f), tileIndex: 12, heatGlow: 1.0f, opacity: 1.0f, depthScale: 0.08f),
-            // Right decal: cold aged armor hit (tile 12, heatGlow = 0.0)
-            DecalInstanceGpu.Create(Matrix4x4.CreateTranslation( 0.65f, 0f, 0f), tileIndex: 12, heatGlow: 0.0f, opacity: 1.0f, depthScale: 0.08f),
-        };
-
         var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
-        using var hdrRb = CreateReadback(device.Device, hdrBytes);
+        using var hdrRbPom = CreateReadback(device.Device, hdrBytes);
+        using var hdrRbFlat = CreateReadback(device.Device, hdrBytes);
 
+        // Pass 1: Real ShadowPass + IBL FrameLightingDataGpu + multi-call batching:
+        //   Call 1: Left  (-1.80): combat tile 12, heatGlow = 1.0, depthScale = 0.08
+        //   Call 2: Mid   ( 0.00): combat tile 12, heatGlow = 0.0, depthScale = 0.08
+        //           Right (+1.80): non-combat tile 0, heatGlow = 1.0, depthScale = 0.08 (identical geometry!)
         {
             var slot = frameRing.BeginFrame();
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            var shadowDataSrv = shadowPass.Record(
+                cmd,
+                slot.Index,
+                camPos,
+                target,
+                Vector3.UnitY,
+                50f * (MathF.PI / 180f),
+                (float)w / h,
+                0.1f,
+                50f,
+                Vector3.Normalize(new Vector3(0.45f, 0.65f, 0.60f)),
+                new Vector3(1.0f, 0.96f, 0.90f),
+                sunIntensity: 3.0f,
+                iblIntensity: 0.6f,
+                drawItems: []);
+
+            var lightingSrv = pbrPass.UpdateFrameLighting(slot.Index, new FrameLightingDataGpu
+            {
+                IrradianceSrv = ibl.IrradianceSrv.Index,
+                PmremSrv = ibl.PmremSrv.Index,
+                BrdfLutSrv = ibl.BrdfLutSrv.Index,
+                PmremMipCount = ibl.PmremMipCount,
+                ShadowDataSrv = shadowDataSrv.Index,
+                AoSrv = BindlessSrv.Invalid.Index,
+                ContactShadowSrv = BindlessSrv.Invalid.Index,
+                LightBufferSrv = BindlessSrv.Invalid.Index,
+                TileLightHeaderSrv = BindlessSrv.Invalid.Index,
+                TileLightIndicesSrv = BindlessSrv.Invalid.Index,
+                TileCountX = 0,
+                LightCount = 0,
+                ViewportWidth = w,
+                ViewportHeight = h,
+            });
 
             UploadTex2D(cmd, albTex, albUp, atlasFp);
             UploadTex2D(cmd, nrmTex, nrmUp, atlasFp);
@@ -197,20 +249,104 @@ public sealed class Cut10aDecalsAndSkyVisTests
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
-            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.02f, 0.02f, 0.03f, 1f));
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.01f, 0.01f, 0.015f, 1f));
 
+            decalPass.BeginFrame(slot.Index);
             decalPass.RecordDraw(
                 cmd,
                 slot.Index,
                 camSrv,
-                BindlessSrv.Invalid,
+                lightingSrv,
                 pbrPass,
-                decals,
+                [DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(-1.80f, 0f, 0f), tileIndex: 12, heatGlow: 1.0f, opacity: 1.0f, depthScale: 0.08f)],
+                albSrv,
+                nrmSrv,
+                ormhSrv);
+            decalPass.RecordDraw(
+                cmd,
+                slot.Index,
+                camSrv,
+                lightingSrv,
+                pbrPass,
+                [
+                    DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(0.0f, 0f, 0f), tileIndex: 12, heatGlow: 0.0f, opacity: 1.0f, depthScale: 0.08f),
+                    DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(1.80f, 0f, 0f), tileIndex: 0, heatGlow: 1.0f, opacity: 1.0f, depthScale: 0.08f),
+                ],
                 albSrv,
                 nrmSrv,
                 ormhSrv);
 
-            CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
+            CopyTex2D(cmd, pbrPass.HdrColor, hdrRbPom, hdrFp);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Pass 2: Same scene with depthScale = 0.0f (flat, no POM offset) to verify parallax displacement.
+        {
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            var lightingSrv = pbrPass.GetFrameLightingSrv(slot.Index);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            var shadowDataSrv = shadowPass.Record(
+                cmd,
+                slot.Index,
+                camPos,
+                target,
+                Vector3.UnitY,
+                50f * (MathF.PI / 180f),
+                (float)w / h,
+                0.1f,
+                50f,
+                Vector3.Normalize(new Vector3(0.45f, 0.65f, 0.60f)),
+                new Vector3(1.0f, 0.96f, 0.90f),
+                sunIntensity: 3.0f,
+                iblIntensity: 0.6f,
+                drawItems: []);
+
+            lightingSrv = pbrPass.UpdateFrameLighting(slot.Index, new FrameLightingDataGpu
+            {
+                IrradianceSrv = ibl.IrradianceSrv.Index,
+                PmremSrv = ibl.PmremSrv.Index,
+                BrdfLutSrv = ibl.BrdfLutSrv.Index,
+                PmremMipCount = ibl.PmremMipCount,
+                ShadowDataSrv = shadowDataSrv.Index,
+                AoSrv = BindlessSrv.Invalid.Index,
+                ContactShadowSrv = BindlessSrv.Invalid.Index,
+                LightBufferSrv = BindlessSrv.Invalid.Index,
+                TileLightHeaderSrv = BindlessSrv.Invalid.Index,
+                TileLightIndicesSrv = BindlessSrv.Invalid.Index,
+                TileCountX = 0,
+                LightCount = 0,
+                ViewportWidth = w,
+                ViewportHeight = h,
+            });
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.01f, 0.01f, 0.015f, 1f));
+
+            decalPass.BeginFrame(slot.Index);
+            decalPass.RecordDraw(
+                cmd,
+                slot.Index,
+                camSrv,
+                lightingSrv,
+                pbrPass,
+                [
+                    DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(-1.80f, 0f, 0f), tileIndex: 12, heatGlow: 1.0f, opacity: 1.0f, depthScale: 0.0f),
+                    DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(0.0f, 0f, 0f), tileIndex: 12, heatGlow: 0.0f, opacity: 1.0f, depthScale: 0.0f),
+                    DecalInstanceGpu.Create(Matrix4x4.CreateTranslation(1.80f, 0f, 0f), tileIndex: 0, heatGlow: 1.0f, opacity: 1.0f, depthScale: 0.0f),
+                ],
+                albSrv,
+                nrmSrv,
+                ormhSrv,
+                defaultDepthScale: 0.0f);
+
+            CopyTex2D(cmd, pbrPass.HdrColor, hdrRbFlat, hdrFp);
 
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
@@ -223,68 +359,91 @@ public sealed class Cut10aDecalsAndSkyVisTests
         bindless.Free(ormhSrv);
 
         var rowPitch = (int)hdrFp.Footprint.RowPitch;
-        var raw = hdrRb.Map<byte>(0, (int)hdrBytes);
+        var rawPom = hdrRbPom.Map<byte>(0, (int)hdrBytes);
+        var rawFlat = hdrRbFlat.Map<byte>(0, (int)hdrBytes);
         double hotR = 0, hotG = 0, hotB = 0;
         double coldR = 0, coldG = 0, coldB = 0;
-        var hotCount = 0;
-        var coldCount = 0;
-        var nanOrInf = 0;
+        double nonCombatR = 0, nonCombatG = 0, nonCombatB = 0;
+        int hotCount = 0, coldCount = 0, nonCombatCount = 0;
+        int nanOrInf = 0;
+        double parallaxDiffSum = 0;
+        int parallaxSamples = 0;
 
         try
         {
+            var third = (int)w / 3;
             for (var y = 0; y < (int)h; y++)
             {
-                var row = MemoryMarshal.Cast<byte, ushort>(raw.Slice(y * rowPitch, (int)w * 8));
+                var rowPom = MemoryMarshal.Cast<byte, ushort>(rawPom.Slice(y * rowPitch, (int)w * 8));
+                var rowFlat = MemoryMarshal.Cast<byte, ushort>(rawFlat.Slice(y * rowPitch, (int)w * 8));
                 for (var x = 0; x < (int)w; x++)
                 {
-                    var r = (float)BitConverter.UInt16BitsToHalf(row[x * 4 + 0]);
-                    var g = (float)BitConverter.UInt16BitsToHalf(row[x * 4 + 1]);
-                    var b = (float)BitConverter.UInt16BitsToHalf(row[x * 4 + 2]);
-                    if (!float.IsFinite(r) || !float.IsFinite(g) || !float.IsFinite(b))
+                    var r = (float)BitConverter.UInt16BitsToHalf(rowPom[x * 4 + 0]);
+                    var g = (float)BitConverter.UInt16BitsToHalf(rowPom[x * 4 + 1]);
+                    var b = (float)BitConverter.UInt16BitsToHalf(rowPom[x * 4 + 2]);
+                    var rf = (float)BitConverter.UInt16BitsToHalf(rowFlat[x * 4 + 0]);
+                    var gf = (float)BitConverter.UInt16BitsToHalf(rowFlat[x * 4 + 1]);
+                    var bf = (float)BitConverter.UInt16BitsToHalf(rowFlat[x * 4 + 2]);
+                    if (!float.IsFinite(r) || !float.IsFinite(g) || !float.IsFinite(b) ||
+                        !float.IsFinite(rf) || !float.IsFinite(gf) || !float.IsFinite(bf))
                     {
                         nanOrInf++;
                         continue;
                     }
 
-                    // Skip background clear color pixels so we average actual decal pixels.
                     var luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                    if (luma < 0.04f)
+                    var lumaF = 0.2126f * rf + 0.7152f * gf + 0.0722f * bf;
+                    if (luma < 0.03f && lumaF < 0.03f)
                     {
                         continue;
                     }
 
-                    if (x < (int)w / 2)
+                    parallaxDiffSum += MathF.Abs(r - rf) + MathF.Abs(g - gf) + MathF.Abs(b - bf);
+                    parallaxSamples++;
+
+                    if (luma < 0.03f)
+                    {
+                        continue;
+                    }
+
+                    if (x < third)
                     {
                         hotR += r; hotG += g; hotB += b; hotCount++;
                     }
-                    else
+                    else if (x < third * 2)
                     {
                         coldR += r; coldG += g; coldB += b; coldCount++;
+                    }
+                    else
+                    {
+                        nonCombatR += r; nonCombatG += g; nonCombatB += b; nonCombatCount++;
                     }
                 }
             }
         }
         finally
         {
-            hdrRb.Unmap(0, null);
+            hdrRbPom.Unmap(0, null);
+            hdrRbFlat.Unmap(0, null);
         }
 
         Assert.Equal(0, nanOrInf);
-        Assert.True(hotCount > 100, $"Expected heated decal pixels (> 100), got {hotCount}");
-        Assert.True(coldCount > 100, $"Expected cold decal pixels (> 100), got {coldCount}");
+        Assert.True(hotCount > 100, $"Expected heated combat decal pixels from Call 1 (> 100, not clobbered by Call 2), got {hotCount}");
+        Assert.True(coldCount > 100, $"Expected cold combat decal pixels from Call 2 (> 100), got {coldCount}");
+        Assert.True(nonCombatCount > 100, $"Expected non-combat tile 0 decal pixels from Call 2 (> 100), got {nonCombatCount}");
 
         var avgHotR = hotR / hotCount;
         var avgHotG = hotG / hotCount;
         var avgHotB = hotB / hotCount;
-        var avgColdR = coldR / coldCount;
-        var avgColdG = coldG / coldCount;
-        var avgColdB = coldB / coldCount;
-
         var hotLuma = 0.2126 * avgHotR + 0.7152 * avgHotG + 0.0722 * avgHotB;
-        var coldLuma = 0.2126 * avgColdR + 0.7152 * avgColdG + 0.0722 * avgColdB;
+        var coldLuma = 0.2126 * (coldR / coldCount) + 0.7152 * (coldG / coldCount) + 0.0722 * (coldB / coldCount);
+        var nonCombatLuma = 0.2126 * (nonCombatR / nonCombatCount) + 0.7152 * (nonCombatG / nonCombatCount) + 0.0722 * (nonCombatB / nonCombatCount);
+        var parallaxDiff = parallaxDiffSum / (parallaxSamples * 3.0);
 
         Assert.True(avgHotR > avgHotB * 1.8, $"Expected heated decal warm tint (R > B * 1.8), got R={avgHotR:F3}, B={avgHotB:F3}");
         Assert.True(hotLuma > coldLuma * 1.5, $"Expected heated decal brighter than cold (hotLuma > coldLuma * 1.5), got hot={hotLuma:F3}, cold={coldLuma:F3}");
+        Assert.True(nonCombatLuma < hotLuma * 0.5, $"Expected non-combat tile 0 to suppress heat glow (nonCombatLuma < hotLuma * 0.5), got nonCombat={nonCombatLuma:F3}, hot={hotLuma:F3}");
+        Assert.True(parallaxDiff > 0.01, $"Expected measurable POM parallax displacement vs flat (parallaxDiff > 0.01), got {parallaxDiff:F4}");
 
         AssertNoDebugErrors(device);
     }
@@ -297,16 +456,26 @@ public sealed class Cut10aDecalsAndSkyVisTests
         CreateCombatDecalAtlas(ID3D12Device device, BindlessHeap bindless, uint size)
     {
         var cell = (int)(size / 4);
-        var fp = GetPlacedFootprint(Format.R8G8B8A8_UNorm, size, size, out var bytes);
+        var fp = GetPlacedFootPrint(Format.R8G8B8A8_UNorm, size, size, out var bytes);
         var rowPitch = (int)fp.Footprint.RowPitch;
 
         var albData = new byte[bytes];
         var nrmData = new byte[bytes];
         var ormhData = new byte[bytes];
 
-        // Fill tile 12 (col = 0, row = 3) with a recessed circular armor bore + metallic rim.
-        const int col = 0;
-        const int row = 3;
+        // Stamp identical recessed circular armor bore into BOTH tile 0 (non-combat) and tile 12 (combat).
+        StampBoreTile(albData, nrmData, ormhData, rowPitch, cell, col: 0, row: 0);
+        StampBoreTile(albData, nrmData, ormhData, rowPitch, cell, col: 0, row: 3);
+
+        var (albTex, albSrv, albUp) = CreateTexAndUpload(device, bindless, size, albData, bytes, "Test.DecalAlbedo");
+        var (nrmTex, nrmSrv, nrmUp) = CreateTexAndUpload(device, bindless, size, nrmData, bytes, "Test.DecalNormal");
+        var (ormhTex, ormhSrv, ormhUp) = CreateTexAndUpload(device, bindless, size, ormhData, bytes, "Test.DecalOrmh");
+
+        return (albTex, albSrv, albUp, nrmTex, nrmSrv, nrmUp, ormhTex, ormhSrv, ormhUp, fp);
+    }
+
+    private static void StampBoreTile(byte[] albData, byte[] nrmData, byte[] ormhData, int rowPitch, int cell, int col, int row)
+    {
         var x0 = col * cell;
         var y0 = row * cell;
 
@@ -320,7 +489,6 @@ public sealed class Cut10aDecalsAndSkyVisTests
                 var dy = v - 0.5f;
                 var dist = MathF.Sqrt(dx * dx + dy * dy);
 
-                // Default flat outer armor plate with alpha = 1 inside circle radius 0.44.
                 var alpha = dist < 0.44f ? (byte)255 : (byte)0;
                 float height = 1.0f;
                 float metallic = 0.85f;
@@ -331,9 +499,8 @@ public sealed class Cut10aDecalsAndSkyVisTests
 
                 if (dist < 0.36f && dist >= 0.22f)
                 {
-                    // Rolled metallic rim (triggers rim_band glow!).
                     var t = (0.36f - dist) / 0.14f;
-                    height = 0.90f - t * 0.42f; // 0.90 -> 0.48
+                    height = 0.90f - t * 0.42f;
                     metallic = 0.92f;
                     roughness = 0.32f;
                     ar = 110; ag = 108; ab = 105;
@@ -344,9 +511,8 @@ public sealed class Cut10aDecalsAndSkyVisTests
                 }
                 else if (dist < 0.22f && dist >= 0.12f)
                 {
-                    // Inner crater wall (triggers bore_inner_ring glow!).
                     var t = (0.22f - dist) / 0.10f;
-                    height = 0.34f - t * 0.26f; // 0.34 -> 0.08
+                    height = 0.34f - t * 0.26f;
                     metallic = 0.88f;
                     roughness = 0.45f;
                     ao = 0.55f;
@@ -354,7 +520,6 @@ public sealed class Cut10aDecalsAndSkyVisTests
                 }
                 else if (dist < 0.12f)
                 {
-                    // Deep recess bore.
                     height = 0.05f;
                     metallic = 0.80f;
                     roughness = 0.60f;
@@ -379,12 +544,6 @@ public sealed class Cut10aDecalsAndSkyVisTests
                 ormhData[o + 3] = ToByte(height);
             }
         }
-
-        var (albTex, albSrv, albUp) = CreateTexAndUpload(device, bindless, size, albData, bytes, "Test.DecalAlbedo");
-        var (nrmTex, nrmSrv, nrmUp) = CreateTexAndUpload(device, bindless, size, nrmData, bytes, "Test.DecalNormal");
-        var (ormhTex, ormhSrv, ormhUp) = CreateTexAndUpload(device, bindless, size, ormhData, bytes, "Test.DecalOrmh");
-
-        return (albTex, albSrv, albUp, nrmTex, nrmSrv, nrmUp, ormhTex, ormhSrv, ormhUp, fp);
     }
 
     private static (D3D12TrackedResource tex, BindlessSrv srv, ID3D12Resource upload) CreateTexAndUpload(
@@ -430,6 +589,9 @@ public sealed class Cut10aDecalsAndSkyVisTests
 
     private static ID3D12Resource CreateReadback(ID3D12Device device, ulong bytes)
         => device.CreateCommittedResource(HeapType.Readback, ResourceDescription.Buffer(bytes), ResourceStates.CopyDest);
+
+    private static PlacedSubresourceFootPrint GetPlacedFootPrint(Format format, uint width, uint height, out ulong totalBytes)
+        => GetPlacedFootprint(format, width, height, out totalBytes);
 
     private static PlacedSubresourceFootPrint GetPlacedFootprint(Format format, uint width, uint height, out ulong totalBytes)
     {

@@ -318,10 +318,14 @@ public unsafe struct ThingFrameView
     public uint has_clipboard;
     public ThingSpan clipboard;
     public uint wants_pointer;
+    public uint wants_wheel;
+    public uint wants_pointer_handler;
+    public uint over_surface;
     public uint wants_keyboard;
     public uint cursor_shape;
     public uint is_confirming;
     public ThingIme ime;
+    public uint _pad;
 }
 
 /// <summary>
@@ -331,10 +335,10 @@ public unsafe struct ThingFrameView
 public static unsafe class ThingNative
 {
     public const string DllName = "thing_ffi";
-    public const string DefaultDevDllPath = @"F:\Projects\Aetheria\Assets\Plugins\x86_64\thing_ffi.dll";
-    public const string FallbackDevDllPath = @"F:\Projects\Thing\target\release\thing_ffi.dll";
+    public const string DefaultDevDllPath = @"F:\Projects\Thing\target\release\thing_ffi.dll";
+    public const string FallbackDevDllPath = @"F:\Projects\Aetheria\Assets\Plugins\x86_64\thing_ffi.dll";
 
-    public const uint THING_FFI_ABI_VERSION = 2u;
+    public const uint THING_FFI_ABI_VERSION = 3u;
 
     public const int THING_OK = 0;
     public const int THING_ERR_NULL = -1;

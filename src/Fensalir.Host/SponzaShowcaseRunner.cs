@@ -22,7 +22,8 @@ public sealed record SponzaShowcaseOptions(
     bool EnableGbv = false,
     uint Width = 1280,
     uint Height = 720,
-    string? MotionProofDir = null);
+    string? MotionProofDir = null,
+    bool BorderlessFullscreen = true);
 
 public static class SponzaShowcaseRunner
 {
@@ -60,6 +61,7 @@ public static class SponzaShowcaseRunner
     private const int VkUp = 0x26;
     private const int VkRight = 0x27;
     private const int VkDown = 0x28;
+    private const int VkReturn = 0x0D;
     private const int VkShift = 0x10;
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
@@ -77,6 +79,7 @@ public static class SponzaShowcaseRunner
     private const int VkW = 0x57;
     private const int VkLWin = 0x5B;
     private const int VkRWin = 0x5C;
+    private const int VkF11 = 0x7A;
     private const int VkF12 = 0x7B;
 
     private enum LightingMode
@@ -153,6 +156,81 @@ public static class SponzaShowcaseRunner
             Clouds: CloudParamsGpu.Cumulus(cover: 0.38f, lowCover: 0.42f, highCover: 0.25f, elapsedTime: elapsedTime));
     }
 
+    public static int RunSplashPreview(string outputPath, uint width = 1280, uint height = 720, bool enableGbv = true)
+    {
+        width = Math.Max(64u, width);
+        height = Math.Max(64u, height);
+
+        var fontPath = ResolveAssetPath(Path.Combine("Assets", "Fonts", "UbuntuSans[wdth,wght].ttf"));
+        if (!IsThingDllAvailable() || !File.Exists(fontPath))
+        {
+            Console.Error.WriteLine($"Thing 2.1 DLL or font missing (font: '{fontPath}').");
+            return 1;
+        }
+
+        try
+        {
+            using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: enableGbv, enableGpuBasedValidation: enableGbv);
+            using var bindless = new BindlessHeap(device.Device);
+            using var frameRing = new FrameRing(device.Device);
+            using var thingPass = new ThingOverlayPass(device, bindless, width, height, FensalirSplashScreen.ProviderId, fontPath, frameCount: frameRing.FrameCount);
+
+            FensalirSplashScreen.ApplyTo(thingPass, version: 1, statusText: "Initializing D3D12 Bindless Pipeline...");
+
+            var slot = frameRing.BeginFrame();
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+            {
+                var rtv = device.GetCurrentRtv();
+                cmd.ClearRenderTargetView(rtv, new Color4(0.008f, 0.012f, 0.032f, 1.0f));
+                thingPass.StepCompileAndRecord(
+                    cmd, slot.Index,
+                    nowMs: 16,
+                    frameId: 1,
+                    completedFrameId: 0,
+                    dstRtv: rtv,
+                    scale: 1.0f);
+                device.RecordCopyHeadlessToReadback(cmd);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var errors = device.DrainValidationErrors();
+            if (errors.Count > 0)
+            {
+                foreach (var err in errors)
+                {
+                    Console.Error.WriteLine($"D3D12 validation error: {err}");
+                }
+                return 2;
+            }
+
+            if (thingPass.LastDiagnostics.Count > 0)
+            {
+                Console.Error.WriteLine($"Thing diagnostics: {string.Join(" | ", thingPass.LastDiagnostics)}");
+                return 3;
+            }
+
+            var outDir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(outDir))
+            {
+                Directory.CreateDirectory(outDir);
+            }
+
+            var bgra = device.ReadHeadlessBgraPixels();
+            PngImageWriter.WriteBgra(outputPath, (int)width, (int)height, bgra);
+            Console.WriteLine($"Captured Thing 2.1 vector splash ({width}x{height}, {thingPass.LastBatchCount} batches, {thingPass.LastInstanceCount} instances): {Path.GetFullPath(outputPath)}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Splash preview failed ({ex.GetType().Name}): {ex.Message}");
+            return 1;
+        }
+    }
+
     public static int Run(SponzaShowcaseOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -204,11 +282,10 @@ public static class SponzaShowcaseRunner
                     (int)height,
                     input,
                     iconPath: TryResolveAssetPath(Path.Combine("Assets", "Fensalir-Icon.ico")),
-                    splashBitmapPath: TryResolveAssetPath(Path.Combine("Assets", "Fensalir-Splash.bmp")));
+                    borderlessFullscreen: options.BorderlessFullscreen);
 
             if (window is not null)
             {
-                window.PaintSplash("Fensalir v2", "Loading Sponza live pipeline...");
                 width = (uint)Math.Max(64, window.ClientWidth);
                 height = (uint)Math.Max(64, window.ClientHeight);
             }
@@ -219,15 +296,67 @@ public static class SponzaShowcaseRunner
 
             using var bindless = new BindlessHeap(device.Device);
             using var frameRing = new FrameRing(device.Device);
+            ThingOverlayPass? thingPass = thingAvailable
+                ? TryCreateThingPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
+                : null;
+
+            long splashVersion = 0;
+            ulong nextFrameId = 1;
+            ulong completedFrameId = 0;
+            void PresentSplash(string statusText)
+            {
+                if (isHeadless || thingPass is null)
+                {
+                    return;
+                }
+
+                splashVersion++;
+                FensalirSplashScreen.ApplyTo(thingPass, splashVersion, statusText);
+
+                var slot = frameRing.BeginFrame();
+                var fid = nextFrameId++;
+                if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < fid)
+                {
+                    completedFrameId = frameRing.CompletedFrameId;
+                }
+
+                using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+                {
+                    var bb = device.GetCurrentRenderTargetResource();
+                    cmd.ResourceBarrierTransition(bb, ResourceStates.Present, ResourceStates.RenderTarget);
+                    var rtv = device.GetCurrentRtv();
+                    cmd.ClearRenderTargetView(rtv, new Color4(0.008f, 0.012f, 0.032f, 1.0f));
+                    thingPass.StepCompileAndRecord(
+                        cmd, slot.Index,
+                        nowMs: (long)(fid * 16),
+                        frameId: fid,
+                        completedFrameId: completedFrameId,
+                        dstRtv: rtv,
+                        scale: 1.0f);
+                    cmd.ResourceBarrierTransition(bb, ResourceStates.RenderTarget, ResourceStates.Present);
+                    cmd.Close();
+                    device.DirectQueue.ExecuteCommandList(cmd);
+                }
+
+                device.Present(0);
+                frameRing.EndFrame(device.DirectQueue);
+                window?.PumpMessages();
+            }
+
+            PresentSplash("Initializing D3D12 Bindless Pipeline...");
+
             using var directProfiler = new GpuTimestampProfiler(device.Device, device.DirectQueue, maxScopes: 16, frameCount: frameRing.FrameCount, name: "Fensalir.DirectProfiler");
             using var computeProfiler = new GpuTimestampProfiler(device.Device, device.ComputeQueue, maxScopes: 8, frameCount: frameRing.FrameCount, name: "Fensalir.ComputeProfiler");
             using var asyncCompute = new AsyncComputeQueue(
                 device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
             using var blueNoise = new BlueNoiseResource(device, bindless);
 
+            PresentSplash("Loading IBL & Atmosphere...");
             using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
             using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
             using var skyPass = new SkyPass(device, bindless);
+
+            PresentSplash("Loading Sponza glTF...");
             using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, options.SponzaPath);
             using var brazier = GltfMeshLoader.LoadFromFile(device, bindless, brazierGlb);
 
@@ -282,6 +411,7 @@ public static class SponzaShowcaseRunner
                 slotHasTiming[slotIdx] = false;
             }
 
+            PresentSplash("Building D3D12 Render Passes...");
             var preset = BuildPreset(lightingMode, elapsedTime: 2.0f);
             using var atmospherePass = new AtmospherePass(device, bindless, preset.Atmosphere, frameCount: frameRing.FrameCount);
 
@@ -303,9 +433,6 @@ public static class SponzaShowcaseRunner
                 frameCount: frameRing.FrameCount);
             TaaPass taaPass = new(device, bindless, width, height);
             PostPass postPass = new(device, bindless, width, height);
-            ThingOverlayPass? thingPass = thingAvailable
-                ? TryCreateThingPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
-                : null;
 
             long hudVersion = 0;
             void UpdateHudText(float fps, float frameMs, long nowMs)
@@ -414,7 +541,6 @@ public static class SponzaShowcaseRunner
                 var prevJitterNdc = Vector2.Zero;
                 var prevViewProj = Matrix4x4.Identity;
                 var hasPrevViewProj = false;
-                ulong completedFrameId = 0;
                 uint frameIndex = 0;
 
                 // Edge-trigger key state.
@@ -424,6 +550,8 @@ public static class SponzaShowcaseRunner
                 var prevV = false;
                 var prevH = false;
                 var prevP = false;
+                var prevF11 = false;
+                var prevAltEnter = false;
                 var prevF12 = false;
                 var wasRightDown = false;
                 var lastMousePos = Vector2.Zero;
@@ -503,6 +631,15 @@ public static class SponzaShowcaseRunner
                         {
                             break;
                         }
+
+                        var f11Down = IsKeyDown(VkF11);
+                        var altEnterDown = altDown && IsKeyDown(VkReturn);
+                        if ((f11Down && !prevF11) || (altEnterDown && !prevAltEnter))
+                        {
+                            window.ToggleBorderlessFullscreen();
+                        }
+                        prevF11 = f11Down;
+                        prevAltEnter = altEnterDown;
 
                         var f12Down = IsKeyDown(VkF12);
                         if (f12Down && !prevF12)
@@ -629,6 +766,8 @@ public static class SponzaShowcaseRunner
                         prevV = false;
                         prevH = false;
                         prevP = false;
+                        prevF11 = false;
+                        prevAltEnter = false;
                         prevF12 = false;
                         wasRightDown = false;
                     }
@@ -742,7 +881,7 @@ public static class SponzaShowcaseRunner
                         invProjJittered = Matrix4x4.Identity;
                     }
 
-                    var frameId = (ulong)(frameIndex + 1);
+                    var frameId = nextFrameId++;
                     var slot = frameRing.BeginFrame();
                     if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < frameId)
                     {
@@ -1200,155 +1339,9 @@ public static class SponzaShowcaseRunner
         ]);
 
         var cardWidth = Math.Max(620.0, viewportWidth - 36.0);
-        var payload = BuildHudSurfaceMessagePack(providerId, "hud", version, title, subtitle, cardWidth);
+        var payload = ThingSurfaceBuilder.BuildHudSurface(
+            providerId, "hud", version, title, [title, subtitle], cardWidth: cardWidth);
         thingPass.AdmitAndShowSurface(providerId, $"thing:surface:{providerId}.hud", payload);
-    }
-
-    private static byte[] BuildHudSurfaceMessagePack(
-        string providerId,
-        string label,
-        long version,
-        string title,
-        string subtitle,
-        double cardWidth)
-    {
-        var w = new MsgPackWriter();
-
-        void WriteDimPx(double px) { w.Array(2); w.UInt(0); w.Array(1); w.Double(px); }
-        void WriteDimAuto() { w.Array(2); w.UInt(3); w.Array(0); }
-        void WriteSize2(double cw, double ch, bool auto)
-        {
-            w.Array(2);
-            if (auto) { WriteDimAuto(); WriteDimAuto(); }
-            else { WriteDimPx(cw); WriteDimPx(ch); }
-        }
-        void WriteEdgesUniform(double px) { w.Array(4); WriteDimPx(px); WriteDimPx(px); WriteDimPx(px); WriteDimPx(px); }
-        void WriteColorToken(string name) { w.Array(2); w.UInt(0); w.Array(1); w.Str(name); }
-        void WriteColorRgba(byte r, byte g, byte b, byte a) { w.Array(2); w.UInt(1); w.Array(4); w.UInt(r); w.UInt(g); w.UInt(b); w.UInt(a); }
-        void WriteBoolLiteral(bool v) { w.Array(2); w.UInt(0); w.Array(1); w.Bool(v); }
-        void WriteTextLiteral(string text) { w.Array(2); w.UInt(0); w.Array(1); w.Str(text); }
-        void WriteCommon(string id) { w.Array(3); w.Str(id); WriteBoolLiteral(true); w.Nil(); }
-
-        void WriteBoxStyle(double pad, double gap, double margin = 0.0)
-        {
-            w.Array(21);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(1); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            WriteSize2(gap, gap, auto: false);
-            WriteEdgesUniform(pad);
-            WriteEdgesUniform(margin);
-            WriteSize2(0, 0, auto: true);
-            WriteSize2(0, 0, auto: true);
-            WriteSize2(0, 0, auto: true);
-            w.Array(2); w.UInt(0); w.Array(0);
-            WriteEdgesUniform(0.0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Double(0.0);
-            w.Double(0.0);
-            WriteDimAuto();
-            w.Array(0);
-            w.Array(0);
-        }
-
-        void WriteTextNode(string id, string text)
-        {
-            w.Array(2);
-            w.UInt(1);
-            w.Array(9);
-            WriteCommon(id);
-            WriteTextLiteral(text);
-            w.Str("body");
-            w.Bool(false);
-            w.Nil();
-            w.Bool(false);
-            w.Array(0);
-            w.Array(0);
-            w.Nil();
-        }
-
-        w.Array(6);
-        w.Str(providerId);
-        w.Str(label);
-        w.Int(version);
-        w.Str(title);
-
-        w.Array(2);
-        w.UInt(0);
-        w.Array(5);
-        WriteCommon("hud-card");
-        WriteBoxStyle(pad: 12.0, gap: 4.0, margin: 16.0);
-
-        w.Array(4);
-        w.Array(2);
-        w.UInt(1);
-        w.Array(2);
-        w.Array(2); w.UInt(0); w.Array(4); w.Double(0.0); w.Double(0.0); w.Double(cardWidth); w.Double(70.0);
-        w.Array(2);
-        w.Array(2); w.Double(0.0); WriteColorRgba(12, 16, 24, 218);
-        w.Array(2); w.Double(1.0); WriteColorRgba(28, 34, 46, 198);
-        w.Array(2);
-        w.Array(2); w.UInt(0); w.Array(1); WriteColorToken("hud.border");
-        w.Double(1.5);
-        w.Array(4); w.Double(6.0); w.Double(6.0); w.Double(6.0); w.Double(6.0);
-        w.Nil();
-
-        w.Array(2); w.UInt(1); w.Array(0);
-
-        w.Array(2);
-        WriteTextNode("hud-title", title);
-        WriteTextNode("hud-pipe", subtitle);
-
-        w.Array(0);
-        return w.ToArray();
-    }
-
-    private sealed class MsgPackWriter
-    {
-        private readonly List<byte> buf = new(512);
-        public void Nil() => buf.Add(0xC0);
-        public void Bool(bool v) => buf.Add(v ? (byte)0xC3 : (byte)0xC2);
-        public void UInt(ulong v)
-        {
-            if (v <= 0x7F) buf.Add((byte)v);
-            else if (v <= 0xFF) { buf.Add(0xCC); buf.Add((byte)v); }
-            else if (v <= 0xFFFF) { buf.Add(0xCD); WriteU16((ushort)v); }
-            else { buf.Add(0xCE); WriteU32((uint)v); }
-        }
-        public void Int(long v)
-        {
-            if (v >= 0) UInt((ulong)v);
-            else { buf.Add(0xD3); WriteI64(v); }
-        }
-        public void Double(double v)
-        {
-            buf.Add(0xCB);
-            Span<byte> tmp = stackalloc byte[8];
-            BinaryPrimitives.WriteDoubleBigEndian(tmp, v);
-            buf.AddRange(tmp);
-        }
-        public void Str(string s)
-        {
-            var bytes = Encoding.UTF8.GetBytes(s);
-            if (bytes.Length <= 31) buf.Add((byte)(0xA0 | bytes.Length));
-            else if (bytes.Length <= 255) { buf.Add(0xD9); buf.Add((byte)bytes.Length); }
-            else { buf.Add(0xDA); WriteU16((ushort)bytes.Length); }
-            buf.AddRange(bytes);
-        }
-        public void Array(int count)
-        {
-            if (count <= 15) buf.Add((byte)(0x90 | count));
-            else if (count <= 0xFFFF) { buf.Add(0xDC); WriteU16((ushort)count); }
-            else { buf.Add(0xDD); WriteU32((uint)count); }
-        }
-        private void WriteU16(ushort v) { Span<byte> t = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(t, v); buf.AddRange(t); }
-        private void WriteU32(uint v) { Span<byte> t = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(t, v); buf.AddRange(t); }
-        private void WriteI64(long v) { Span<byte> t = stackalloc byte[8]; BinaryPrimitives.WriteInt64BigEndian(t, v); buf.AddRange(t); }
-        public byte[] ToArray() => buf.ToArray();
     }
 
     public static void WriteBrazierBasketGlb(string path)

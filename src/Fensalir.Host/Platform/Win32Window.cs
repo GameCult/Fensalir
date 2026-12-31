@@ -22,7 +22,16 @@ public sealed class Win32Window : IDisposable
     private const uint WM_MOUSEWHEEL = 0x020A;
     private const uint PM_REMOVE = 0x0001;
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
+    private const uint WS_POPUP = 0x80000000;
     private const uint WS_VISIBLE = 0x10000000;
+    private const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
+    private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+    private const int GWL_STYLE = -16;
+    private const uint SWP_NOOWNERZORDER = 0x0200;
+    private const uint SWP_FRAMECHANGED = 0x0020;
+    private const uint SWP_NOZORDER = 0x0004;
+    private static readonly IntPtr HWND_TOP = IntPtr.Zero;
+    private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new(-4);
     private const int SW_SHOW = 5;
     private const uint WM_SETICON = 0x0080;
     private const nuint ICON_SMALL = 0;
@@ -83,6 +92,9 @@ public sealed class Win32Window : IDisposable
     private readonly IntPtr splashBitmap;
     private readonly int splashBitmapWidth;
     private readonly int splashBitmapHeight;
+    private bool isBorderlessFullscreen;
+    private RECT savedWindowedRect;
+    private bool hasSavedWindowedRect;
     private bool disposed;
 
     private Win32Window(
@@ -92,6 +104,9 @@ public sealed class Win32Window : IDisposable
         InputState input,
         int width,
         int height,
+        bool isBorderlessFullscreen,
+        RECT savedWindowedRect,
+        bool hasSavedWindowedRect,
         IntPtr largeIcon,
         IntPtr smallIcon,
         IntPtr splashBitmap,
@@ -102,6 +117,9 @@ public sealed class Win32Window : IDisposable
         this.className = className;
         this.windowProcedure = windowProcedure;
         this.input = input;
+        this.isBorderlessFullscreen = isBorderlessFullscreen;
+        this.savedWindowedRect = savedWindowedRect;
+        this.hasSavedWindowedRect = hasSavedWindowedRect;
         this.largeIcon = largeIcon;
         this.smallIcon = smallIcon;
         this.splashBitmap = splashBitmap;
@@ -117,6 +135,8 @@ public sealed class Win32Window : IDisposable
 
     public int ClientHeight { get; private set; }
 
+    public bool IsBorderlessFullscreen => isBorderlessFullscreen;
+
     public static Win32Window Create(
         string title,
         int width,
@@ -124,8 +144,11 @@ public sealed class Win32Window : IDisposable
         InputState input,
         string? iconPath = null,
         string? splashBitmapPath = null,
-        bool visible = true)
+        bool visible = true,
+        bool borderlessFullscreen = true)
     {
+        TryEnablePerMonitorDpiAwareness();
+
         var className = $"AquariumEngineWindow-{Guid.NewGuid():N}";
         var instance = GetModuleHandle(null);
         var largeIcon = LoadIconFromPath(iconPath, ICON_SIZE_LARGE);
@@ -207,21 +230,46 @@ public sealed class Win32Window : IDisposable
                 throw new InvalidOperationException($"RegisterClassEx failed: {Marshal.GetLastWin32Error()}");
             }
 
-            var style = WS_OVERLAPPEDWINDOW;
+            var useBorderless = visible && borderlessFullscreen;
+            var posX = CW_USEDEFAULT;
+            var posY = CW_USEDEFAULT;
+            var winW = width;
+            var winH = height;
+            uint style = useBorderless ? WS_POPUP : WS_OVERLAPPEDWINDOW;
             if (visible)
             {
                 style |= WS_VISIBLE;
             }
+
+            if (useBorderless && TryGetPrimaryMonitorRect(out var monitorRect))
+            {
+                posX = monitorRect.left;
+                posY = monitorRect.top;
+                winW = Math.Max(64, monitorRect.right - monitorRect.left);
+                winH = Math.Max(64, monitorRect.bottom - monitorRect.top);
+            }
+            else
+            {
+                useBorderless = false;
+            }
+
+            var savedRect = new RECT
+            {
+                left = 80,
+                top = 60,
+                right = 80 + Math.Max(64, width),
+                bottom = 60 + Math.Max(64, height),
+            };
 
             var handle = CreateWindowEx(
                 0,
                 classNamePointer,
                 titlePointer,
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                width,
-                height,
+                posX,
+                posY,
+                winW,
+                winH,
                 IntPtr.Zero,
                 IntPtr.Zero,
                 instance,
@@ -254,13 +302,24 @@ public sealed class Win32Window : IDisposable
 
             SetWindowText(handle, title);
 
+            var clientW = winW;
+            var clientH = winH;
+            if (GetClientRect(handle, out var clientRect))
+            {
+                clientW = Math.Max(1, clientRect.right - clientRect.left);
+                clientH = Math.Max(1, clientRect.bottom - clientRect.top);
+            }
+
             return new Win32Window(
                 handle,
                 className,
                 windowProcedure,
                 input,
-                width,
-                height,
+                clientW,
+                clientH,
+                useBorderless,
+                savedRect,
+                hasSavedWindowedRect: true,
                 largeIcon,
                 smallIcon,
                 splashBitmap,
@@ -272,6 +331,102 @@ public sealed class Win32Window : IDisposable
             Marshal.FreeHGlobal(classNamePointer);
             Marshal.FreeHGlobal(titlePointer);
         }
+    }
+
+    public void ToggleBorderlessFullscreen()
+    {
+        if (disposed || Handle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        if (!isBorderlessFullscreen)
+        {
+            if (GetWindowRect(Handle, out var currentRect))
+            {
+                savedWindowedRect = currentRect;
+                hasSavedWindowedRect = true;
+            }
+
+            if (!TryGetNearestMonitorRect(Handle, out var monitorRect))
+            {
+                return;
+            }
+
+            SetWindowLongPtr(Handle, GWL_STYLE, new IntPtr(unchecked((int)(WS_POPUP | WS_VISIBLE))));
+            SetWindowPos(
+                Handle,
+                HWND_TOP,
+                monitorRect.left,
+                monitorRect.top,
+                Math.Max(64, monitorRect.right - monitorRect.left),
+                Math.Max(64, monitorRect.bottom - monitorRect.top),
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            isBorderlessFullscreen = true;
+        }
+        else
+        {
+            var r = hasSavedWindowedRect
+                ? savedWindowedRect
+                : new RECT { left = 80, top = 60, right = 1360, bottom = 780 };
+            SetWindowLongPtr(Handle, GWL_STYLE, new IntPtr(unchecked((int)(WS_OVERLAPPEDWINDOW | WS_VISIBLE))));
+            SetWindowPos(
+                Handle,
+                HWND_TOP,
+                r.left,
+                r.top,
+                Math.Max(64, r.right - r.left),
+                Math.Max(64, r.bottom - r.top),
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            isBorderlessFullscreen = false;
+        }
+
+        if (GetClientRect(Handle, out var clientRect))
+        {
+            ClientWidth = Math.Max(1, clientRect.right - clientRect.left);
+            ClientHeight = Math.Max(1, clientRect.bottom - clientRect.top);
+        }
+    }
+
+    private static void TryEnablePerMonitorDpiAwareness()
+    {
+        try
+        {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+        catch (DllNotFoundException)
+        {
+        }
+    }
+
+    private static bool TryGetPrimaryMonitorRect(out RECT monitorRect)
+    {
+        var monitor = MonitorFromPoint(new POINT { x = 0, y = 0 }, MONITOR_DEFAULTTOPRIMARY);
+        var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+        if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info))
+        {
+            monitorRect = info.rcMonitor;
+            return true;
+        }
+
+        monitorRect = default;
+        return false;
+    }
+
+    private static bool TryGetNearestMonitorRect(IntPtr hwnd, out RECT monitorRect)
+    {
+        var monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        var info = new MONITORINFO { cbSize = (uint)Marshal.SizeOf<MONITORINFO>() };
+        if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info))
+        {
+            monitorRect = info.rcMonitor;
+            return true;
+        }
+
+        return TryGetPrimaryMonitorRect(out monitorRect);
     }
 
     public void PaintSplash(string header = "Fensalir", string message = "Preparing runtime")
@@ -753,6 +908,38 @@ public sealed class Win32Window : IDisposable
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr handle, out RECT rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr handle, out RECT rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
 
     [DllImport("user32.dll")]
     private static extern IntPtr SetCapture(IntPtr handle);

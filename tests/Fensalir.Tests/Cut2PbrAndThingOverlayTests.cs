@@ -22,7 +22,7 @@ public sealed class Cut2PbrAndThingOverlayTests
     public void ThingGpuInstance_LayoutMatchesAbiV2_116Bytes()
     {
         Assert.Equal(116, Marshal.SizeOf<ThingGpuInstance>());
-        Assert.Equal(2u, ThingNative.thing_ffi_abi_version());
+        Assert.Equal(3u, ThingNative.thing_ffi_abi_version());
     }
 
     [Fact]
@@ -66,11 +66,26 @@ public sealed class Cut2PbrAndThingOverlayTests
             ("hud.text", new ThingRgba(236, 244, 255, 255)),
         ]);
 
-        var surfacePayload = BuildHudSurfaceMessagePack(
+        var surfacePayload = ThingSurfaceBuilder.BuildHudSurface(
             providerId: "fensalir.cut2",
             label: "hud",
             version: 1,
-            title: "Fensalir v2 HUD");
+            title: "Fensalir v2 HUD",
+            lines:
+            [
+                "AETHERIA // FENSALIR v2",
+                "NAKOVALNYA + ARSENAL DEPOT",
+                "SM 6.6 BINDLESS | ACES 2.0 | THING 2.1",
+            ],
+            cardWidth: 380.0,
+            cardHeight: 100.0,
+            margin: 20.0,
+            padding: 16.0,
+            gap: 6.0,
+            borderWidth: 1.5,
+            cornerRadius: 10.0,
+            gradStart: new ThingRgba(12, 22, 38, 226),
+            gradEnd: new ThingRgba(26, 46, 72, 210));
         thingPass.AdmitAndShowSurface(
             providerId: "fensalir.cut2",
             surfaceKey: "thing:surface:fensalir.cut2.hud",
@@ -218,239 +233,5 @@ public sealed class Cut2PbrAndThingOverlayTests
         }
 
         throw new DirectoryNotFoundException("Could not locate Fensalir.sln above test output directory.");
-    }
-
-    /// <summary>
-    /// Minimal standalone MessagePack encoder for a valid gamecult.thing.surface.v2 document
-    /// (CultSlots = positional array, CultUnion = [armKey, [slots...]]).
-    /// </summary>
-    private static byte[] BuildHudSurfaceMessagePack(string providerId, string label, long version, string title)
-    {
-        var w = new MsgPackWriter();
-
-        void WriteDimPx(double px)
-        {
-            w.Array(2);
-            w.UInt(0); // Dimension::Px
-            w.Array(1); w.Double(px);
-        }
-        void WriteDimAuto()
-        {
-            w.Array(2);
-            w.UInt(3); // Dimension::Auto
-            w.Array(0);
-        }
-        void WriteSize2(double width, double height, bool auto)
-        {
-            w.Array(2);
-            if (auto) { WriteDimAuto(); WriteDimAuto(); }
-            else { WriteDimPx(width); WriteDimPx(height); }
-        }
-        void WriteEdgesUniform(double px)
-        {
-            w.Array(4);
-            WriteDimPx(px); WriteDimPx(px); WriteDimPx(px); WriteDimPx(px);
-        }
-        void WriteEdgesZero() => WriteEdgesUniform(0.0);
-
-        void WriteColorToken(string name)
-        {
-            w.Array(2);
-            w.UInt(0); // ColorRef::Token
-            w.Array(1); w.Str(name);
-        }
-
-        void WriteColorRgba(byte r, byte g, byte b, byte a)
-        {
-            w.Array(2);
-            w.UInt(1); // ColorRef::Rgba
-            w.Array(4); w.UInt(r); w.UInt(g); w.UInt(b); w.UInt(a);
-        }
-
-        void WriteBoolLiteral(bool v)
-        {
-            w.Array(2);
-            w.UInt(0); // BoolSource::Literal
-            w.Array(1); w.Bool(v);
-        }
-
-        void WriteTextLiteral(string text)
-        {
-            w.Array(2);
-            w.UInt(0); // TextSource::Literal
-            w.Array(1); w.Str(text);
-        }
-
-        void WriteCommon(string id)
-        {
-            w.Array(3);
-            w.Str(id);
-            WriteBoolLiteral(true);
-            w.Nil(); // a11y_label
-        }
-
-        void WriteBoxStyle(double pad, double gap, double margin = 0.0)
-        {
-            w.Array(26);
-            w.Array(2); w.UInt(0); w.Array(0); // Display::Flex
-            w.Array(2); w.UInt(1); w.Array(0); // Direction::Column
-            w.Array(2); w.UInt(0); w.Array(0); // Wrap::NoWrap
-            WriteSize2(gap, gap, auto: false);
-            WriteEdgesUniform(pad);
-            WriteEdgesUniform(margin);
-            WriteSize2(0, 0, auto: true); // size
-            WriteSize2(0, 0, auto: true); // min_size
-            WriteSize2(0, 0, auto: true); // max_size
-            w.Array(2); w.UInt(0); w.Array(0); // Position::Relative
-            WriteEdgesZero(); // inset
-            w.Array(2); w.UInt(0); w.Array(0); // Overflow::Visible
-            w.Array(2); w.UInt(0); w.Array(0); // align_items: Auto
-            w.Array(2); w.UInt(0); w.Array(0); // align_self: Auto
-            w.Array(2); w.UInt(0); w.Array(0); // align_content: Auto
-            w.Array(2); w.UInt(0); w.Array(0); // justify_content: Auto
-            w.Double(0.0); // grow
-            w.Double(0.0); // shrink
-            WriteDimAuto(); // basis
-            w.Array(0); // grid_columns
-            w.Array(0); // grid_rows
-            w.Array(2); w.UInt(0); w.Array(0); // GridAutoFlow::Row
-            WriteDimAuto(); // grid_auto_rows
-            WriteDimAuto(); // grid_auto_fill_min
-            w.UInt(0); // grid_column_span
-            w.UInt(0); // grid_row_span
-        }
-
-        void WriteTextNode(string id, string text)
-        {
-            w.Array(2);
-            w.UInt(1); // Node::Text
-            w.Array(9);
-            WriteCommon(id);
-            WriteTextLiteral(text);
-            w.Str("body"); // style_token
-            w.Bool(false); // wrap
-            w.Nil(); // max_lines
-            w.Bool(false); // selectable
-            w.Array(0); // axes
-            w.Array(0); // features
-            w.Nil(); // palette
-        }
-
-        // SurfaceDocument (6 slots)
-        w.Array(6);
-        w.Str(providerId);
-        w.Str(label);
-        w.Int(version);
-        w.Str(title);
-
-        // root: Node::Box with HUD card gradient background + border + 3 text lines
-        w.Array(2);
-        w.UInt(0); // Node::Box
-        w.Array(5);
-        WriteCommon("hud-card");
-        WriteBoxStyle(pad: 16.0, gap: 6.0, margin: 20.0);
-
-        // Paint (4 slots): background (LinearGradient), border, radii, shadow
-        w.Array(4);
-        // background = Some(FillPaint::Gradient(...))
-        w.Array(2);
-        w.UInt(1); // FillPaint::Gradient
-        w.Array(2);
-        // gradient_kind = GradientKind::Linear
-        w.Array(2);
-        w.UInt(0);
-        w.Array(4); w.Double(0.0); w.Double(0.0); w.Double(380.0); w.Double(100.0);
-        // stops (2)
-        w.Array(2);
-        w.Array(2); w.Double(0.0); WriteColorRgba(12, 22, 38, 226);
-        w.Array(2); w.Double(1.0); WriteColorRgba(26, 46, 72, 210);
-        // border = Some(Border { fill: Solid(hud.border), width: 1.5 })
-        w.Array(2);
-        w.Array(2); w.UInt(0); w.Array(1); WriteColorToken("hud.border");
-        w.Double(1.5);
-        // radii
-        w.Array(4); w.Double(10.0); w.Double(10.0); w.Double(10.0); w.Double(10.0);
-        // shadow = None
-        w.Nil();
-
-        // Role::Region (1)
-        w.Array(2); w.UInt(1); w.Array(0);
-
-        // children (3)
-        w.Array(3);
-        WriteTextNode("hud-title", "AETHERIA // FENSALIR v2");
-        WriteTextNode("hud-ships", "NAKOVALNYA + ARSENAL DEPOT");
-        WriteTextNode("hud-pipe", "SM 6.6 BINDLESS | ACES 2.0 | THING 2.1");
-
-        // commands (0)
-        w.Array(0);
-        return w.ToArray();
-    }
-
-    private sealed class MsgPackWriter
-    {
-        private readonly List<byte> buf = new(512);
-
-        public void Nil() => buf.Add(0xC0);
-        public void Bool(bool v) => buf.Add(v ? (byte)0xC3 : (byte)0xC2);
-
-        public void UInt(ulong v)
-        {
-            if (v <= 0x7F) { buf.Add((byte)v); }
-            else if (v <= 0xFF) { buf.Add(0xCC); buf.Add((byte)v); }
-            else if (v <= 0xFFFF) { buf.Add(0xCD); WriteU16((ushort)v); }
-            else { buf.Add(0xCE); WriteU32((uint)v); }
-        }
-
-        public void Int(long v)
-        {
-            if (v >= 0) { UInt((ulong)v); }
-            else { buf.Add(0xD3); WriteI64(v); }
-        }
-
-        public void Double(double v)
-        {
-            buf.Add(0xCB);
-            Span<byte> b = stackalloc byte[8];
-            BinaryPrimitives.WriteDoubleBigEndian(b, v);
-            buf.AddRange(b);
-        }
-
-        public void Array(int count)
-        {
-            if (count < 16) { buf.Add((byte)(0x90 | count)); }
-            else { buf.Add(0xDC); WriteU16((ushort)count); }
-        }
-
-        public void Str(string s)
-        {
-            var bytes = Encoding.UTF8.GetBytes(s);
-            if (bytes.Length < 32) { buf.Add((byte)(0xA0 | bytes.Length)); }
-            else { buf.Add(0xD9); buf.Add((byte)bytes.Length); }
-            buf.AddRange(bytes);
-        }
-
-        private void WriteU16(ushort v)
-        {
-            Span<byte> b = stackalloc byte[2];
-            BinaryPrimitives.WriteUInt16BigEndian(b, v);
-            buf.AddRange(b);
-        }
-
-        private void WriteU32(uint v)
-        {
-            Span<byte> b = stackalloc byte[4];
-            BinaryPrimitives.WriteUInt32BigEndian(b, v);
-            buf.AddRange(b);
-        }
-
-        private void WriteI64(long v)
-        {
-            Span<byte> b = stackalloc byte[8];
-            BinaryPrimitives.WriteInt64BigEndian(b, v);
-            buf.AddRange(b);
-        }
-
-        public byte[] ToArray() => buf.ToArray();
     }
 }

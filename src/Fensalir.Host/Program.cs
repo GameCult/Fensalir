@@ -16,12 +16,14 @@ public static class FensalirHost
         var headless = false;
         var sponza = false;
         var enableGbv = false;
+        var borderlessFullscreen = true;
         var sponzaPath = SponzaShowcaseRunner.DefaultSponzaPath;
         uint frames = 8;
         uint width = 1280;
         uint height = 720;
         string? capturePath = null;
         string? motionProofDir = null;
+        string? splashPreviewPath = null;
         string? clientAssembly = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_ASSEMBLY");
         string? reloadPointer = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_RELOAD_POINTER");
 
@@ -34,6 +36,9 @@ public static class FensalirHost
                     break;
                 case "--sponza-path" when i + 1 < args.Length:
                     sponzaPath = args[++i];
+                    break;
+                case "--windowed":
+                    borderlessFullscreen = false;
                     break;
                 case "--headless":
                     headless = true;
@@ -56,6 +61,9 @@ public static class FensalirHost
                 case "--capture" when i + 1 < args.Length:
                     capturePath = args[++i];
                     break;
+                case "--splash-preview" when i + 1 < args.Length:
+                    splashPreviewPath = args[++i];
+                    break;
                 case "--motion-proof" when i + 1 < args.Length:
                     motionProofDir = args[++i];
                     sponza = true;
@@ -71,6 +79,11 @@ public static class FensalirHost
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(splashPreviewPath))
+        {
+            return SponzaShowcaseRunner.RunSplashPreview(splashPreviewPath, width, height, enableGbv: true);
+        }
+
         if (sponza)
         {
             return SponzaShowcaseRunner.Run(new SponzaShowcaseOptions(
@@ -81,7 +94,8 @@ public static class FensalirHost
                 EnableGbv: enableGbv,
                 Width: width,
                 Height: height,
-                MotionProofDir: motionProofDir));
+                MotionProofDir: motionProofDir,
+                BorderlessFullscreen: borderlessFullscreen));
         }
 
         if (headless && !string.IsNullOrWhiteSpace(capturePath))

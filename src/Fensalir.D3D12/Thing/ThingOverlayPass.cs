@@ -114,7 +114,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         {
             if (!string.IsNullOrWhiteSpace(fontPath) && File.Exists(fontPath))
             {
-                RegisterFace(File.ReadAllBytes(fontPath));
+                var (_, fontId) = RegisterFace(File.ReadAllBytes(fontPath));
+                PrimaryFontId = fontId;
             }
 
             // Create GPU glyph atlas (Linear RGBA32I StructuredBuffer)
@@ -164,7 +165,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     }
 
     public string HarfBuzzVersion { get; }
+    public uint Width => width;
+    public uint Height => height;
     public ulong CurrentAtlasEpoch => currentAtlasEpoch;
+    public uint? PrimaryFontId { get; private set; }
     public uint LastBatchCount { get; private set; }
     public uint LastInstanceCount { get; private set; }
     public uint LastAtlasChunkCount { get; private set; }
@@ -185,34 +189,83 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         return (faceId, fontId);
     }
 
-    public void SetThemeColors(IReadOnlyList<(string Name, ThingRgba Color)> colors, float scrollbar = 1.0f)
+    public void SetThemeColors(IReadOnlyList<(string Name, ThingRgba Color)> colors, float scrollbar = 1.0f) =>
+        SetTheme(colors, Array.Empty<ThingThemeStyleSpec>(), scrollbar);
+
+    public readonly record struct ThingThemeStyleSpec(
+        string Name,
+        ThingRgba Color,
+        float Size,
+        uint? FontId = null,
+        bool Bold = false,
+        bool Italic = false,
+        ThingDropShadow? Shadow = null);
+
+    public void SetTheme(
+        IReadOnlyList<(string Name, ThingRgba Color)> colors,
+        IReadOnlyList<ThingThemeStyleSpec> styles,
+        float scrollbar = 1.0f)
     {
         EnsureAlive();
-        var pinnedNames = new GCHandle[colors.Count];
-        var entries = new ThingThemeColor[colors.Count];
+        var pinnedColorNames = new GCHandle[colors.Count];
+        var colorEntries = new ThingThemeColor[colors.Count];
+        var pinnedStyleNames = new GCHandle[styles.Count];
+        var styleEntries = new ThingThemeStyle[styles.Count];
         try
         {
             for (var i = 0; i < colors.Count; i++)
             {
                 var bytes = Encoding.UTF8.GetBytes(colors[i].Name);
-                pinnedNames[i] = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-                entries[i] = new ThingThemeColor
+                pinnedColorNames[i] = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                colorEntries[i] = new ThingThemeColor
                 {
-                    name_ptr = (byte*)pinnedNames[i].AddrOfPinnedObject(),
+                    name_ptr = (byte*)pinnedColorNames[i].AddrOfPinnedObject(),
                     name_len = (uint)bytes.Length,
                     color = colors[i].Color,
                 };
             }
 
-            fixed (ThingThemeColor* entriesPtr = entries)
+            for (var i = 0; i < styles.Count; i++)
             {
-                var rc = ThingNative.thing_host_set_theme(host, entriesPtr, (uint)entries.Length, null, 0u, scrollbar);
+                var spec = styles[i];
+                var bytes = Encoding.UTF8.GetBytes(spec.Name);
+                pinnedStyleNames[i] = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                styleEntries[i] = new ThingThemeStyle
+                {
+                    name_ptr = (byte*)pinnedStyleNames[i].AddrOfPinnedObject(),
+                    name_len = (uint)bytes.Length,
+                    color = spec.Color,
+                    has_font = spec.FontId.HasValue ? 1u : 0u,
+                    font_id = spec.FontId ?? 0u,
+                    size = spec.Size,
+                    bold = spec.Bold ? 1u : 0u,
+                    italic = spec.Italic ? 1u : 0u,
+                    has_shadow = spec.Shadow.HasValue ? 1u : 0u,
+                    shadow = spec.Shadow ?? default,
+                };
+            }
+
+            fixed (ThingThemeColor* colorPtr = colorEntries)
+            fixed (ThingThemeStyle* stylePtr = styleEntries)
+            {
+                var rc = ThingNative.thing_host_set_theme(
+                    host,
+                    colorEntries.Length > 0 ? colorPtr : null,
+                    (uint)colorEntries.Length,
+                    styleEntries.Length > 0 ? stylePtr : null,
+                    (uint)styleEntries.Length,
+                    scrollbar);
                 ThrowOnError(rc, "thing_host_set_theme");
             }
         }
         finally
         {
-            foreach (var h in pinnedNames)
+            foreach (var h in pinnedColorNames)
+            {
+                if (h.IsAllocated) h.Free();
+            }
+
+            foreach (var h in pinnedStyleNames)
             {
                 if (h.IsAllocated) h.Free();
             }
@@ -644,7 +697,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
               {
                   cov = _hb_gpu_slug(input.TexCoord, basePixelsPerEm, (int)inst.atlas_offset);
               }
-              float4 fillPremul = float4(inst.color.rgb * inst.color.a, inst.color.a);
+              float4 fillPremul = ThingEvalFillSrgbPremul(inst, input.TexCoord);
               return fillPremul * (cov * clipCov * inst.opacity);
               """;
 
@@ -653,6 +706,66 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             {{fragShared}}
             {{fragDraw}}
             {{fragPaint}}
+
+            float4 ThingUnpackRgbaSrgb(uint rgba)
+            {
+                return float4(
+                    (float)(rgba & 0xffu) / 255.0f,
+                    (float)((rgba >> 8) & 0xffu) / 255.0f,
+                    (float)((rgba >> 16) & 0xffu) / 255.0f,
+                    (float)((rgba >> 24) & 0xffu) / 255.0f);
+            }
+
+            float4 ThingEvalFillSrgbPremul(ThingGpuInstance inst, float2 samplePos)
+            {
+                if (inst.data_len == 0u || gThing.StopsSrv == INVALID_BINDLESS)
+                {
+                    return float4(inst.color.rgb * inst.color.a, inst.color.a);
+                }
+
+                float t = 0.0f;
+                if ((inst.flags & 2u) != 0u)
+                {
+                    float rad = max(inst.gradient.z, 1e-6f);
+                    t = length(samplePos - inst.gradient.xy) / rad;
+                }
+                else
+                {
+                    float2 d = inst.gradient.zw - inst.gradient.xy;
+                    float denom = dot(d, d);
+                    t = (denom > 1e-6f) ? dot(samplePos - inst.gradient.xy, d) / denom : 0.0f;
+                }
+                t = saturate(t);
+
+                StructuredBuffer<ThingGradientStop> stops = ResourceDescriptorHeap[gThing.StopsSrv];
+                ThingGradientStop s0 = stops[inst.data_offset];
+                float4 c0 = ThingUnpackRgbaSrgb(s0.rgba);
+                float4 p0 = float4(c0.rgb * c0.a, c0.a);
+                if (t <= s0.offset || inst.data_len == 1u)
+                {
+                    return p0;
+                }
+
+                float offPrev = s0.offset;
+                float4 pPrev = p0;
+                [loop]
+                for (uint i = 1u; i < inst.data_len; i++)
+                {
+                    ThingGradientStop s1 = stops[inst.data_offset + i];
+                    float4 c1 = ThingUnpackRgbaSrgb(s1.rgba);
+                    float4 p1 = float4(c1.rgb * c1.a, c1.a);
+                    if (t <= s1.offset)
+                    {
+                        float span = s1.offset - offPrev;
+                        float f = (span > 1e-6f) ? (t - offPrev) / span : 0.0f;
+                        return lerp(pPrev, p1, f);
+                    }
+                    offPrev = s1.offset;
+                    pPrev = p1;
+                }
+
+                return pPrev;
+            }
 
             float4 ThingClampCssRadii(float w, float h, float4 r)
             {

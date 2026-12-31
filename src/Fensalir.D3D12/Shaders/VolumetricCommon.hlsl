@@ -217,4 +217,718 @@ float3 SampleSkyViewLut(
     return lut.SampleLevel(samp, uv, 0.0f).rgb;
 }
 
+// ============================================================================
+// Unified Volumetric Medium (Cut 6b)
+// ============================================================================
+
+static const uint INVALID_VOL_SRV = 0xFFFFFFFFu;
+static const uint BRICK_GRID_X = 32u;
+static const uint BRICK_GRID_Y = 16u;
+static const uint BRICK_GRID_Z = 32u;
+static const uint BRICK_MAX_COUNT = 512u;
+static const float BRICK_ATLAS_DIM = 64.0f;
+
+struct HeightFogParams
+{
+    float Density;
+    float BaseY;
+    float HeightFalloff;
+    float MaxDistance;
+
+    float3 Albedo;
+    float PhaseG;
+
+    float ExtinctionScale;
+    float FillDensity;
+    float FillDistance;
+    float FillExponent;
+
+    float FillOffset;
+    float PatchDensity;
+    float FloorOffset;
+    float FloorBlend;
+
+    float PatchBlend;
+    float Luminance;
+    float Extinction;
+    float TintLodExponent;
+
+    float SafetyDistance;
+    float NoiseScale;
+    float NoiseExponent;
+    float NoiseAmplitude;
+
+    float NoiseSlopeExponent;
+    float NoiseTime;
+    float FlowCycle;
+    float FlowPeriod;
+
+    float FlowScale;
+    float FlowAmplitude;
+    float FlowScroll;
+    uint Enabled;
+
+    float4 GridTransform; // scaleX, scaleZ, offsetX, offsetZ
+
+    uint SurfaceHeightSrv;
+    uint PatchSrv;
+    uint PatchHeightSrv;
+    uint TintSrv;
+};
+
+struct CloudParams
+{
+    float Cover;
+    float LowCover;
+    float HighCover;
+    float CloudType;
+
+    float PrecipAbs;
+    float BaseAltM;
+    float SlabHeightM;
+    float CirrusAltM;
+
+    float2 WindXZ;
+    float ElapsedTime;
+    float DensityScale;
+
+    float PlanetRadiusM;
+    float ObserverAltM;
+    uint Enabled;
+    uint Pad0;
+
+    uint ShapeNoiseSrv;
+    uint DetailNoiseSrv;
+    uint WeatherMapSrv;
+    uint Pad1;
+};
+
+struct VolumetricEmitter
+{
+    float3 PosA;
+    float RadiusA;
+
+    float3 PosB;
+    float TempK;
+
+    float Density;
+    float RadiusB;
+    float PhaseG;
+    uint TypeAndFlags;
+
+    float3 Tint;
+    float EmissiveBoost;
+};
+
+struct VolumetricFrameParams
+{
+    HeightFogParams HeightFog;
+    CloudParams Clouds;
+    AtmosphereParams Atmosphere;
+
+    float3 BrickOrigin;
+    float BrickWorldSize;
+
+    uint IndirectionSrv;
+    uint BrickDensitySrv;
+    uint BrickColorSrv;
+    uint BrickEnabled;
+
+    uint IndirectionUav;
+    uint BrickDensityUav;
+    uint BrickColorUav;
+    uint BrickAllocUav;
+
+    uint FroxelDimX;
+    uint FroxelDimY;
+    uint FroxelDimZ;
+    uint WrapSamplerIdx;
+
+    float ZNear;
+    float ZFar;
+    uint FroxelPrevSrv;
+    uint FroxelScatterUav;
+
+    uint FroxelIntegratedSrv;
+    uint LightCount;
+    uint ViewportWidth;
+    uint ViewportHeight;
+
+    uint FrameIndex;
+    uint HasHistory;
+    uint ClampSamplerIdx;
+    uint EmitterCount;
+
+    float3 SunDir;
+    float SunIntensity;
+
+    float3 SunColor;
+    float TimeSeconds;
+};
+
+struct MediumSample
+{
+    float3 SigmaS;
+    float3 SigmaT;
+    float3 InScatter;
+    float3 Emission;
+};
+
+float HenyeyGreensteinPhase(float cosTheta, float g)
+{
+    float g2 = g * g;
+    float denom = max(1.0f + g2 - 2.0f * g * cosTheta, 1e-4f);
+    return (1.0f - g2) / (4.0f * ATMO_PI * pow(denom, 1.5f));
+}
+
+float DualLobeCloudPhase(float cosTheta)
+{
+    return lerp(
+        HenyeyGreensteinPhase(cosTheta, -0.30f),
+        HenyeyGreensteinPhase(cosTheta, 0.72f),
+        0.72f);
+}
+
+// Analytic Planck approximation mapping Kelvin -> linear RGB HDR emission.
+float3 BlackbodyRgb(float tempK)
+{
+    if (tempK < 650.0f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float t = clamp(tempK, 650.0f, 12000.0f) / 100.0f;
+    float r;
+    float g;
+    float b;
+
+    if (t <= 66.0f)
+    {
+        r = 1.0f;
+        g = saturate((99.4708025861f * log(max(t, 1.0f)) - 161.1195681661f) / 255.0f);
+        if (t <= 19.0f)
+        {
+            b = 0.0f;
+        }
+        else
+        {
+            b = saturate((138.5177312231f * log(max(t - 10.0f, 1.0f)) - 305.0447927307f) / 255.0f);
+        }
+    }
+    else
+    {
+        r = saturate((329.698727446f * pow(max(t - 60.0f, 1.0f), -0.1332047592f)) / 255.0f);
+        g = saturate((288.1221695283f * pow(max(t - 60.0f, 1.0f), -0.0755148492f)) / 255.0f);
+        b = 1.0f;
+    }
+
+    // Convert approximate sRGB curve to linear and apply smooth Stefan-Boltzmann-inspired ramp.
+    float3 lin = pow(max(float3(r, g, b), 0.0f), 2.2f);
+    float intensity = pow(saturate((tempK - 650.0f) / 2200.0f), 1.85f);
+    return lin * intensity;
+}
+
+// ============================================================================
+// Aetheria triNoise3d (dual-phase animated flow)
+// ============================================================================
+
+float tri(float x)
+{
+    return abs(frac(x) - 0.5f);
+}
+
+float3 tri3(float3 p)
+{
+    return float3(
+        tri(p.z + tri(p.y * 1.0f)),
+        tri(p.z + tri(p.x * 1.0f)),
+        tri(p.y + tri(p.x * 1.0f)));
+}
+
+float Tri3D(float3 p, float spd, float time)
+{
+    float z = 1.4f;
+    float rz = 0.0f;
+    float3 bp = p;
+    [unroll]
+    for (int i = 0; i < 3; i++)
+    {
+        float3 dg = tri3(bp * 2.0f);
+        p += dg + time * spd;
+        bp *= 1.8f;
+        z *= 1.5f;
+        p *= 1.2f;
+        rz += tri(p.z + tri(p.x + tri(p.y))) / z;
+        bp += 0.14f;
+    }
+    return rz;
+}
+
+float triNoise3d(float3 worldPos, HeightFogParams fog)
+{
+    float period = max(fog.FlowPeriod, 0.001f);
+    float phase0 = frac(fog.NoiseTime / period);
+    float phase1 = frac(phase0 + 0.5f);
+    float blend = abs(phase0 * 2.0f - 1.0f);
+
+    float3 flowBase = worldPos * max(fog.FlowScale, 1e-4f);
+    float flow0 = Tri3D(flowBase + float3(phase0 * fog.FlowScroll, 0.0f, phase0 * fog.FlowScroll * 0.7f), 0.18f, phase0 * fog.FlowCycle);
+    float flow1 = Tri3D(flowBase + float3(phase1 * fog.FlowScroll, 0.0f, phase1 * fog.FlowScroll * 0.7f), 0.18f, phase1 * fog.FlowCycle);
+    float flowOffset = lerp(flow0, flow1, blend) * fog.FlowAmplitude;
+
+    float3 p = worldPos * max(fog.NoiseScale, 1e-4f) + float3(flowOffset, flowOffset * 0.5f, -flowOffset * 0.7f);
+    float n = Tri3D(p, 0.12f, fog.NoiseTime * 0.25f);
+    return pow(saturate(n * 1.45f), max(fog.NoiseExponent, 0.05f));
+}
+
+// ============================================================================
+// Analytic height fog + Aetheria nebula
+// ============================================================================
+
+void EvalHeightFogMedium(
+    float3 worldPos,
+    float3 viewDir,
+    HeightFogParams fog,
+    uint clampSamplerIdx,
+    float3 sunDir,
+    float3 sunColor,
+    float sunIntensity,
+    out float3 sigmaS,
+    out float3 sigmaT,
+    out float3 inScatter,
+    out float3 emission)
+{
+    sigmaS = 0.0f;
+    sigmaT = 0.0f;
+    inScatter = 0.0f;
+    emission = 0.0f;
+
+    if (fog.Enabled == 0u || (fog.Density <= 0.0f && fog.FillDensity <= 0.0f && fog.PatchDensity <= 0.0f))
+    {
+        return;
+    }
+
+    float height = worldPos.y - fog.BaseY;
+    float baseExp = exp(-max(height, -8.0f) * max(fog.HeightFalloff, 1e-4f));
+    float density = fog.Density * baseExp;
+
+    if (fog.FillDensity > 0.0f && fog.FillDistance > 0.0f)
+    {
+        float distNorm = saturate((height - fog.FillOffset) / max(fog.FillDistance, 1e-3f));
+        density += fog.FillDensity * pow(1.0f - distNorm, max(fog.FillExponent, 0.05f));
+    }
+
+    float3 tint = fog.Albedo;
+    if (fog.PatchSrv != INVALID_VOL_SRV)
+    {
+        Texture2D<float4> patchTex = ResourceDescriptorHeap[fog.PatchSrv];
+        SamplerState samp = SamplerDescriptorHeap[clampSamplerIdx];
+        float2 gridUv = saturate(worldPos.xz * fog.GridTransform.xy + fog.GridTransform.zw);
+        float patchMask = patchTex.SampleLevel(samp, gridUv, 0.0f).r;
+        float floorH = fog.BaseY + fog.FloorOffset;
+        if (fog.SurfaceHeightSrv != INVALID_VOL_SRV)
+        {
+            Texture2D<float4> surfTex = ResourceDescriptorHeap[fog.SurfaceHeightSrv];
+            floorH = surfTex.SampleLevel(samp, gridUv, 0.0f).r + fog.FloorOffset;
+        }
+        float patchH = floorH + 8.0f;
+        if (fog.PatchHeightSrv != INVALID_VOL_SRV)
+        {
+            Texture2D<float4> phTex = ResourceDescriptorHeap[fog.PatchHeightSrv];
+            patchH = phTex.SampleLevel(samp, gridUv, 0.0f).r;
+        }
+        float floorFactor = saturate((worldPos.y - floorH) / max(fog.FloorBlend, 1e-3f));
+        float patchFactor = saturate((patchH - worldPos.y) / max(fog.PatchBlend, 1e-3f));
+        density += fog.PatchDensity * patchMask * (1.0f - floorFactor) * patchFactor;
+
+        if (fog.TintSrv != INVALID_VOL_SRV)
+        {
+            Texture2D<float4> tintTex = ResourceDescriptorHeap[fog.TintSrv];
+            float mip = max(fog.TintLodExponent, 0.0f);
+            tint *= tintTex.SampleLevel(samp, gridUv, mip).rgb;
+        }
+    }
+
+    if (fog.NoiseAmplitude > 0.0f)
+    {
+        float n = triNoise3d(worldPos, fog);
+        density *= max(0.0f, 1.0f + (n - 0.5f) * 2.0f * fog.NoiseAmplitude);
+    }
+
+    density = max(density, 0.0f);
+    if (density <= 1e-6f)
+    {
+        return;
+    }
+
+    float extScale = max(fog.ExtinctionScale, 1e-3f);
+    float scatter = density;
+    float extinct = density * extScale;
+    float cosTheta = dot(viewDir, sunDir);
+    float phase = HenyeyGreensteinPhase(cosTheta, clamp(fog.PhaseG, -0.85f, 0.85f));
+
+    sigmaS = tint * scatter;
+    sigmaT = float3(extinct, extinct, extinct);
+
+    float3 ambient = float3(0.08f, 0.10f, 0.14f) * max(fog.Luminance, 0.0f);
+    inScatter = sigmaS * (sunColor * sunIntensity * phase * 0.25f + ambient);
+}
+
+// ============================================================================
+// Sparse Brickmap (32x16x32 indirection, 512 8^3 bricks with 6^3 interior + 1 apron)
+// ============================================================================
+
+void SampleBrickmapMedium(
+    float3 worldPos,
+    float3 viewDir,
+    VolumetricFrameParams params,
+    out float3 sigmaS,
+    out float3 sigmaT,
+    out float3 emission,
+    out float phaseG)
+{
+    sigmaS = 0.0f;
+    sigmaT = 0.0f;
+    emission = 0.0f;
+    phaseG = 0.45f;
+
+    if (params.BrickEnabled == 0u ||
+        params.IndirectionSrv == INVALID_VOL_SRV ||
+        params.BrickDensitySrv == INVALID_VOL_SRV ||
+        params.BrickColorSrv == INVALID_VOL_SRV)
+    {
+        return;
+    }
+
+    float3 rel = (worldPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+    if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    {
+        return;
+    }
+
+    uint3 brickCoord = uint3(floor(rel));
+    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
+    uint brickIdx = indirection.Load(int4(brickCoord, 0));
+    if (brickIdx == INVALID_VOL_SRV || brickIdx >= BRICK_MAX_COUNT)
+    {
+        return;
+    }
+
+    float3 brickLocal = frac(rel);
+    uint3 atlasOrigin = uint3(
+        (brickIdx & 7u) * 8u,
+        ((brickIdx >> 3) & 7u) * 8u,
+        ((brickIdx >> 6) & 7u) * 8u);
+
+    // 6^3 interior + 1-voxel apron inside 8^3 physical brick for seamless HW trilinear filtering.
+    float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
+
+    Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
+    Texture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorSrv];
+    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
+
+    float4 dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
+    float density = max(dSample.x, 0.0f);
+    if (density <= 1e-5f)
+    {
+        return;
+    }
+
+    float4 cSample = colorAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
+    float3 albedo = cSample.rgb;
+    float omega0 = saturate(cSample.a);
+
+    float tempK = dSample.y;
+    phaseG = clamp(dSample.z, -0.85f, 0.85f);
+    float emissiveBoost = max(dSample.w, 0.0f);
+
+    sigmaT = float3(density, density, density);
+    sigmaS = albedo * (density * omega0);
+    if (emissiveBoost > 0.0f && tempK > 650.0f)
+    {
+        emission = BlackbodyRgb(tempK) * emissiveBoost * density;
+    }
+}
+
+// 4-tap Beer-Lambert sun shadow march through the sparse brickmap (O(1) empty skip).
+float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams params)
+{
+    if (params.BrickEnabled == 0u ||
+        params.IndirectionSrv == INVALID_VOL_SRV ||
+        params.BrickDensitySrv == INVALID_VOL_SRV)
+    {
+        return 1.0f;
+    }
+
+    static const float stepDists[4] = { 0.5f, 1.0f, 2.0f, 4.0f };
+    static const float stepLengths[4] = { 0.5f, 0.75f, 1.5f, 2.5f };
+
+    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
+    Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
+    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
+
+    float tau = 0.0f;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        float3 p = worldPos + sunDir * stepDists[i];
+        float3 rel = (p - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+        if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+        {
+            continue;
+        }
+        uint3 brickCoord = uint3(floor(rel));
+        uint brickIdx = indirection.Load(int4(brickCoord, 0));
+        if (brickIdx == INVALID_VOL_SRV || brickIdx >= BRICK_MAX_COUNT)
+        {
+            continue;
+        }
+
+        float3 brickLocal = frac(rel);
+        uint3 atlasOrigin = uint3(
+            (brickIdx & 7u) * 8u,
+            ((brickIdx >> 3) & 7u) * 8u,
+            ((brickIdx >> 6) & 7u) * 8u);
+        float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
+        float d = max(densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f).x, 0.0f);
+        tau += d * stepLengths[i];
+    }
+
+    return exp(-tau);
+}
+
+// ============================================================================
+// Nubis Spherical-Shell Clouds + Cirrus
+// ============================================================================
+
+float RemapCloud(float v, float lo, float hi, float nLo, float nHi)
+{
+    return nLo + ((v - lo) / max(hi - lo, 1e-5f)) * (nHi - nLo);
+}
+
+float SampleCloudDensity(float3 worldPos, CloudParams clouds, uint wrapSamplerIdx)
+{
+    if (clouds.Enabled == 0u ||
+        clouds.ShapeNoiseSrv == INVALID_VOL_SRV ||
+        clouds.DetailNoiseSrv == INVALID_VOL_SRV ||
+        clouds.WeatherMapSrv == INVALID_VOL_SRV)
+    {
+        return 0.0f;
+    }
+
+    float3 planetCenter = float3(0.0f, -(clouds.PlanetRadiusM + clouds.ObserverAltM), 0.0f);
+    float altM = length(worldPos - planetCenter) - clouds.PlanetRadiusM;
+    float h = (altM - clouds.BaseAltM) / max(clouds.SlabHeightM, 1.0f);
+    if (h <= 0.0f || h >= 1.0f)
+    {
+        return 0.0f;
+    }
+
+    Texture2D<float4> weatherTex = ResourceDescriptorHeap[clouds.WeatherMapSrv];
+    Texture3D<float4> shapeTex = ResourceDescriptorHeap[clouds.ShapeNoiseSrv];
+    Texture3D<float4> detailTex = ResourceDescriptorHeap[clouds.DetailNoiseSrv];
+    SamplerState wrapSamp = SamplerDescriptorHeap[wrapSamplerIdx];
+
+    float2 windOffset = clouds.WindXZ * clouds.ElapsedTime;
+    float2 weatherUv = (worldPos.xz - windOffset) * 0.000045f;
+    float4 weather = weatherTex.SampleLevel(wrapSamp, weatherUv, 0.0f);
+
+    float coverage = saturate(max(weather.r, weather.g) * clouds.Cover + clouds.LowCover * 0.35f - 0.15f);
+    if (coverage <= 1e-4f)
+    {
+        return 0.0f;
+    }
+
+    float cloudType = lerp(clouds.CloudType, weather.b, 0.5f);
+    float botGrad = smoothstep(0.0f, 0.14f, h);
+    float topGrad = smoothstep(1.0f, lerp(0.38f, 0.90f, cloudType), h);
+    float heightSignal = botGrad * topGrad;
+    if (heightSignal <= 1e-4f)
+    {
+        return 0.0f;
+    }
+
+    float3 shapeUv = (worldPos - float3(windOffset.x, 0.0f, windOffset.y)) * 0.00028f;
+    float4 shapeSample = shapeTex.SampleLevel(wrapSamp, shapeUv, 0.0f);
+    float lowFreqFbm = shapeSample.g * 0.625f + shapeSample.b * 0.25f + shapeSample.a * 0.125f;
+    float baseShape = saturate(RemapCloud(shapeSample.r, -(1.0f - lowFreqFbm), 1.0f, 0.0f, 1.0f));
+    float density = saturate(RemapCloud(baseShape * heightSignal, 1.0f - coverage, 1.0f, 0.0f, 1.0f));
+    if (density <= 1e-4f)
+    {
+        return 0.0f;
+    }
+
+    float3 detailUv = (worldPos - float3(windOffset.x * 1.4f, clouds.ElapsedTime * 2.5f, windOffset.y * 1.4f)) * 0.0018f;
+    float4 detailSample = detailTex.SampleLevel(wrapSamp, detailUv, 0.0f);
+    float highFreqFbm = detailSample.r * 0.625f + detailSample.g * 0.25f + detailSample.b * 0.125f;
+    float erosion = lerp(highFreqFbm, 1.0f - highFreqFbm, saturate(h * 4.0f));
+    density = saturate(RemapCloud(density, erosion * 0.22f, 1.0f, 0.0f, 1.0f));
+
+    return density * clouds.DensityScale;
+}
+
+float SampleCirrusDensity(float3 worldPos, CloudParams clouds, uint wrapSamplerIdx)
+{
+    if (clouds.Enabled == 0u || clouds.HighCover <= 1e-4f || clouds.WeatherMapSrv == INVALID_VOL_SRV)
+    {
+        return 0.0f;
+    }
+
+    Texture2D<float4> weatherTex = ResourceDescriptorHeap[clouds.WeatherMapSrv];
+    SamplerState wrapSamp = SamplerDescriptorHeap[wrapSamplerIdx];
+    float2 uv = (worldPos.xz - clouds.WindXZ * clouds.ElapsedTime * 1.6f) * 0.00003f;
+    float w = weatherTex.SampleLevel(wrapSamp, uv, 0.0f).a;
+    return max(0.0f, smoothstep(1.0f - clouds.HighCover, 1.0f, w)) * clouds.DensityScale * 0.12f;
+}
+
+// ============================================================================
+// Single Unified Medium Evaluator
+// ============================================================================
+
+MediumSample EvaluateUnifiedMedium(
+    float3 worldPos,
+    float3 viewDir,
+    bool includeBrickmap,
+    bool includeClouds,
+    bool includeHeightFog,
+    bool includeAtmosphere,
+    VolumetricFrameParams params)
+{
+    MediumSample result;
+    result.SigmaS = 0.0f;
+    result.SigmaT = 0.0f;
+    result.InScatter = 0.0f;
+    result.Emission = 0.0f;
+
+    float3 sunDir = normalize(params.SunDir);
+    float cosTheta = dot(viewDir, sunDir);
+
+    if (includeBrickmap)
+    {
+        float3 bS, bT, bE;
+        float bG;
+        SampleBrickmapMedium(worldPos, viewDir, params, bS, bT, bE, bG);
+        if (any(bT > 0.0f))
+        {
+            float brickSunT = SampleBrickShadow(worldPos, sunDir, params);
+            float phase = HenyeyGreensteinPhase(cosTheta, bG);
+            float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
+            float3 ambient = float3(0.09f, 0.11f, 0.15f);
+            result.SigmaS += bS;
+            result.SigmaT += bT;
+            result.InScatter += bS * (sunL * phase + ambient);
+            result.Emission += bE;
+        }
+    }
+
+    if (includeHeightFog)
+    {
+        float3 fS, fT, fL, fE;
+        EvalHeightFogMedium(
+            worldPos,
+            viewDir,
+            params.HeightFog,
+            params.ClampSamplerIdx,
+            sunDir,
+            params.SunColor,
+            params.SunIntensity,
+            fS, fT, fL, fE);
+        result.SigmaS += fS;
+        result.SigmaT += fT;
+        result.InScatter += fL;
+        result.Emission += fE;
+    }
+
+    if (includeClouds)
+    {
+        float cD = SampleCloudDensity(worldPos, params.Clouds, params.WrapSamplerIdx);
+        if (cD > 1e-5f)
+        {
+            // Cheap 3-tap Beer-Powder sun lighting inside cloud layer.
+            float d0 = SampleCloudDensity(worldPos + sunDir * 120.0f, params.Clouds, params.WrapSamplerIdx);
+            float d1 = SampleCloudDensity(worldPos + sunDir * 320.0f, params.Clouds, params.WrapSamplerIdx);
+            float d2 = SampleCloudDensity(worldPos + sunDir * 680.0f, params.Clouds, params.WrapSamplerIdx);
+            float optDepth = d0 * 120.0f + d1 * 200.0f + d2 * 360.0f;
+            float beer = exp(-optDepth * (1.0f + params.Clouds.PrecipAbs * 2.0f));
+            float powder = 1.0f - exp(-optDepth * 2.0f);
+            float energy = lerp(beer, beer * powder * 2.0f, 0.5f);
+
+            float phase = DualLobeCloudPhase(cosTheta);
+            float3 planetCenter = float3(0.0f, -(params.Atmosphere.PlanetRadiusM + params.Atmosphere.ObserverAltM), 0.0f);
+            float r = clamp(length(worldPos - planetCenter), params.Atmosphere.PlanetRadiusM, params.Atmosphere.AtmosphereRadiusM);
+            float3 tSun = SampleTransmittanceLut(
+                params.Atmosphere.TransmittanceSrv,
+                params.Atmosphere.ClampSamplerIdx,
+                r, sunDir.y,
+                params.Atmosphere.PlanetRadiusM,
+                params.Atmosphere.AtmosphereRadiusM);
+            float3 skyAmbient = SampleSkyViewLut(
+                params.Atmosphere.SkyViewSrv,
+                params.Atmosphere.ClampSamplerIdx,
+                float3(viewDir.x, max(viewDir.y, 0.25f), viewDir.z),
+                params.Atmosphere.HorizonElevRad) * 0.35f;
+
+            float3 sigma = float3(cD, cD, cD);
+            result.SigmaS += sigma;
+            result.SigmaT += sigma;
+            result.InScatter += sigma * (params.SunColor * params.SunIntensity * tSun * energy * phase + skyAmbient);
+        }
+    }
+
+    if (includeAtmosphere)
+    {
+        float3 planetCenter = float3(0.0f, -(params.Atmosphere.PlanetRadiusM + params.Atmosphere.ObserverAltM), 0.0f);
+        float altM = max(length(worldPos - planetCenter) - params.Atmosphere.PlanetRadiusM, 0.0f);
+        float rayleighD, mieD, ozoneD;
+        EvaluateAtmosphereDensity(altM, params.Atmosphere, rayleighD, mieD, ozoneD);
+
+        float3 sigmaSR = params.Atmosphere.RayleighScattering * rayleighD;
+        float3 sigmaSM = params.Atmosphere.MieScattering * mieD;
+        float3 sigmaT = sigmaSR + (params.Atmosphere.MieScattering + params.Atmosphere.MieAbsorption) * mieD
+            + params.Atmosphere.OzoneAbsorption * ozoneD;
+
+        float r = params.Atmosphere.PlanetRadiusM + altM;
+        float3 tSun = SampleTransmittanceLut(
+            params.Atmosphere.TransmittanceSrv,
+            params.Atmosphere.ClampSamplerIdx,
+            r, sunDir.y,
+            params.Atmosphere.PlanetRadiusM,
+            params.Atmosphere.AtmosphereRadiusM);
+        float3 multiScat = SampleMultiScatteringLut(
+            params.Atmosphere.MultiScatteringSrv,
+            params.Atmosphere.ClampSamplerIdx,
+            r, sunDir.y,
+            params.Atmosphere.PlanetRadiusM,
+            params.Atmosphere.AtmosphereRadiusM);
+
+        float phaseR = RayleighPhase(cosTheta);
+        float phaseM = CornetteShanksMiePhase(cosTheta, params.Atmosphere.MieG);
+        float3 sunL = params.Atmosphere.SunIlluminance * params.SunIntensity;
+
+        result.SigmaS += sigmaSR + sigmaSM;
+        result.SigmaT += sigmaT;
+        result.InScatter += (sigmaSR * phaseR + sigmaSM * phaseM) * tSun * sunL
+            + (sigmaSR + sigmaSM) * multiScat * sunL;
+    }
+
+    return result;
+}
+
+// Frostbite / Hillaire energy-conserving analytical step integral.
+void IntegrateStep(MediumSample m, float ds, inout float3 L, inout float3 T)
+{
+    float3 S = m.InScatter + m.Emission;
+    float3 sigmaT = max(m.SigmaT, 0.0f);
+    float3 stepT = exp(-sigmaT * ds);
+    float3 safeSigmaT = max(sigmaT, 1e-6f);
+    float3 intS = (S * (1.0f - stepT)) / safeSigmaT;
+
+    // Linear fallback for near-zero extinction to avoid precision cancellation.
+    bool3 smallExt = sigmaT < 1e-6f;
+    intS = select(smallExt, S * ds, intS);
+
+    L += T * intS;
+    T *= stepT;
+}
+
 #endif // FENSALIR_VOLUMETRIC_COMMON_HLSL

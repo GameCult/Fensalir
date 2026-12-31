@@ -37,7 +37,7 @@ public sealed class Cut8FireHillClimbTests
         {
             SponzaShowcaseRunner.WriteBrazierBasketGlb(brazierGlb);
 
-            using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: true, enableGpuBasedValidation: false);
+            using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: true, enableGpuBasedValidation: true);
             using var bindless = new BindlessHeap(device.Device);
             using var frameRing = new FrameRing(device.Device);
             using var blueNoise = new BlueNoiseResource(device, bindless);

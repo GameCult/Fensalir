@@ -70,6 +70,7 @@ void EvaluateSmoothEmitterAt(
     float weightedRadius = 0.0f;
     float weightedBoost = 0.0f;
     float weightedFlame = 0.0f;
+    float weightedSegT = 0.0f;
     float3 weightedColor = 0.0f;
     float minDistNorm = 1.5f;
 
@@ -79,6 +80,7 @@ void EvaluateSmoothEmitterAt(
     float nearestRadius = 1.0f;
     float3 nearestAlbedo = float3(0.5f, 0.5f, 0.5f);
     float nearestBoost = 0.0f;
+    float nearestSegT = 0.0f;
     uint nearestType = 0u;
 
     for (uint i = 0u; i < emitterCount; i++)
@@ -110,6 +112,7 @@ void EvaluateSmoothEmitterAt(
             nearestRadius = radius;
             nearestAlbedo = saturate(e.Tint);
             nearestBoost = e.EmissiveBoost;
+            nearestSegT = t;
             nearestType = e.TypeAndFlags;
         }
 
@@ -133,6 +136,7 @@ void EvaluateSmoothEmitterAt(
         weightedRadius += radius * w;
         weightedBoost += e.EmissiveBoost * w;
         weightedFlame += (e.TypeAndFlags == 6u ? w : 0.0f);
+        weightedSegT += t * w;
         weightedColor += e.Tint * w;
     }
 
@@ -146,9 +150,9 @@ void EvaluateSmoothEmitterAt(
             weightedTemp * invW,
             weightedRadius * invW,
             min(1.5f, minDistNorm));
-        cOut = float4(
-            saturate(weightedColor * invW),
-            isFlame ? (0.5f + 0.5f * normBoost) : (0.5f * normBoost));
+        cOut = isFlame
+            ? float4(saturate(weightedSegT * invW), normBoost, 0.0f, 1.0f)
+            : float4(saturate(weightedColor * invW), normBoost * 0.45f);
     }
     else
     {
@@ -159,9 +163,9 @@ void EvaluateSmoothEmitterAt(
             nearestTempK,
             nearestRadius,
             min(2.0f, nearestDistNorm));
-        cOut = float4(
-            nearestAlbedo,
-            isFlame ? (0.5f + 0.5f * normBoost) : (0.5f * normBoost));
+        cOut = isFlame
+            ? float4(saturate(nearestSegT), normBoost, 0.0f, 1.0f)
+            : float4(nearestAlbedo, normBoost * 0.45f);
     }
 }
 

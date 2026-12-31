@@ -871,7 +871,7 @@ void SampleBrickmapMedium(
     }
 
     float emitterRadius = max(dProbe.b, 0.25f);
-    bool isWoodFlame = cProbe.a > 0.52f;
+    bool isWoodFlame = cProbe.a > 0.65f;
 
     float3 evalPos;
     float heightFrac = 0.0f;
@@ -879,8 +879,7 @@ void SampleBrickmapMedium(
     [branch]
     if (isWoodFlame)
     {
-        float flameR = max(dProbe.b, 0.14f);
-        heightFrac = saturate((0.30f - flameR) / 0.16f);
+        heightFrac = saturate(cProbe.r);
 
         float swayPhase = elapsed * 5.2f - worldPos.y * 3.1f;
         float2 bulkSway = float2(
@@ -892,7 +891,7 @@ void SampleBrickmapMedium(
         float3 curl1 = Tri3D(advectCoord * 1.25f, advectCoord * 2.02f + float3(3.1f, -elapsed * 2.2f, 1.7f));
         float3 curl2 = Tri3D(advectCoord * 2.55f + float3(5.3f, 2.1f, -3.7f), advectCoord * 4.12f - float3(1.2f, elapsed * 3.1f, 4.4f));
 
-        float whipCurve = pow(heightFrac, 1.15f);
+        float whipCurve = pow(max(heightFrac, 1e-5f), 1.15f);
         float3 lateralWarp = (curl1 * 0.65f + curl2 * 0.35f) * lerp(0.03f, 0.46f, whipCurve);
         lateralWarp.xz += bulkSway * lerp(0.01f, 0.18f, whipCurve);
         lateralWarp.y = 0.0f;
@@ -922,12 +921,13 @@ void SampleBrickmapMedium(
     if (isWoodFlame)
     {
         float smoothDist = dSample.a;
-        if (smoothDist >= 1.49f || cSample.a <= 0.52f)
+        if (smoothDist >= 1.49f || cSample.a <= 0.65f)
         {
             return;
         }
 
-        float flameBoost = max((cSample.a - 0.5f) * 24.0f, 0.5f);
+        heightFrac = saturate(cSample.r);
+        float flameBoost = max(cSample.g * 12.0f, 0.5f);
 
         float3 nCoord = (evalPos * float3(2.35f, 0.96f, 2.35f)) - float3(0.0f, elapsed * 4.5f, 0.0f);
         float3 rVecA = Tri3D(nCoord * 1.10f, nCoord * 1.78f + float3(0.0f, -elapsed * 2.1f, 2.4f));
@@ -1004,7 +1004,7 @@ void SampleBrickmapMedium(
     }
 
     float3 albedo = max(cSample.rgb, float3(0.24f, 0.23f, 0.22f));
-    float emissiveBoost = max(cSample.a * 24.0f, 0.0f);
+    float emissiveBoost = min(cSample.a, 0.45f) * (12.0f / 0.45f);
     float omega0 = (emissiveBoost > 0.1f) ? 0.50f : 0.72f;
     float stepNoise = saturate((n1 - 0.45f * n2) * 2.5f + 0.25f);
     phaseG = 0.45f;
@@ -1060,7 +1060,7 @@ float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams pa
         {
             continue;
         }
-        if (cSample.a > 0.52f)
+        if (cSample.a > 0.65f)
         {
             continue; // Clean wood flame emits light without casting charcoal soot shadows.
         }

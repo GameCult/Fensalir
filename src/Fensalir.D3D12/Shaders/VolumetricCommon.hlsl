@@ -715,25 +715,51 @@ void SampleBrickmapMedium(
     }
 
     float elapsed = params.TimeSeconds;
-    float effectiveRadius = max(0.55f, min(params.BrickWorldSize, 1.0f) * 0.85f);
+    float brickSize = max(params.BrickWorldSize, 1e-4f);
 
-    // Gabor-attenuated verbatim RtD Tri3D vector curl advection (volumetric_raymarch.glsl:759-779).
+    // Smooth-SDF probe at worldPos to recover the actual emitterRadius in meters.
+    float3 relProbe = (worldPos - params.BrickOrigin) / brickSize;
+    if (any(relProbe < 0.0f) || any(relProbe >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    {
+        return;
+    }
+
+    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
+    uint probeBrickIdx = indirection.Load(int4(uint3(floor(relProbe)), 0));
+    if (probeBrickIdx == INVALID_VOL_SRV || probeBrickIdx >= BRICK_MAX_COUNT)
+    {
+        return;
+    }
+
+    Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
+    Texture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorSrv];
+    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
+
+    float3 probeLocal = frac(relProbe);
+    uint3 probeAtlasOrigin = uint3(
+        (probeBrickIdx & 7u) * 8u,
+        ((probeBrickIdx >> 3) & 7u) * 8u,
+        ((probeBrickIdx >> 6) & 7u) * 8u);
+    float3 probeAtlasUv = (float3(probeAtlasOrigin) + (1.0f + probeLocal * 6.0f)) / BRICK_ATLAS_DIM;
+    float4 dProbe = densityAtlas.SampleLevel(clampSamp, probeAtlasUv, 0.0f);
+    float emitterRadius = max(dProbe.b, 0.25f);
+
+    // Gabor-attenuated verbatim RtD Tri3D vector curl advection scaled by actual emitterRadius.
     float curlW = coneWidth * 0.154f;
     float curlLod = exp(-4.934802f * curlW * curlW);
-    float3 stepCurl = (curlLod < 0.06f)
+    float curlScale = clamp(emitterRadius * 0.22f, 0.08f, 0.85f);
+    float3 curlOffset = (curlLod < 0.06f)
         ? float3(0.0f, 0.0f, 0.0f)
-        : aetheriaFlow(worldPos, 8.5f, 0.11f, elapsed) * curlLod;
-    float curlScale = 0.24f;
-    float3 evalPos = worldPos + stepCurl * curlScale;
+        : aetheriaFlow(worldPos, max(2.2f, emitterRadius * 2.4f), 0.11f, elapsed) * (curlLod * curlScale);
+    float3 evalPos = worldPos - curlOffset;
 
-    float3 rel = (evalPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+    float3 rel = (evalPos - params.BrickOrigin) / brickSize;
     if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
     {
         return;
     }
 
     uint3 brickCoord = uint3(floor(rel));
-    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
     uint brickIdx = indirection.Load(int4(brickCoord, 0));
     if (brickIdx == INVALID_VOL_SRV || brickIdx >= BRICK_MAX_COUNT)
     {
@@ -749,42 +775,35 @@ void SampleBrickmapMedium(
     // 6^3 interior + 1-voxel apron inside 8^3 physical brick for seamless HW trilinear filtering.
     float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
 
-    Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
-    Texture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorSrv];
-    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
-
     float4 dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
-    float baseDensity = max(dSample.x, 0.0f);
-    if (baseDensity <= 1e-5f)
+    float peakDensity = max(dSample.r, 0.0f);
+    float smoothDistNorm = dSample.a;
+    if (peakDensity <= 1e-5f || smoothDistNorm >= 1.49f)
     {
         return;
     }
 
-    // Radius-scaled two-octave Gabor-LOD triNoise3dLod (volumetric_raymarch.glsl:789-802).
-    // Replaces hardcoded high-frequency noise so small braziers and hero fireballs both scale smoothly.
-    float invNoiseScale = 0.32f / effectiveRadius;
+    emitterRadius = max(dSample.b, 0.25f);
+    float tempK = dSample.g;
+
+    // Exact radius-scaled two-octave Gabor-LOD triNoise3dLod (single-pass RtD displacement).
+    float invNoiseScale = 0.32f / max(0.45f, emitterRadius * 0.95f);
     float3 nCoord = evalPos * invNoiseScale;
     float n1 = triNoise3dLod(nCoord, elapsed * 0.32f, invNoiseScale, coneWidth);
     float s2 = invNoiseScale * 3.6f;
     float wFN2 = coneWidth * (s2 * 1.4f);
     float gN2 = exp(-4.934802f * wFN2 * wFN2);
     float n2 = (gN2 < 0.14f) ? 0.20f : triNoise3dLod(nCoord * 3.6f, elapsed * 0.52f, s2, coneWidth);
-    float disp = ((n1 - 0.45f * n2) - 0.11f) * 0.88f;
-    float stepNoise = saturate((n1 - 0.45f * n2) * 2.5f + 0.25f);
-
-    // Verbatim RtD gradient-offset warping (volumetric_raymarch.glsl:799-810):
-    // offset the normalized radial SDF proxy so dark soot crevices carve into billowing lobes.
-    const float refDensity = 2.2f;
-    float distNorm = saturate(1.0f - baseDensity / refDensity);
-    float dispAmp = 0.55f + 0.65f * distNorm;
-    float warpedDist = clamp(distNorm - disp * 1.25f * dispAmp, 0.0f, 1.2f);
+    float dispAmp = 0.35f + 0.65f * saturate(smoothDistNorm);
+    float disp = ((n1 - 0.45f * n2) - 0.11f) * 2.4f * dispAmp;
+    float warpedDist = clamp(smoothDistNorm - disp, 0.0f, 1.2f);
     if (warpedDist >= 1.0f)
     {
         return;
     }
 
-    float profile = 1.0f - smoothstep(0.06f, 1.0f, warpedDist);
-    float rawDens = profile * refDensity;
+    // True SDF displacement, zero attenuation, zero double-cooked noise.
+    float rawDens = peakDensity * smoothstep(1.0f, 0.15f, warpedDist);
     if (rawDens <= 0.002f)
     {
         return;
@@ -792,11 +811,10 @@ void SampleBrickmapMedium(
 
     float4 cSample = colorAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
     float3 albedo = max(cSample.rgb, float3(0.24f, 0.23f, 0.22f));
-    float omega0 = saturate(cSample.a);
-
-    float tempK = dSample.y;
-    phaseG = clamp(dSample.z, -0.85f, 0.85f);
-    float emissiveBoost = max(dSample.w, 0.0f);
+    float emissiveBoost = max(cSample.a * 12.0f, 0.0f);
+    float omega0 = (emissiveBoost > 0.1f) ? 0.50f : 0.72f;
+    float stepNoise = saturate((n1 - 0.45f * n2) * 2.5f + 0.25f);
+    phaseG = 0.45f;
 
     // Layer 1 & 2: Verbatim RtD inverse-density velvety charcoal soot contour (volumetric_raymarch.glsl:838-851).
     // Dense interiors stay deep charcoal soot; rimBoost (1.65) applies strictly to thin outer sunlit vapor edges.
@@ -812,15 +830,15 @@ void SampleBrickmapMedium(
     if (emissiveBoost > 0.0f && tempK > 650.0f)
     {
         float coreRadial = pow(clamp(1.0f - warpedDist, 0.0f, 1.0f), 1.90f);
-        float baseTempNorm = saturate((tempK - 700.0f) / 2400.0f) * 1.45f;
+        float baseTempNorm = saturate((tempK - 650.0f) / 1800.0f) * 1.95f;
         float coreTemp = baseTempNorm * coreRadial;
         float coreSignal = coreTemp * (0.85f + 0.30f * stepNoise);
-        float coreGate = smoothstep(0.58f, 1.08f, coreSignal);
+        float coreGate = smoothstep(0.45f, 0.95f, coreSignal);
         if (coreGate > 0.001f)
         {
-            float coreGlow = pow(clamp(rawDens, 0.0f, 1.4f), 1.75f) * coreGate;
+            float coreGlow = pow(clamp(rawDens, 0.0f, 1.6f), 1.65f) * coreGate;
             float3 bb = blackbodyRamp(coreTemp);
-            emission = bb * (coreGlow * 2.4f) * max(emissiveBoost * 0.20f, 0.45f);
+            emission = bb * (coreGlow * 3.2f) * max(emissiveBoost * 0.25f, 0.55f);
         }
     }
 }
@@ -865,7 +883,8 @@ float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams pa
             ((brickIdx >> 3) & 7u) * 8u,
             ((brickIdx >> 6) & 7u) * 8u);
         float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
-        float d = max(densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f).x, 0.0f);
+        float4 dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
+        float d = max(dSample.r, 0.0f) * smoothstep(1.0f, 0.15f, dSample.a);
         tau += d * stepLengths[i];
     }
 

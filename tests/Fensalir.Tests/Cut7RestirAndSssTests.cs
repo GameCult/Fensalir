@@ -321,249 +321,308 @@ public sealed class Cut7RestirAndSssTests
         Assert.True(File.Exists(fontPath), $"No font found at {fontPath}");
         Assert.True(File.Exists(irrPath) && File.Exists(pmremPath), $"IBL DDS files not found at {irrPath} / {pmremPath}");
 
-        var outPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut7b", "sponza_c7b.png");
+        var outPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut7c", "sponza_c7c.png");
+        var brazierGlb = Path.Combine(Path.GetTempPath(), $"fensalir-cut7c-brazier-{Guid.NewGuid():N}.glb");
 
-        using var device = FensalirDevice.CreateHeadless(ProofWidth, ProofHeight, enableDebugLayer: true, enableGpuBasedValidation: true);
-        using var bindless = new BindlessHeap(device.Device);
-        using var frameRing = new FrameRing(device.Device);
-        using var asyncCompute = new AsyncComputeQueue(
-            device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
-        using var blueNoise = new BlueNoiseResource(device, bindless);
-
-        using var ibl = IblResources.LoadAndBake(device, bindless, irrPath!, pmremPath!);
-        using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
-        using var pbrPass = new PbrMeshPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
-        using var gtaoPass = new GtaoPass(device, bindless, ProofWidth, ProofHeight);
-        using var contactShadowPass = new ContactShadowPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
-        var sunDir = Vector3.Normalize(new Vector3(0.22f, 0.94f, 0.24f));
-        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
-        using var skyPass = new SkyPass(device, bindless);
-        using var volumetricPass = new VolumetricPass(
-            device, bindless, ProofWidth, ProofHeight,
-            marchScale: VolumetricMarchScale.Half,
-            sharedBlueNoise: blueNoise,
-            frameCount: frameRing.FrameCount);
-        using var restirPass = new RestirDiPass(
-            device, bindless, ProofWidth, ProofHeight,
-            sharedBlueNoise: blueNoise,
-            frameCount: frameRing.FrameCount);
-        using var taaPass = new TaaPass(device, bindless, ProofWidth, ProofHeight);
-        using var postPass = new PostPass(device, bindless, ProofWidth, ProofHeight);
-        using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut7", fontPath!, frameCount: frameRing.FrameCount);
-        using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, SponzaGltfPath);
-
-        ConfigureHud(
-            thingPass,
-            "fensalir.cut7",
-            "FENSALIR v2 // SPONZA CUT 7b",
-            "RESTIR DI (64 VPLs) | VERBATIM RtD TRI3D + SOOT + BLACKBODY");
-
-        var camPos = new Vector3(-7.2f, 2.2f, -0.4f);
-        var target = new Vector3(7.0f, 3.2f, 0.1f);
-        var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
-        const float zNear = 0.1f;
-        const float zFar = 120.0f;
-        var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, zFar);
-        var viewProjUnjittered = view * projUnjittered;
-        Assert.True(Matrix4x4.Invert(viewProjUnjittered, out var invViewProjUnjittered));
-
-        var sunColor = new Vector3(1.0f, 0.94f, 0.84f);
-        var heightFog = HeightFogParamsGpu.FromValleyFog(
-            density: 0.018f, baseY: 0.0f, heightFalloff: 0.22f, maxDistance: 120f,
-            albedo: new Vector3(0.84f, 0.86f, 0.92f), phaseG: 0.55f, noiseAmplitude: 0.35f);
-        var clouds = CloudParamsGpu.Cumulus(cover: 0.55f, lowCover: 0.62f, highCover: 0.25f, elapsedTime: 2.0f);
-
-        // 4 courtyard brazier fire emitters + rising smoke wisps placed directly inside Sponza's actual braziers.
-        // Tapered flame cones fit cleanly inside the iron bowls without white starburst blowup.
-        var emitters = new List<VolumetricEmitterGpu>(8);
-        foreach (var center in SponzaBrazierCenters)
+        try
         {
-            emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
-                center + new Vector3(0f, 0.05f, 0f),
-                center + new Vector3(0f, 0.90f, 0f),
-                nozzleRadius: 0.45f,
-                endRadius: 0.25f,
-                tempK: 2800f,
-                density: 2.3f,
-                emissiveBoost: 6.5f));
-            emitters.Add(VolumetricEmitterGpu.CreateSmoke(
-                center + new Vector3(0f, 0.70f, 0f), center + new Vector3(0.14f, 2.75f, 0.06f),
-                radiusA: 0.32f, radiusB: 0.75f, density: 0.75f));
-        }
+            WriteBrazierBasketGlb(brazierGlb);
 
-        // Helper to generate 64 flickering flame-voxel VPLs clustered across the 4 braziers.
-        RestirLightGpu[] BuildBrazierVpls(uint frameIndex)
-        {
-            var vpls = new RestirLightGpu[64];
-            for (var b = 0; b < 4; b++)
+            using var device = FensalirDevice.CreateHeadless(ProofWidth, ProofHeight, enableDebugLayer: true, enableGpuBasedValidation: true);
+            using var bindless = new BindlessHeap(device.Device);
+            using var frameRing = new FrameRing(device.Device);
+            using var asyncCompute = new AsyncComputeQueue(
+                device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
+            using var blueNoise = new BlueNoiseResource(device, bindless);
+
+            using var ibl = IblResources.LoadAndBake(device, bindless, irrPath!, pmremPath!);
+            using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
+            using var pbrPass = new PbrMeshPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
+            using var gtaoPass = new GtaoPass(device, bindless, ProofWidth, ProofHeight);
+            using var contactShadowPass = new ContactShadowPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
+            // Cool low-elevation twilight/dusk sky so dark colonnade arches are moody blue, lit by warm brazier fire.
+            var sunDir = Vector3.Normalize(new Vector3(0.42f, 0.08f, -0.90f));
+            var sunColor = new Vector3(0.58f, 0.68f, 1.0f);
+            const float sunIntensity = 0.8f;
+            const float iblIntensity = 0.25f;
+            using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.Sunset(sunDir), frameCount: frameRing.FrameCount);
+            using var skyPass = new SkyPass(device, bindless);
+            using var volumetricPass = new VolumetricPass(
+                device, bindless, ProofWidth, ProofHeight,
+                marchScale: VolumetricMarchScale.Half,
+                sharedBlueNoise: blueNoise,
+                frameCount: frameRing.FrameCount);
+            using var restirPass = new RestirDiPass(
+                device, bindless, ProofWidth, ProofHeight,
+                sharedBlueNoise: blueNoise,
+                frameCount: frameRing.FrameCount);
+            using var taaPass = new TaaPass(device, bindless, ProofWidth, ProofHeight);
+            using var postPass = new PostPass(device, bindless, ProofWidth, ProofHeight);
+            using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut7c", fontPath!, frameCount: frameRing.FrameCount);
+            using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, SponzaGltfPath);
+            using var brazier = GltfMeshLoader.LoadFromFile(device, bindless, brazierGlb);
+
+            ConfigureHud(
+                thingPass,
+                "fensalir.cut7c",
+                "FENSALIR v2 // SPONZA CUT 7c",
+                "TWILIGHT DUSK | RESTIR DI (64 VPLs) | IRON BRAZIERS");
+
+            var camPos = new Vector3(-7.2f, 2.2f, -0.4f);
+            var target = new Vector3(7.0f, 3.2f, 0.1f);
+            var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
+            const float zNear = 0.1f;
+            const float zFar = 120.0f;
+            var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, zFar);
+            var viewProjUnjittered = view * projUnjittered;
+            Assert.True(Matrix4x4.Invert(viewProjUnjittered, out var invViewProjUnjittered));
+
+            var heightFog = HeightFogParamsGpu.FromValleyFog(
+                density: 0.012f, baseY: 0.0f, heightFalloff: 0.24f, maxDistance: 120f,
+                albedo: new Vector3(0.42f, 0.50f, 0.72f), phaseG: 0.55f, noiseAmplitude: 0.30f);
+            var clouds = CloudParamsGpu.Cumulus(cover: 0.45f, lowCover: 0.50f, highCover: 0.30f, elapsedTime: 2.0f);
+
+            // 2 freestanding wrought-iron basket braziers in Sponza's foreground colonnade aisle (~5.8-6.3m ahead).
+            var freestandingBrazierBases = new[]
             {
-                var c = SponzaBrazierCenters[b];
-                for (var k = 0; k < 16; k++)
+                new Vector3(-1.40f, 0.0f, -1.95f),
+                new Vector3(-1.00f, 0.0f,  1.45f),
+            };
+
+            // Fire emitters + smoke wisps: strong licking flames inside the 2 freestanding iron baskets,
+            // plus smaller embers/flames in the 4 courtyard stone bowls for corridor depth.
+            var sponzaBrickCfg = new VolumetricBrickmapConfig(new Vector3(-16f, -1f, -16f), 1.0f);
+            var emitters = new List<VolumetricEmitterGpu>(12);
+            foreach (var basePos in freestandingBrazierBases)
+            {
+                var bowl = basePos + new Vector3(0f, 0.68f, 0f);
+                emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
+                    bowl,
+                    bowl + new Vector3(0f, 0.92f, 0f),
+                    nozzleRadius: 0.34f,
+                    endRadius: 0.18f,
+                    tempK: 2850f,
+                    density: 2.55f,
+                    emissiveBoost: 7.5f));
+                emitters.Add(VolumetricEmitterGpu.CreateSmoke(
+                    bowl + new Vector3(0f, 0.78f, 0f), bowl + new Vector3(0.16f, 2.55f, 0.05f),
+                    radiusA: 0.28f, radiusB: 0.68f, density: 0.72f));
+            }
+            foreach (var center in SponzaBrazierCenters)
+            {
+                emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
+                    center + new Vector3(0f, 0.05f, 0f),
+                    center + new Vector3(0f, 0.78f, 0f),
+                    nozzleRadius: 0.35f,
+                    endRadius: 0.18f,
+                    tempK: 2650f,
+                    density: 2.1f,
+                    emissiveBoost: 5.5f));
+            }
+
+            // Helper to generate 64 flickering flame-voxel VPLs: 24 per hero freestanding brazier + 4 per courtyard bowl.
+            RestirLightGpu[] BuildBrazierVpls(uint frameIndex)
+            {
+                var vpls = new RestirLightGpu[64];
+                var idx = 0;
+                for (var b = 0; b < freestandingBrazierBases.Length; b++)
                 {
-                    var idx = b * 16 + k;
-                    var phase = frameIndex * 0.42f + idx * 1.37f;
-                    var angle = k * (MathF.Tau / 16.0f) + MathF.Sin(phase) * 0.2f;
-                    var r = 0.14f + (k % 3) * 0.11f;
-                    var hOff = 0.25f + (k % 4) * 0.18f + MathF.Cos(phase * 1.3f) * 0.06f;
-                    var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.7f);
-                    var warmColor = Vector3.Lerp(
-                        new Vector3(1.0f, 0.42f, 0.08f),
-                        new Vector3(1.0f, 0.78f, 0.32f),
-                        (k % 4) / 3.0f);
-                    vpls[idx] = RestirLightGpu.CreatePoint(
-                        c + new Vector3(MathF.Cos(angle) * r, hOff, MathF.Sin(angle) * r),
-                        range: 12.0f,
-                        color: warmColor,
-                        intensity: 3.4f * flicker,
-                        radius: 0.22f);
+                    var c = freestandingBrazierBases[b] + new Vector3(0f, 0.86f, 0f);
+                    for (var k = 0; k < 24; k++)
+                    {
+                        var phase = frameIndex * 0.42f + idx * 1.37f;
+                        var angle = k * (MathF.Tau / 24.0f) + MathF.Sin(phase) * 0.25f;
+                        var r = 0.10f + (k % 3) * 0.10f;
+                        var hOff = 0.08f + (k % 4) * 0.16f + MathF.Cos(phase * 1.3f) * 0.05f;
+                        var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.7f);
+                        var warmColor = Vector3.Lerp(
+                            new Vector3(1.0f, 0.38f, 0.06f),
+                            new Vector3(1.0f, 0.76f, 0.28f),
+                            (k % 4) / 3.0f);
+                        vpls[idx++] = RestirLightGpu.CreatePoint(
+                            c + new Vector3(MathF.Cos(angle) * r, hOff, MathF.Sin(angle) * r),
+                            range: 14.0f,
+                            color: warmColor,
+                            intensity: 2.4f * flicker,
+                            radius: 0.20f);
+                    }
                 }
+                for (var b = 0; b < SponzaBrazierCenters.Length; b++)
+                {
+                    var c = SponzaBrazierCenters[b];
+                    for (var k = 0; k < 4; k++)
+                    {
+                        var phase = frameIndex * 0.38f + idx * 1.21f;
+                        var angle = k * (MathF.Tau / 4.0f) + MathF.Sin(phase) * 0.2f;
+                        var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.5f);
+                        vpls[idx++] = RestirLightGpu.CreatePoint(
+                            c + new Vector3(MathF.Cos(angle) * 0.18f, 0.32f, MathF.Sin(angle) * 0.18f),
+                            range: 12.0f,
+                            color: new Vector3(1.0f, 0.56f, 0.16f),
+                            intensity: 3.2f * flicker,
+                            radius: 0.24f);
+                    }
+                }
+                return vpls;
             }
-            return vpls;
+
+            var drawItems = new[]
+            {
+                new PbrMeshPass.DrawItem(sponza, Matrix4x4.Identity),
+                new PbrMeshPass.DrawItem(brazier, Matrix4x4.CreateTranslation(freestandingBrazierBases[0])),
+                new PbrMeshPass.DrawItem(brazier, Matrix4x4.CreateRotationY(0.85f) * Matrix4x4.CreateTranslation(freestandingBrazierBases[1])),
+            };
+            var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, ProofWidth, ProofHeight, out var hdrSize);
+            using var hdrOnReadback = CreateReadback(device.Device, hdrSize);
+            using var hdrOffReadback = CreateReadback(device.Device, hdrSize);
+
+            // Pass A: 1 baseline frame with ReSTIR DI OFF to measure the warm brazier firelight delta.
+            {
+                var slot = frameRing.BeginFrame();
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+                var shadowSrv = shadowPass.Record(cmd, slot.Index, camPos, target, Vector3.UnitY, 55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, 45f, sunDir, sunColor, sunIntensity, iblIntensity, drawItems);
+                pbrPass.RecordDepthPrepass(cmd, slot.Index, viewProjUnjittered, drawItems, transitionForComputeRead: true);
+                bindless.Bind(cmd);
+                cmd.SetComputeRootSignature(bindless.RootSignature);
+                Assert.True(Matrix4x4.Invert(projUnjittered, out var invProjUnjittered));
+                gtaoPass.RecordCompute(cmd, pbrPass.DepthSrv, invProjUnjittered, radius: 1.35f, intensity: 1.0f, power: 1.55f, falloffRange: 2.8f, depthSigma: 0.006f);
+                contactShadowPass.RecordComputeScreenSpace(cmd, slot.Index, pbrPass.DepthSrv, view, projUnjittered, invProjUnjittered, sunDir, blueNoiseSrv: blueNoise.Srv, frameIndex: 0u);
+                atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
+                gtaoPass.AoFinal.Transition(cmd, ResourceStates.PixelShaderResource);
+                contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.PixelShaderResource);
+                pbrPass.Record(
+                    cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
+                    usedDepthPrepass: true, aoSrv: gtaoPass.AoSrv, contactShadowSrv: contactShadowPass.ContactShadowSrv);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
+                CopyTex2D(cmd, pbrPass.HdrColor, hdrOffReadback, hdrFootprint);
+                gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
+                contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+            }
+
+            // Pass B: 8 Halton-jittered frames with FULL Cut 7c pipeline.
+            taaPass.ResetHistory();
+            restirPass.ResetHistory();
+            var prevJitterNdc = Vector2.Zero;
+            ulong completedFrameId = 0;
+
+            for (uint frameIndex = 0; frameIndex < 8; frameIndex++)
+            {
+                var frameId = (ulong)(frameIndex + 1);
+                var slot = frameRing.BeginFrame();
+                if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < frameId)
+                {
+                    completedFrameId = frameRing.CompletedFrameId;
+                }
+                var jitterPx = TaaPass.GetJitterPixels((int)frameIndex);
+                var jitterNdc = TaaPass.JitterPixelsToNdc(jitterPx, ProofWidth, ProofHeight);
+                var projJittered = TaaPass.ApplyProjectionJitter(projUnjittered, jitterPx, ProofWidth, ProofHeight);
+                var viewProjJittered = view * projJittered;
+                Assert.True(Matrix4x4.Invert(projJittered, out var invProjJittered));
+
+                using var cmdPre = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+                var shadowSrv = shadowPass.Record(cmdPre, slot.Index, camPos, target, Vector3.UnitY, 55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, 45f, sunDir, sunColor, sunIntensity, iblIntensity, drawItems);
+                pbrPass.RecordDepthPrepass(cmdPre, slot.Index, viewProjJittered, drawItems, transitionForComputeRead: true);
+                var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjUnjittered, viewProjUnjittered, viewProjJittered, camPos, jitterNdc, prevJitterNdc);
+                cmdPre.Close();
+                device.DirectQueue.ExecuteCommandList(cmdPre);
+
+                var preToken = asyncCompute.SignalFromDirectQueue();
+                var computeToken = asyncCompute.SubmitAfterDirect(slot, bindless, preToken, computeCmd =>
+                {
+                    gtaoPass.RecordCompute(computeCmd, pbrPass.DepthSrv, invProjJittered, radius: 1.35f, intensity: 1.0f, power: 1.55f, falloffRange: 2.8f, depthSigma: 0.006f);
+                    contactShadowPass.RecordComputeScreenSpace(computeCmd, slot.Index, pbrPass.DepthSrv, view, projJittered, invProjJittered, sunDir, blueNoiseSrv: blueNoise.Srv, frameIndex: frameIndex);
+                    atmospherePass.RecordComputeIfDirty(computeCmd, slot.Index);
+                    volumetricPass.RecordAsyncCompute(
+                        computeCmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                        heightFog, clouds, emitters.ToArray(),
+                        sunDir, sunIntensity: sunIntensity, sunColor: sunColor,
+                        brickmapConfig: sponzaBrickCfg,
+                        shadowDataSrv: shadowSrv,
+                        frameIndex: frameIndex,
+                        timeSeconds: frameIndex * 0.04f);
+                });
+                asyncCompute.WaitOnDirectQueue(computeToken);
+
+                var vpls = BuildBrazierVpls(frameIndex);
+
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+                gtaoPass.AoFinal.Transition(cmd, ResourceStates.PixelShaderResource);
+                contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.PixelShaderResource);
+
+                pbrPass.Record(
+                    cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
+                    usedDepthPrepass: true, aoSrv: gtaoPass.AoSrv, contactShadowSrv: contactShadowPass.ContactShadowSrv,
+                    prevViewProj: viewProjUnjittered,
+                    viewProjJittered: viewProjJittered,
+                    jitterNdc: jitterNdc,
+                    prevJitterNdc: prevJitterNdc);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
+
+                // Shade all 64 dynamic brazier flame-voxel VPLs via unbiased pairwise-MIS ReSTIR DI.
+                restirPass.Record(cmd, slot.Index, camSrv, pbrPass, vpls, frameIndex, zNear: zNear, zFar: zFar);
+
+                // Resolve unified half-res per-pixel volumetrics (brazier fire + smoke + fog + sky).
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+
+                if (frameIndex == 7)
+                {
+                    CopyTex2D(cmd, pbrPass.HdrColor, hdrOnReadback, hdrFootprint);
+                }
+
+                taaPass.Record(
+                    cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
+                    pbrPass.DepthTarget, pbrPass.DepthSrv, pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                    frameIndex);
+
+                gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
+                contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
+
+                var rtv = device.GetCurrentRtv();
+                postPass.Record(cmd, taaPass.OutputHdr, taaPass.OutputSrv, rtv, exposure: 1.35f, bloomIntensity: 0.30f);
+                thingPass.StepCompileAndRecord(cmd, slot.Index, nowMs: (long)(frameId * 16), frameId: frameId, completedFrameId: completedFrameId, dstRtv: rtv, scale: 1.0f);
+
+                if (frameIndex == 7)
+                {
+                    device.RecordCopyHeadlessToReadback(cmd);
+                }
+
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+                prevJitterNdc = jitterNdc;
+            }
+
+            device.WaitForIdle();
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in Cut 7c Sponza proof, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+            var bgra = device.ReadHeadlessBgraPixels();
+            PngImageWriter.WriteBgra(outPath, (int)ProofWidth, (int)ProofHeight, bgra);
+            Assert.True(File.Exists(outPath));
+            AssertHudTextPresent(bgra, (int)ProofWidth, (int)ProofHeight);
+
+            var onPx = ReadRgba16f(hdrOnReadback, hdrFootprint, ProofWidth, ProofHeight);
+            var offPx = ReadRgba16f(hdrOffReadback, hdrFootprint, ProofWidth, ProofHeight);
+            double diffSum = 0.0;
+            for (var i = 0; i < onPx.Length; i++)
+            {
+                Assert.True(float.IsFinite(onPx[i].X) && float.IsFinite(onPx[i].Y) && float.IsFinite(onPx[i].Z), "Found non-finite HDR pixel.");
+                diffSum += MathF.Abs(Luma(onPx[i]) - Luma(offPx[i]));
+            }
+            var meanDelta = (float)(diffSum / onPx.Length);
+            Assert.True(meanDelta > 0.01f, $"Expected ReSTIR DI + brazier delta > 0.01, got {meanDelta:F4}");
         }
-
-        var drawItems = new[] { new PbrMeshPass.DrawItem(sponza, Matrix4x4.Identity) };
-        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, ProofWidth, ProofHeight, out var hdrSize);
-        using var hdrOnReadback = CreateReadback(device.Device, hdrSize);
-        using var hdrOffReadback = CreateReadback(device.Device, hdrSize);
-
-        // Pass A: 1 baseline frame with ReSTIR DI OFF to measure the warm brazier firelight delta.
+        finally
         {
-            var slot = frameRing.BeginFrame();
-            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            var shadowSrv = shadowPass.Record(cmd, slot.Index, camPos, target, Vector3.UnitY, 55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, 45f, sunDir, sunColor, 18f, 0.85f, drawItems);
-            pbrPass.RecordDepthPrepass(cmd, slot.Index, viewProjUnjittered, drawItems, transitionForComputeRead: true);
-            bindless.Bind(cmd);
-            cmd.SetComputeRootSignature(bindless.RootSignature);
-            Assert.True(Matrix4x4.Invert(projUnjittered, out var invProjUnjittered));
-            gtaoPass.RecordCompute(cmd, pbrPass.DepthSrv, invProjUnjittered, radius: 1.35f, intensity: 1.0f, power: 1.55f, falloffRange: 2.8f, depthSigma: 0.006f);
-            contactShadowPass.RecordComputeScreenSpace(cmd, slot.Index, pbrPass.DepthSrv, view, projUnjittered, invProjUnjittered, sunDir, blueNoiseSrv: blueNoise.Srv, frameIndex: 0u);
-            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
-            gtaoPass.AoFinal.Transition(cmd, ResourceStates.PixelShaderResource);
-            contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.PixelShaderResource);
-            pbrPass.Record(
-                cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
-                usedDepthPrepass: true, aoSrv: gtaoPass.AoSrv, contactShadowSrv: contactShadowPass.ContactShadowSrv);
-            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.35f, sunColor);
-            CopyTex2D(cmd, pbrPass.HdrColor, hdrOffReadback, hdrFootprint);
-            gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
-            contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
-            cmd.Close();
-            device.DirectQueue.ExecuteCommandList(cmd);
-            frameRing.EndFrame(device.DirectQueue);
-        }
-
-        // Pass B: 8 Halton-jittered frames with FULL Cut 7 pipeline.
-        taaPass.ResetHistory();
-        restirPass.ResetHistory();
-        var prevJitterNdc = Vector2.Zero;
-        ulong completedFrameId = 0;
-
-        for (uint frameIndex = 0; frameIndex < 8; frameIndex++)
-        {
-            var frameId = (ulong)(frameIndex + 1);
-            var slot = frameRing.BeginFrame();
-            if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < frameId)
+            if (File.Exists(brazierGlb))
             {
-                completedFrameId = frameRing.CompletedFrameId;
+                File.Delete(brazierGlb);
             }
-            var jitterPx = TaaPass.GetJitterPixels((int)frameIndex);
-            var jitterNdc = TaaPass.JitterPixelsToNdc(jitterPx, ProofWidth, ProofHeight);
-            var projJittered = TaaPass.ApplyProjectionJitter(projUnjittered, jitterPx, ProofWidth, ProofHeight);
-            var viewProjJittered = view * projJittered;
-            Assert.True(Matrix4x4.Invert(projJittered, out var invProjJittered));
-
-            using var cmdPre = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            var shadowSrv = shadowPass.Record(cmdPre, slot.Index, camPos, target, Vector3.UnitY, 55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, 45f, sunDir, sunColor, 18f, 0.85f, drawItems);
-            pbrPass.RecordDepthPrepass(cmdPre, slot.Index, viewProjJittered, drawItems, transitionForComputeRead: true);
-            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjUnjittered, viewProjUnjittered, viewProjJittered, camPos, jitterNdc, prevJitterNdc);
-            cmdPre.Close();
-            device.DirectQueue.ExecuteCommandList(cmdPre);
-
-            var preToken = asyncCompute.SignalFromDirectQueue();
-            var computeToken = asyncCompute.SubmitAfterDirect(slot, bindless, preToken, computeCmd =>
-            {
-                gtaoPass.RecordCompute(computeCmd, pbrPass.DepthSrv, invProjJittered, radius: 1.35f, intensity: 1.0f, power: 1.55f, falloffRange: 2.8f, depthSigma: 0.006f);
-                contactShadowPass.RecordComputeScreenSpace(computeCmd, slot.Index, pbrPass.DepthSrv, view, projJittered, invProjJittered, sunDir, blueNoiseSrv: blueNoise.Srv, frameIndex: frameIndex);
-                atmospherePass.RecordComputeIfDirty(computeCmd, slot.Index);
-                volumetricPass.RecordAsyncCompute(
-                    computeCmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
-                    heightFog, clouds, emitters.ToArray(),
-                    sunDir, sunIntensity: 18f, sunColor: sunColor,
-                    shadowDataSrv: shadowSrv,
-                    frameIndex: frameIndex,
-                    timeSeconds: frameIndex * 0.04f);
-            });
-            asyncCompute.WaitOnDirectQueue(computeToken);
-
-            var vpls = BuildBrazierVpls(frameIndex);
-
-            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            gtaoPass.AoFinal.Transition(cmd, ResourceStates.PixelShaderResource);
-            contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.PixelShaderResource);
-
-            pbrPass.Record(
-                cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
-                usedDepthPrepass: true, aoSrv: gtaoPass.AoSrv, contactShadowSrv: contactShadowPass.ContactShadowSrv,
-                prevViewProj: viewProjUnjittered,
-                viewProjJittered: viewProjJittered,
-                jitterNdc: jitterNdc,
-                prevJitterNdc: prevJitterNdc);
-            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.35f, sunColor);
-
-            // Shade all 64 dynamic brazier flame-voxel VPLs via unbiased pairwise-MIS ReSTIR DI.
-            restirPass.Record(cmd, slot.Index, camSrv, pbrPass, vpls, frameIndex, zNear: zNear, zFar: zFar);
-
-            // Resolve unified half-res per-pixel volumetrics (brazier fire + smoke + fog + sky).
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
-
-            if (frameIndex == 7)
-            {
-                CopyTex2D(cmd, pbrPass.HdrColor, hdrOnReadback, hdrFootprint);
-            }
-
-            taaPass.Record(
-                cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
-                pbrPass.DepthTarget, pbrPass.DepthSrv, pbrPass.VelocityTarget, pbrPass.VelocitySrv,
-                frameIndex);
-
-            gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
-            contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
-
-            var rtv = device.GetCurrentRtv();
-            postPass.Record(cmd, taaPass.OutputHdr, taaPass.OutputSrv, rtv, exposure: 1.25f, bloomIntensity: 0.28f);
-            thingPass.StepCompileAndRecord(cmd, slot.Index, nowMs: (long)(frameId * 16), frameId: frameId, completedFrameId: completedFrameId, dstRtv: rtv, scale: 1.0f);
-
-            if (frameIndex == 7)
-            {
-                device.RecordCopyHeadlessToReadback(cmd);
-            }
-
-            cmd.Close();
-            device.DirectQueue.ExecuteCommandList(cmd);
-            frameRing.EndFrame(device.DirectQueue);
-            prevJitterNdc = jitterNdc;
         }
-
-        device.WaitForIdle();
-        var errors = device.DrainValidationErrors();
-        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in Cut 7 Sponza proof, got {errors.Count}:\n{string.Join("\n", errors)}");
-
-        Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
-        var bgra = device.ReadHeadlessBgraPixels();
-        PngImageWriter.WriteBgra(outPath, (int)ProofWidth, (int)ProofHeight, bgra);
-        Assert.True(File.Exists(outPath));
-        AssertHudTextPresent(bgra, (int)ProofWidth, (int)ProofHeight);
-
-        var onPx = ReadRgba16f(hdrOnReadback, hdrFootprint, ProofWidth, ProofHeight);
-        var offPx = ReadRgba16f(hdrOffReadback, hdrFootprint, ProofWidth, ProofHeight);
-        double diffSum = 0.0;
-        for (var i = 0; i < onPx.Length; i++)
-        {
-            Assert.True(float.IsFinite(onPx[i].X) && float.IsFinite(onPx[i].Y) && float.IsFinite(onPx[i].Z), "Found non-finite HDR pixel.");
-            diffSum += MathF.Abs(Luma(onPx[i]) - Luma(offPx[i]));
-        }
-        var meanDelta = (float)(diffSum / onPx.Length);
-        Assert.True(meanDelta > 0.01f, $"Expected ReSTIR DI + brazier delta > 0.01, got {meanDelta:F4}");
     }
 
     [Fact]
@@ -577,8 +636,8 @@ public sealed class Cut7RestirAndSssTests
         Assert.True(File.Exists(fontPath), $"No font found at {fontPath}");
         Assert.True(File.Exists(irrPath) && File.Exists(pmremPath), $"IBL DDS files not found at {irrPath} / {pmremPath}");
 
-        var outPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut7b", "fireball_c7b.png");
-        var tempGlb = Path.Combine(Path.GetTempPath(), $"fensalir-cut7b-ground-{Guid.NewGuid():N}.glb");
+        var outPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut7c", "fireball_c7c.png");
+        var tempGlb = Path.Combine(Path.GetTempPath(), $"fensalir-cut7c-ground-{Guid.NewGuid():N}.glb");
 
         try
         {
@@ -619,14 +678,14 @@ public sealed class Cut7RestirAndSssTests
             ConfigureHud(
                 thingPass,
                 "fensalir.cut7b",
-                "FENSALIR v2 // CUT 7b HERO FIREBALL",
-                "VERBATIM RtD TRI3D + SOOT + BLACKBODY");
+                "FENSALIR v2 // CUT 7c HERO FIREBALL",
+                "SMOOTH-SDF RADIUS-SCALED RtD DISPLACEMENT");
 
             var camPos = new Vector3(0.0f, 3.8f, 14.5f);
             var target = new Vector3(0.0f, 5.0f, 0.0f);
             var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
             const float zNear = 0.2f;
-            const float zFar = 180.0f;
+            const float zFar = 700.0f;
             var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(50f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, zFar);
             var viewProjUnjittered = view * projUnjittered;
             Assert.True(Matrix4x4.Invert(viewProjUnjittered, out var invViewProjUnjittered));
@@ -637,7 +696,8 @@ public sealed class Cut7RestirAndSssTests
             var clouds = CloudParamsGpu.Cumulus(cover: 0.58f, lowCover: 0.65f, highCover: 0.30f, elapsedTime: 6.5f);
 
             // Hero 3.5m fireball + rising velvety dark charcoal smoke skirt and dust collar.
-            var brickCfg = new VolumetricBrickmapConfig(new Vector3(-16f, -1f, -16f), 1.0f);
+            // 1.5m brick size keeps the entire expanded (1.35r + 0.15m) plume well under BRICK_MAX_COUNT = 512.
+            var brickCfg = new VolumetricBrickmapConfig(new Vector3(-24f, -2f, -24f), 1.5f);
             var emitters = new[]
             {
                 // Primary blazing 3.5m fireball core
@@ -818,11 +878,11 @@ public sealed class Cut7RestirAndSssTests
             Assert.True(coreAvg.X > coreAvg.Z * 1.5f, $"Expected warm fireball core (R > B * 1.5), got R={coreAvg.X:F3}, G={coreAvg.Y:F3}, B={coreAvg.Z:F3}");
             Assert.True(coreLuma > 0.5f, $"Expected bright fireball core luma > 0.5, got {coreLuma:F3}");
 
-            // Confirm dark soot skirt contrast around the upper/side plume (darker than the blazing core).
+            // Confirm dark soot skirt contrast strictly inside the fireball's soot skirt (not open sky corners).
             var minSootLuma = float.MaxValue;
-            for (var y = 170; y < 440; y += 8)
+            for (var y = 220; y < 400; y += 8)
             {
-                for (var x = 440; x < 840; x += 8)
+                for (var x = 490; x < 790; x += 8)
                 {
                     var l = Luma(px[y * (int)ProofWidth + x]);
                     if (l < minSootLuma) minSootLuma = l;
@@ -1016,6 +1076,209 @@ public sealed class Cut7RestirAndSssTests
         return new Vector4((float)(r * inv), (float)(g * inv), (float)(b * inv), 1f);
     }
 
+    private static void WriteBrazierBasketGlb(string path)
+    {
+        var model = ModelRoot.CreateModel();
+
+        var ironMat = model.CreateMaterial("WroughtIron");
+        ironMat.InitializePBRMetallicRoughness();
+        var ironBaseColor = ironMat.FindChannel("BaseColor")!.Value;
+        ironBaseColor.Color = new Vector4(0.09f, 0.085f, 0.08f, 1.0f);
+        var ironMr = ironMat.FindChannel("MetallicRoughness")!.Value;
+        ironMr.Parameters[0].Value = 0.85f;
+        ironMr.Parameters[1].Value = 0.48f;
+
+        var logMat = model.CreateMaterial("CharredLog");
+        logMat.InitializePBRMetallicRoughness();
+        var logBaseColor = logMat.FindChannel("BaseColor")!.Value;
+        logBaseColor.Color = new Vector4(0.07f, 0.048f, 0.032f, 1.0f);
+        var logMr = logMat.FindChannel("MetallicRoughness")!.Value;
+        logMr.Parameters[0].Value = 0.0f;
+        logMr.Parameters[1].Value = 0.94f;
+
+        var ironPos = new List<Vector3>();
+        var ironNrm = new List<Vector3>();
+        var ironUv = new List<Vector2>();
+        var ironIdx = new List<uint>();
+
+        var logPos = new List<Vector3>();
+        var logNrm = new List<Vector3>();
+        var logUv = new List<Vector2>();
+        var logIdx = new List<uint>();
+
+        static void AddTubeSegment(
+            List<Vector3> pos, List<Vector3> nrm, List<Vector2> uv, List<uint> idx,
+            Vector3 p0, Vector3 p1, float r0, float r1, int sides, bool capEnds = true)
+        {
+            var axis = p1 - p0;
+            var len = axis.Length();
+            if (len < 1e-5f) return;
+            var up = axis / len;
+            var refVec = MathF.Abs(up.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+            var right = Vector3.Normalize(Vector3.Cross(refVec, up));
+            var fwd = Vector3.Cross(up, right);
+
+            var baseIdx = (uint)pos.Count;
+            for (var s = 0; s <= sides; s++)
+            {
+                var u = (float)s / sides;
+                var ang = u * MathF.Tau;
+                var radial = right * MathF.Cos(ang) + fwd * MathF.Sin(ang);
+                pos.Add(p0 + radial * r0);
+                nrm.Add(radial);
+                uv.Add(new Vector2(u, 0f));
+
+                pos.Add(p1 + radial * r1);
+                nrm.Add(radial);
+                uv.Add(new Vector2(u, 1f));
+            }
+            for (var s = 0; s < sides; s++)
+            {
+                var i0 = baseIdx + (uint)(s * 2);
+                idx.Add(i0); idx.Add(i0 + 2); idx.Add(i0 + 1);
+                idx.Add(i0 + 1); idx.Add(i0 + 2); idx.Add(i0 + 3);
+            }
+            if (capEnds)
+            {
+                var c0 = (uint)pos.Count;
+                pos.Add(p0); nrm.Add(-up); uv.Add(new Vector2(0.5f, 0.5f));
+                for (var s = 0; s < sides; s++)
+                {
+                    var ang0 = (float)s / sides * MathF.Tau;
+                    var ang1 = (float)(s + 1) / sides * MathF.Tau;
+                    var v0 = (uint)pos.Count;
+                    pos.Add(p0 + (right * MathF.Cos(ang0) + fwd * MathF.Sin(ang0)) * r0); nrm.Add(-up); uv.Add(Vector2.Zero);
+                    pos.Add(p0 + (right * MathF.Cos(ang1) + fwd * MathF.Sin(ang1)) * r0); nrm.Add(-up); uv.Add(Vector2.UnitX);
+                    idx.Add(c0); idx.Add(v0); idx.Add(v0 + 1);
+                }
+                var c1 = (uint)pos.Count;
+                pos.Add(p1); nrm.Add(up); uv.Add(new Vector2(0.5f, 0.5f));
+                for (var s = 0; s < sides; s++)
+                {
+                    var ang0 = (float)s / sides * MathF.Tau;
+                    var ang1 = (float)(s + 1) / sides * MathF.Tau;
+                    var v0 = (uint)pos.Count;
+                    pos.Add(p1 + (right * MathF.Cos(ang0) + fwd * MathF.Sin(ang0)) * r1); nrm.Add(up); uv.Add(Vector2.Zero);
+                    pos.Add(p1 + (right * MathF.Cos(ang1) + fwd * MathF.Sin(ang1)) * r1); nrm.Add(up); uv.Add(Vector2.UnitX);
+                    idx.Add(c1); idx.Add(v0 + 1); idx.Add(v0);
+                }
+            }
+        }
+
+        static void AddTorusRing(
+            List<Vector3> pos, List<Vector3> nrm, List<Vector2> uv, List<uint> idx,
+            float y, float majorR, float tubeR, int majorSegs, int tubeSegs)
+        {
+            var baseIdx = (uint)pos.Count;
+            for (var i = 0; i <= majorSegs; i++)
+            {
+                var u = (float)i / majorSegs;
+                var theta = u * MathF.Tau;
+                var cosT = MathF.Cos(theta);
+                var sinT = MathF.Sin(theta);
+                var center = new Vector3(cosT * majorR, y, sinT * majorR);
+                var radDir = new Vector3(cosT, 0f, sinT);
+                for (var j = 0; j <= tubeSegs; j++)
+                {
+                    var v = (float)j / tubeSegs;
+                    var phi = v * MathF.Tau;
+                    var n = radDir * MathF.Cos(phi) + Vector3.UnitY * MathF.Sin(phi);
+                    pos.Add(center + n * tubeR);
+                    nrm.Add(n);
+                    uv.Add(new Vector2(u, v));
+                }
+            }
+            var stride = (uint)(tubeSegs + 1);
+            for (var i = 0; i < majorSegs; i++)
+            {
+                for (var j = 0; j < tubeSegs; j++)
+                {
+                    var a = baseIdx + (uint)i * stride + (uint)j;
+                    var b = a + stride;
+                    idx.Add(a); idx.Add(b); idx.Add(a + 1);
+                    idx.Add(a + 1); idx.Add(b); idx.Add(b + 1);
+                }
+            }
+        }
+
+        // Lower & upper iron basket rings + waist collar ring.
+        AddTorusRing(ironPos, ironNrm, ironUv, ironIdx, y: 0.34f, majorR: 0.16f, tubeR: 0.015f, majorSegs: 24, tubeSegs: 8);
+        AddTorusRing(ironPos, ironNrm, ironUv, ironIdx, y: 0.52f, majorR: 0.23f, tubeR: 0.018f, majorSegs: 28, tubeSegs: 8);
+        AddTorusRing(ironPos, ironNrm, ironUv, ironIdx, y: 0.96f, majorR: 0.37f, tubeR: 0.020f, majorSegs: 32, tubeSegs: 8);
+
+        // Bottom grate cross-bars supporting the charred logs.
+        for (var g = 0; g < 3; g++)
+        {
+            var ang = g * (MathF.PI / 3f);
+            var dir = new Vector3(MathF.Cos(ang), 0f, MathF.Sin(ang));
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, -dir * 0.22f + new Vector3(0f, 0.52f, 0f), dir * 0.22f + new Vector3(0f, 0.52f, 0f), 0.012f, 0.012f, 6);
+        }
+
+        // 3 splayed wrought-iron legs with subtle outward curve and foot pads.
+        for (var l = 0; l < 3; l++)
+        {
+            var ang = l * (MathF.Tau / 3f);
+            var dir = new Vector3(MathF.Cos(ang), 0f, MathF.Sin(ang));
+            var pFoot = dir * 0.33f + new Vector3(0f, 0.01f, 0f);
+            var pKnee = dir * 0.21f + new Vector3(0f, 0.19f, 0f);
+            var pWaist = dir * 0.16f + new Vector3(0f, 0.34f, 0f);
+            var pBowl = dir * 0.23f + new Vector3(0f, 0.52f, 0f);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, pFoot, pKnee, 0.022f, 0.020f, 8);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, pKnee, pWaist, 0.020f, 0.020f, 8);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, pWaist, pBowl, 0.020f, 0.019f, 8);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, dir * 0.33f, dir * 0.33f + new Vector3(0f, 0.025f, 0f), 0.036f, 0.030f, 8);
+        }
+
+        // 12 curved vertical iron ribs flaring outward from the lower ring to the upper rim + curled finial tips.
+        for (var r = 0; r < 12; r++)
+        {
+            var ang = r * (MathF.Tau / 12f);
+            var dir = new Vector3(MathF.Cos(ang), 0f, MathF.Sin(ang));
+            var p0 = dir * 0.22f + new Vector3(0f, 0.50f, 0f);
+            var p1 = dir * 0.27f + new Vector3(0f, 0.65f, 0f);
+            var p2 = dir * 0.33f + new Vector3(0f, 0.82f, 0f);
+            var p3 = dir * 0.38f + new Vector3(0f, 0.98f, 0f);
+            var pTip = dir * 0.43f + new Vector3(0f, 1.03f, 0f);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p0, p1, 0.013f, 0.013f, 6, capEnds: false);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p1, p2, 0.013f, 0.012f, 6, capEnds: false);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p2, p3, 0.012f, 0.011f, 6, capEnds: false);
+            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p3, pTip, 0.011f, 0.008f, 6, capEnds: true);
+        }
+
+        // 3 dark charred logs sitting crossed inside the iron basket.
+        AddTubeSegment(logPos, logNrm, logUv, logIdx, new Vector3(-0.18f, 0.56f, -0.10f), new Vector3(0.20f, 0.86f, 0.08f), 0.055f, 0.044f, 9);
+        AddTubeSegment(logPos, logNrm, logUv, logIdx, new Vector3(0.16f, 0.56f, -0.14f), new Vector3(-0.14f, 0.88f, 0.16f), 0.052f, 0.040f, 9);
+        AddTubeSegment(logPos, logNrm, logUv, logIdx, new Vector3(-0.04f, 0.57f, 0.19f), new Vector3(0.06f, 0.91f, -0.18f), 0.048f, 0.036f, 9);
+
+        var mesh = model.CreateMesh("BrazierBasket");
+
+        void AddPrimitive(List<Vector3> p, List<Vector3> n, List<Vector2> u, List<uint> i, Material mat)
+        {
+            var prim = mesh.CreatePrimitive();
+            prim.Material = mat;
+            var posAcc = model.CreateAccessor();
+            posAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(p)).ToArray()), 0, p.Count, new AttributeFormat(DimensionType.VEC3, EncodingType.FLOAT, false));
+            prim.SetVertexAccessor("POSITION", posAcc);
+            var nrmAcc = model.CreateAccessor();
+            nrmAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(n)).ToArray()), 0, n.Count, new AttributeFormat(DimensionType.VEC3, EncodingType.FLOAT, false));
+            prim.SetVertexAccessor("NORMAL", nrmAcc);
+            var uvAcc = model.CreateAccessor();
+            uvAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(u)).ToArray()), 0, u.Count, new AttributeFormat(DimensionType.VEC2, EncodingType.FLOAT, false));
+            prim.SetVertexAccessor("TEXCOORD_0", uvAcc);
+            var idxAcc = model.CreateAccessor();
+            idxAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(i)).ToArray()), 0, i.Count, new AttributeFormat(DimensionType.SCALAR, EncodingType.UNSIGNED_INT, false));
+            prim.SetIndexAccessor(idxAcc);
+        }
+
+        AddPrimitive(ironPos, ironNrm, ironUv, ironIdx, ironMat);
+        AddPrimitive(logPos, logNrm, logUv, logIdx, logMat);
+
+        var scene = model.UseScene("Default");
+        var node = scene.CreateNode("Brazier");
+        node.Mesh = mesh;
+        model.SaveGLB(path);
+    }
+
     private static void WriteGroundPlaneGlb(string path)
     {
         var model = ModelRoot.CreateModel();
@@ -1029,10 +1292,10 @@ public sealed class Cut7RestirAndSssTests
 
         var positions = new[]
         {
-            new Vector3(-120f, 0f, -120f),
-            new Vector3( 120f, 0f, -120f),
-            new Vector3( 120f, 0f,  120f),
-            new Vector3(-120f, 0f,  120f),
+            new Vector3(-600f, 0f, -600f),
+            new Vector3( 600f, 0f, -600f),
+            new Vector3( 600f, 0f,  600f),
+            new Vector3(-600f, 0f,  600f),
         };
         var normals = new[] { Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY };
         var uvs = new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(1, 1), new Vector2(0, 1) };

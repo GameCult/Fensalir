@@ -17,44 +17,6 @@ ConstantBuffer<InjectRootConstants> gRoot : register(b0);
 groupshared uint gHasOverlap;
 groupshared uint gBrickIdx;
 
-float Hash31(float3 p)
-{
-    p = frac(p * 0.1031f);
-    p += dot(p, p.yzx + 33.33f);
-    return frac((p.x + p.y) * p.z);
-}
-
-float ValueNoise3D(float3 p)
-{
-    float3 i = floor(p);
-    float3 f = frac(p);
-    float3 u = f * f * (3.0f - 2.0f * f);
-
-    float n000 = Hash31(i + float3(0, 0, 0));
-    float n100 = Hash31(i + float3(1, 0, 0));
-    float n010 = Hash31(i + float3(0, 1, 0));
-    float n110 = Hash31(i + float3(1, 1, 0));
-    float n001 = Hash31(i + float3(0, 0, 1));
-    float n101 = Hash31(i + float3(1, 0, 1));
-    float n011 = Hash31(i + float3(0, 1, 1));
-    float n111 = Hash31(i + float3(1, 1, 1));
-
-    float nx00 = lerp(n000, n100, u.x);
-    float nx10 = lerp(n010, n110, u.x);
-    float nx01 = lerp(n001, n101, u.x);
-    float nx11 = lerp(n011, n111, u.x);
-    return lerp(lerp(nx00, nx10, u.y), lerp(nx01, nx11, u.y), u.z);
-}
-
-float Turbulence(float3 p, float time)
-{
-    float3 q = p * 0.85f + float3(0.0f, -time * 0.7f, time * 0.2f);
-    float n = ValueNoise3D(q) * 0.55f
-        + ValueNoise3D(q * 2.13f + 7.1f) * 0.30f
-        + ValueNoise3D(q * 4.27f + 13.7f) * 0.15f;
-    return n;
-}
-
 float ClosestPointOnSegmentT(float3 p, float3 a, float3 b)
 {
     float3 ab = b - a;
@@ -78,7 +40,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);
     float r0 = lerp(e.RadiusA, e.RadiusB, tCenter);
-    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 + 0.15f)
+    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * 1.35f + 0.15f)
     {
         return true;
     }
@@ -88,7 +50,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     float tBox = ClosestPointOnSegmentT(boxPt, e.PosA, e.PosB);
     float3 p1 = lerp(e.PosA, e.PosB, tBox);
     float r1 = lerp(e.RadiusA, e.RadiusB, tBox);
-    return DistanceToAabb(p1, boxMin, boxMax) <= r1 + 0.15f;
+    return DistanceToAabb(p1, boxMin, boxMax) <= r1 * 1.35f + 0.15f;
 }
 
 [numthreads(4, 4, 4)]
@@ -168,14 +130,14 @@ void InjectEmitters(
     float3 brickLocal = (float3(gtId) - 0.5f) / 6.0f;
     float3 worldPos = params.BrickOrigin + (float3(groupId) + brickLocal) * brickSize;
 
-    float totalDensity = 0.0f;
+    // Smooth noise-free capsule SDF accumulation (single-pass RtD displacement runs at march time).
+    float wSum = 0.0f;
+    float weightedDensity = 0.0f;
     float weightedTemp = 0.0f;
-    float weightedPhaseG = 0.0f;
+    float weightedRadius = 0.0f;
     float weightedBoost = 0.0f;
     float3 weightedColor = 0.0f;
-    float weightedOmega = 0.0f;
-
-    float turb = Turbulence(worldPos, params.TimeSeconds);
+    float minDistNorm = 1.5f;
 
     for (uint i = 0u; i < gRoot.EmitterCount; i++)
     {
@@ -184,61 +146,38 @@ void InjectEmitters(
         float3 segPt = lerp(e.PosA, e.PosB, t);
         float radius = max(lerp(e.RadiusA, e.RadiusB, t), 0.05f);
         float dist = length(worldPos - segPt);
-        if (dist >= radius)
+        float distNorm = dist / radius;
+        if (distNorm >= 1.5f)
         {
             continue;
         }
 
-        float norm = dist / radius;
-        float falloff = saturate(1.0f - norm * norm);
-        falloff = falloff * falloff;
+        minDistNorm = min(minDistNorm, distNorm);
 
-        // Type-specific noise shaping.
-        float shape = 1.0f;
-        float omega0 = 0.85f;
-        if (e.TypeAndFlags == 0u) // Smoke
+        float coreDensity = max(e.Density, 0.0f);
+        if (e.TypeAndFlags == 2u) // RetroPlume taper along capsule
         {
-            shape = lerp(0.55f, 1.35f, turb);
-            omega0 = 0.72f;
-        }
-        else if (e.TypeAndFlags == 1u) // Fireball
-        {
-            shape = lerp(0.65f, 1.45f, turb);
-            omega0 = 0.45f;
-        }
-        else if (e.TypeAndFlags == 2u) // RetroPlume
-        {
-            shape = lerp(0.75f, 1.30f, turb) * (1.0f - 0.35f * t);
-            omega0 = 0.65f;
-        }
-        else if (e.TypeAndFlags == 3u) // PlasmaBurst
-        {
-            shape = lerp(0.8f, 1.25f, turb);
-            omega0 = 0.55f;
-        }
-        else if (e.TypeAndFlags == 4u) // ThermalPool
-        {
-            shape = lerp(0.6f, 1.2f, turb);
-            omega0 = 0.50f;
-        }
-        else // Dust
-        {
-            shape = lerp(0.5f, 1.3f, turb);
-            omega0 = 0.82f;
+            coreDensity *= (1.0f - 0.25f * t);
         }
 
-        float d = max(e.Density, 0.0f) * falloff * shape;
-        if (d <= 1e-5f)
+        if (coreDensity <= 1e-5f)
         {
             continue;
         }
 
-        totalDensity += d;
-        weightedTemp += e.TempK * d;
-        weightedPhaseG += e.PhaseG * d;
-        weightedBoost += e.EmissiveBoost * d;
-        weightedColor += e.Tint * d;
-        weightedOmega += omega0 * d;
+        float prox = saturate(1.5f - distNorm);
+        float w = coreDensity * prox * prox;
+        if (w <= 1e-5f)
+        {
+            continue;
+        }
+
+        wSum += w;
+        weightedDensity += coreDensity * w;
+        weightedTemp += e.TempK * w;
+        weightedRadius += radius * w;
+        weightedBoost += e.EmissiveBoost * w;
+        weightedColor += e.Tint * w;
     }
 
     uint3 atlasOrigin = uint3(
@@ -250,21 +189,21 @@ void InjectEmitters(
     RWTexture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensityUav];
     RWTexture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorUav];
 
-    if (totalDensity > 1e-5f)
+    if (wSum > 1e-5f)
     {
-        float invD = 1.0f / totalDensity;
+        float invW = 1.0f / wSum;
         densityAtlas[dst] = float4(
-            totalDensity,
-            weightedTemp * invD,
-            weightedPhaseG * invD,
-            weightedBoost * invD);
+            weightedDensity * invW,
+            weightedTemp * invW,
+            weightedRadius * invW,
+            min(1.5f, minDistNorm));
         colorAtlas[dst] = float4(
-            saturate(weightedColor * invD),
-            saturate(weightedOmega * invD));
+            saturate(weightedColor * invW),
+            saturate((weightedBoost * invW) / 12.0f));
     }
     else
     {
-        densityAtlas[dst] = float4(0.0f, 0.0f, 0.45f, 0.0f);
-        colorAtlas[dst] = float4(0.5f, 0.5f, 0.5f, 0.8f);
+        densityAtlas[dst] = float4(0.0f, 0.0f, 0.45f, 1.5f);
+        colorAtlas[dst] = float4(0.5f, 0.5f, 0.5f, 0.0f);
     }
 }

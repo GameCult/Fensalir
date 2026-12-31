@@ -134,19 +134,42 @@ void AccumulateNearStep(
     inout float3 L_near,
     inout float3 T_near)
 {
-    float sunVis = 1.0f;
-    if (hasShadow && includeFog)
+    MediumSample m;
+    m.SigmaS = 0.0f;
+    m.SigmaT = 0.0f;
+    m.InScatter = 0.0f;
+    m.Emission = 0.0f;
+
+    if (includeBrickmap && !includeFog)
     {
-        sunVis = SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx);
+        // Fast brickmap-only path: pure emissive flames (bS == 0) skip BOTH SamplePssmShadow and SampleBrickShadow.
+        // Shadowed smoke/dust (bS > 0) keeps its sky ambient fill intact (sunVis multiplies sunL only).
+        float3 bS, bT, bE;
+        float bG;
+        SampleBrickmapMedium(worldPos, rayDir, params, coneWidth, bS, bT, bE, bG);
+        if (any(bT > 0.0f) || any(bE > 0.0f))
+        {
+            m.SigmaS = bS;
+            m.SigmaT = bT;
+            m.Emission = bE;
+            if (any(bS > 0.0f))
+            {
+                float3 sunDir = normalize(params.SunDir);
+                float pssmVis = hasShadow ? SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx) : 1.0f;
+                float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * pssmVis;
+                float phase = HenyeyGreensteinPhase(dot(rayDir, sunDir), bG);
+                float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
+                float3 ambient = float3(0.18f, 0.21f, 0.26f);
+                m.InScatter = bS * (sunL * phase + ambient);
+            }
+        }
     }
-
-    MediumSample m = EvaluateUnifiedMedium(worldPos, rayDir, includeBrickmap, false, includeFog, false, params, sunVis, coneWidth);
-
-    // Pure emissive wood flames (bS == 0, includeFog == false) skip PSSM shadow fetches entirely.
-    if (hasShadow && !includeFog && any(m.SigmaS > 0.0f))
+    else
     {
-        float brickVis = SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx);
-        m.InScatter *= brickVis;
+        float sunVis = (hasShadow && includeFog)
+            ? SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx)
+            : 1.0f;
+        m = EvaluateUnifiedMedium(worldPos, rayDir, includeBrickmap, false, includeFog, false, params, sunVis, coneWidth);
     }
 
     if (any(m.SigmaT > 0.0f) || any(m.Emission > 0.0f))
@@ -381,6 +404,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
                 float dFogPrev = dBrickEnter;
                 float fogStride = max((dBrickExit - dBrickEnter) / 6.0f, 1.5f);
+                bool wasOccupied = false;
 
                 float dCur = dBrickEnter;
                 for (uint i = 0u; i < 192u && dCur < dBrickExit; i++)
@@ -393,6 +417,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
                     if (!occupied)
                     {
+                        wasOccupied = false;
                         float dJump = min(AdvanceToNextBrickCell(cam.CameraPos, rayDir, dCur, cellOrigin, cellBrickSize), dBrickExit);
                         if (hasFog && (dJump - dFogPrev) >= fogStride)
                         {
@@ -414,8 +439,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         continue;
                     }
 
-                    // Flush any accumulated foreground fog strictly BEFORE integrating the occupied brick.
-                    if (hasFog && dCur > dFogPrev + 1e-3f)
+                    // Flush foreground fog only on entry into an occupied span, or once fogStride has elapsed.
+                    if (hasFog && (!wasOccupied ? (dCur > dFogPrev + 1e-3f) : ((dCur - dFogPrev) >= fogStride)))
                     {
                         float fogDs = dCur - dFogPrev;
                         float dFogMid = dFogPrev + jitter * fogDs;
@@ -432,6 +457,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         }
                     }
 
+                    wasOccupied = true;
                     float ds = (hitCascade == 0u) ? l0Step : ((hitCascade == 1u) ? l1Step : l2Step);
                     float dNext = min(dCur + ds, dBrickExit);
                     float stepLen = max(dNext - dCur, 1e-4f);

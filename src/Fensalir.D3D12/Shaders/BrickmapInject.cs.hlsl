@@ -51,11 +51,13 @@ float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)
 
 bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
 {
+    float radiusMul = (e.TypeAndFlags == 6u) ? 1.55f : 1.5f;
+    float radiusPad = (e.TypeAndFlags == 6u) ? 0.22f : 0.20f;
     float3 center = (boxMin + boxMax) * 0.5f;
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);
     float r0 = lerp(e.RadiusA, e.RadiusB, tCenter);
-    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * 1.5f + 0.20f)
+    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * radiusMul + radiusPad)
     {
         return true;
     }
@@ -65,7 +67,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     float tBox = ClosestPointOnSegmentT(boxPt, e.PosA, e.PosB);
     float3 p1 = lerp(e.PosA, e.PosB, tBox);
     float r1 = lerp(e.RadiusA, e.RadiusB, tBox);
-    return DistanceToAabb(p1, boxMin, boxMax) <= r1 * 1.5f + 0.20f;
+    return DistanceToAabb(p1, boxMin, boxMax) <= r1 * radiusMul + radiusPad;
 }
 
 void EvaluateSmoothEmitterAt(

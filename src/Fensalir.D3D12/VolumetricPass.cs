@@ -442,7 +442,7 @@ public sealed unsafe class VolumetricPass : IDisposable
                 continue;
             }
             var maxR = MathF.Max(e.RadiusA, e.RadiusB);
-            var pad = MathF.Max(maxR * 2.2f, 0.6f);
+            var pad = MathF.Max(maxR * 2.2f, 0.64f);
             var eMin = Vector3.Min(e.PosA, e.PosB) - new Vector3(pad);
             var eMax = Vector3.Max(e.PosA, e.PosB) + new Vector3(pad);
             activeMin = Vector3.Min(activeMin, eMin);

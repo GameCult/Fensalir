@@ -73,30 +73,45 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float viewZ = isSky ? 50000.0f : max(ReconstructViewZ(ndc, rawDepth, cam, camFwd), params.ZNear);
 
         float2 halfCoord = (float2(dtid.xy) + 0.5f) / float(params.MarchScale) - 0.5f;
-        int2 baseCoord = int2(round(halfCoord));
+        int2 minCoord = int2(floor(halfCoord));
+        float2 fracCoord = saturate(halfCoord - float2(minCoord));
         int2 maxHalf = int2(max(params.MarchWidth, 1u) - 1u, max(params.MarchHeight, 1u) - 1u);
+
+        int2 nearestTap = clamp(int2(round(halfCoord)), int2(0, 0), maxHalf);
+        float4 centerSample = marchTex.Load(int3(nearestTap, 0));
+        float centerLum = dot(max(centerSample.rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+        float centerLogLum = log2(1.0f + centerLum);
 
         float4 accum = 0.0f;
         float totalW = 0.0f;
         float depthSigma = max(viewZ * 0.04f, 0.35f);
 
+        // Sharp 2x2 depth + log-luminance bilateral upsample:
+        // preserves crisp curling fire edges and thin geometry silhouettes with 4 taps instead of 9.
         [unroll]
-        for (int dy = -1; dy <= 1; dy++)
+        for (int dy = 0; dy <= 1; dy++)
         {
             [unroll]
-            for (int dx = -1; dx <= 1; dx++)
+            for (int dx = 0; dx <= 1; dx++)
             {
-                int2 tap = clamp(baseCoord + int2(dx, dy), int2(0, 0), maxHalf);
+                int2 tap = clamp(minCoord + int2(dx, dy), int2(0, 0), maxHalf);
                 float halfZ = marchDepthTex.Load(int3(tap, 0));
                 bool halfIsSky = halfZ >= 49000.0f;
+                float4 tapSample = marchTex.Load(int3(tap, 0));
+                float tapLum = dot(max(tapSample.rgb, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+                float dLogLum = abs(log2(1.0f + tapLum) - centerLogLum);
 
-                float2 dPos = float2(tap) - halfCoord;
-                float wSpatial = exp(-dot(dPos, dPos) * 1.1f);
+                float wX = (dx == 0) ? (1.0f - fracCoord.x) : fracCoord.x;
+                float wY = (dy == 0) ? (1.0f - fracCoord.y) : fracCoord.y;
+                float wSpatial = max(wX * wY, 0.02f);
                 float wDepth = exp(-abs(viewZ - halfZ) / depthSigma);
                 float wSky = (isSky == halfIsSky) ? 1.0f : 0.001f;
-                float w = max(wSpatial * wDepth * wSky, 1e-6f);
+                // Only engage luminance edge-stopping when high-emissive media (fire) is nearby.
+                float lumActive = max(centerLum, tapLum) > 0.25f ? 1.0f : 0.0f;
+                float wLum = lerp(1.0f, exp(-dLogLum * dLogLum * 0.85f), lumActive);
+                float w = max(wSpatial * wDepth * wSky * wLum, 1e-6f);
 
-                accum += marchTex.Load(int3(tap, 0)) * w;
+                accum += tapSample * w;
                 totalW += w;
             }
         }

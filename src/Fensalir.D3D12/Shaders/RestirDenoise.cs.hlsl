@@ -285,18 +285,26 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
                 float2 prevMom = momSum * invWSum;
 
                 float motionPx = length(velocity * size);
-                float kClamp = (motionPx > 1.5f) ? 1.5f : 2.5f;
+                float kClamp = lerp(3.0f, 2.0f, saturate(motionPx / 6.0f));
                 float3 clampMin = max(muRgb - kClamp * sigmaRgb, float3(0.0f, 0.0f, 0.0f));
                 float3 clampMax = muRgb + kClamp * sigmaRgb;
                 float3 clampedPrevRgb = clamp(prevHistRgb, clampMin, clampMax);
 
+                float clampDelta = length(clampedPrevRgb - prevHistRgb) / max(length(prevHistRgb), 0.05f);
+                float clampedM1 = clamp(prevMom.x, Luminance(clampMin), Luminance(clampMax));
+                float clampedM2 = max(prevMom.y, clampedM1 * clampedM1);
+
                 float minAlpha = lerp(MIN_TEMPORAL_ALPHA, 0.22f, saturate(motionPx / 12.0f));
                 histLen = min(prevHistLen + 1.0f, MAX_HISTORY_LEN);
+                if (clampDelta > 0.25f)
+                {
+                    histLen = min(histLen, lerp(MAX_HISTORY_LEN, 4.0f, saturate(clampDelta)));
+                }
                 float alpha = max(minAlpha, 1.0f / histLen);
 
                 accumRgb = lerp(clampedPrevRgb, rawRgb, alpha);
-                m1 = lerp(prevMom.x, rawLuma, alpha);
-                m2 = lerp(prevMom.y, rawLuma * rawLuma, alpha);
+                m1 = lerp(clampedM1, rawLuma, alpha);
+                m2 = lerp(clampedM2, rawLuma * rawLuma, alpha);
             }
         }
     }
@@ -486,7 +494,7 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
 
 // ============================================================================
 // Entry Point 3: ReModulateAndComposite
-//   gRoot.SrcSrv = final filtered irradiance SRV (pingPongTex[1])
+//   gRoot.SrcSrv = final filtered irradiance SRV (pingPongTex[0])
 //   gRoot.DstUav = PbrMeshPass.HdrColorUav
 // ============================================================================
 

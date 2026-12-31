@@ -309,8 +309,9 @@ float TraceScreenSpaceVisibility(
         float rayZ = clip.w;
         float sceneZ = LinearizeReverseZ(storedDepth, zNear, zFar);
         float dz = rayZ - sceneZ;
-        float bias = max(sceneZ * 0.012f, 0.03f);
-        float thickness = clamp(sceneZ * 0.035f, 0.04f, 0.18f);
+        float bias = clamp(sceneZ * 0.008f, 0.025f, 0.12f);
+        float slabWidth = clamp(sceneZ * 0.035f, 0.05f, 0.24f);
+        float thickness = bias + slabWidth;
         if (dz > bias && dz < thickness)
         {
             return 0.0f;

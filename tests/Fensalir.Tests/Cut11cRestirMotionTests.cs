@@ -301,6 +301,129 @@ public sealed class Cut11cRestirMotionTests
         }
     }
 
+    [Fact]
+    public void FarOccluderAt18m_CastsRealShadow_SlabDoesNotCollapse()
+    {
+        const uint w = 256;
+        const uint h = 256;
+
+        var tempGlb = Path.Combine(Path.GetTempPath(), $"fensalir-cut11c-farshadow-{Guid.NewGuid():N}.glb");
+        try
+        {
+            WriteFarWallAnd18mOccluderScene(tempGlb);
+
+            using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+            using var bindless = new BindlessHeap(device.Device);
+            using var frameRing = new FrameRing(device.Device);
+            using var blueNoise = new BlueNoiseResource(device, bindless);
+            using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+            using var restirPass = new RestirDiPass(device, bindless, w, h, sharedBlueNoise: blueNoise, frameCount: frameRing.FrameCount);
+            using var denoiser = new RestirDenoiserPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+            using var scene = GltfMeshLoader.LoadFromFile(device, bindless, tempGlb);
+
+            var camPos = new Vector3(0.0f, 0.0f, 0.0f);
+            var target = new Vector3(0.0f, 0.0f, -24.0f);
+            var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
+            const float zNear = 0.25f;
+            const float zFar = 100.0f;
+            var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(
+                55f * (MathF.PI / 180f), 1.0f, zNear, zFar);
+            var viewProjUnjittered = view * projUnjittered;
+
+            // Compact light cluster at (-1.5, y, -15.0) casting a clean shadow from the pillar at z = -18m onto the wall at z = -24m.
+            var lights = new RestirLightGpu[16];
+            for (var i = 0; i < lights.Length; i++)
+            {
+                var row = i / 4;
+                var col = i % 4;
+                lights[i] = RestirLightGpu.CreatePoint(
+                    new Vector3(-1.5f + (col - 1.5f) * 0.12f, (row - 1.5f) * 0.18f, -15.0f),
+                    range: 40.0f,
+                    color: new Vector3(1.0f, 0.85f, 0.70f),
+                    intensity: 18.0f,
+                    radius: 0.10f);
+            }
+
+            var drawItems = new[] { new PbrMeshPass.DrawItem(scene, Matrix4x4.Identity) };
+            var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrSize);
+            using var hdrReadback = CreateReadback(device.Device, hdrSize);
+
+            restirPass.ResetHistory();
+            denoiser.ResetHistory();
+
+            for (uint frame = 0; frame < 8; frame++)
+            {
+                var jitterPx = TaaPass.GetJitterPixels((int)frame);
+                var jitterNdc = TaaPass.JitterPixelsToNdc(jitterPx, w, h);
+                var projJittered = TaaPass.ApplyProjectionJitter(projUnjittered, jitterPx, w, h);
+                var viewProjJittered = view * projJittered;
+
+                var slot = frameRing.BeginFrame();
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                    CommandListType.Direct, slot.DirectAllocator);
+
+                pbrPass.Record(
+                    cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f),
+                    ibl: null, shadowDataSrv: null, usedDepthPrepass: false,
+                    prevViewProj: viewProjUnjittered,
+                    viewProjJittered: viewProjJittered,
+                    jitterNdc: jitterNdc,
+                    prevJitterNdc: jitterNdc);
+
+                pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+                cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
+
+                var camSrv = pbrPass.GetFrameCameraSrv(slot.Index);
+                denoiser.PrepareRawTarget(cmd);
+                restirPass.Record(
+                    cmd, slot.Index, camSrv, pbrPass, lights, frame,
+                    zNear: zNear, zFar: zFar,
+                    outputRadianceUav: denoiser.RawUav,
+                    demodulateAlbedo: true);
+                denoiser.Record(
+                    cmd, slot.Index, pbrPass,
+                    zNear: zNear, zFar: zFar,
+                    demodulateAlbedo: true,
+                    frameCameraSrv: camSrv);
+
+                if (frame == 7)
+                {
+                    CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
+                }
+
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+                device.WaitForIdle();
+            }
+
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 GBV errors in Cut 11c far-shadow test, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            var px = ReadRgba16f(hdrReadback, hdrFootprint, w, h);
+            for (var i = 0; i < px.Length; i++)
+            {
+                Assert.True(
+                    float.IsFinite(px[i].X) && float.IsFinite(px[i].Y) && float.IsFinite(px[i].Z),
+                    $"Non-finite HDR pixel at index {i}: {px[i]}");
+            }
+
+            var (litMean, _) = RegionStats(px, w, x0: 48, y0: 96, x1: 96, y1: 160);
+            var (shadowMean, _) = RegionStats(px, w, x0: 184, y0: 104, x1: 216, y1: 152);
+            Assert.True(litMean > 0.03f, $"Expected lit wall brightness > 0.03, got {litMean:F5}");
+            Assert.True(
+                shadowMean < litMean * 0.35f,
+                $"Expected real occluder at 18m to cast a dark shadow (<35% of lit): shadow={shadowMean:F5}, lit={litMean:F5} ({shadowMean / MathF.Max(litMean, 1e-5f):P1})");
+        }
+        finally
+        {
+            if (File.Exists(tempGlb))
+            {
+                File.Delete(tempGlb);
+            }
+        }
+    }
+
     private static (float Mean, float PixelToPixelVariance) RegionStats(
         Vector4[] pixels, uint width, int x0, int y0, int x1, int y1)
     {
@@ -410,6 +533,40 @@ public sealed class Cut11cRestirMotionTests
         AddQuad(new(-0.015f, 0f, -2.15f), new(0.015f, 0f, -2.15f), new(0.015f, 1.1f, -2.15f), new(-0.015f, 1.1f, -2.15f), Vector3.UnitZ);
 
         SaveSingleMeshGlb(model, mat, "FloorAndThinBar", positions, normals, uvs, indices, path);
+    }
+
+    private static void WriteFarWallAnd18mOccluderScene(string path)
+    {
+        var model = ModelRoot.CreateModel();
+        var mat = model.CreateMaterial("FarWallAndPillar");
+        mat.InitializePBRMetallicRoughness();
+        var baseColor = mat.FindChannel("BaseColor")!.Value;
+        baseColor.Color = new Vector4(0.8f, 0.8f, 0.8f, 1.0f);
+        var mr = mat.FindChannel("MetallicRoughness")!.Value;
+        mr.Parameters[0].Value = 0.0f;
+        mr.Parameters[1].Value = 0.85f;
+
+        var positions = new List<Vector3>();
+        var normals = new List<Vector3>();
+        var uvs = new List<Vector2>();
+        var indices = new List<uint>();
+
+        void AddQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 n)
+        {
+            var baseIdx = (uint)positions.Count;
+            positions.Add(a); positions.Add(b); positions.Add(c); positions.Add(d);
+            normals.Add(n); normals.Add(n); normals.Add(n); normals.Add(n);
+            uvs.Add(new(0, 0)); uvs.Add(new(1, 0)); uvs.Add(new(1, 1)); uvs.Add(new(0, 1));
+            indices.Add(baseIdx); indices.Add(baseIdx + 1); indices.Add(baseIdx + 2);
+            indices.Add(baseIdx); indices.Add(baseIdx + 2); indices.Add(baseIdx + 3);
+        }
+
+        // Far receiver wall at z = -24m facing +Z.
+        AddQuad(new(-18f, -14f, -24f), new(18f, -14f, -24f), new(18f, 14f, -24f), new(-18f, 14f, -24f), Vector3.UnitZ);
+        // Solid occluder pillar at z = -18m (sceneZ >= 16m where old bias > thickness collapsed shadows).
+        AddQuad(new(0.4f, -6f, -18f), new(2.2f, -6f, -18f), new(2.2f, 6f, -18f), new(0.4f, 6f, -18f), Vector3.UnitZ);
+
+        SaveSingleMeshGlb(model, mat, "FarWallAnd18mPillar", positions, normals, uvs, indices, path);
     }
 
     private static void SaveSingleMeshGlb(

@@ -310,7 +310,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             pbrPass.HdrColor.Transition(cmd, ResourceStates.UnorderedAccess);
         }
 
-        // Pass 3: ReModulateAndComposite (pingPong[1] -> PbrMeshPass.HdrColorUav)
+        // Pass 3: ReModulateAndComposite (pingPong[0] -> PbrMeshPass.HdrColorUav)
         cmd.SetPipelineState(compositePso!);
         rc = new DenoiseRootConstants
         {

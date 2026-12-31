@@ -249,7 +249,6 @@ public sealed unsafe class GroundCoverPass : IDisposable
             });
 
             // Initialize the static fields of the 3 commands using a temporary upload copy on first cull
-            pendingInitCmds = initCmds;
             initArgUpload = device.CreateCommittedResource(
                 HeapType.Upload,
                 ResourceDescription.Buffer((ulong)argStride * 3UL),
@@ -299,7 +298,6 @@ public sealed unsafe class GroundCoverPass : IDisposable
         }
     }
 
-    private GroundCoverIndirectCmdGpu[]? pendingInitCmds;
     private ID3D12Resource? initArgUpload;
     private bool argsInitialized;
 
@@ -334,7 +332,10 @@ public sealed unsafe class GroundCoverPass : IDisposable
         float ring2Radius = 110f,
         float ring2Spacing = 4.0f,
         float densityKeep = 1.0f,
-        bool restoreToCommon = false)
+        bool restoreToCommon = false,
+        float ring3MinRadius = 540f,
+        float ring3MaxRadius = 1350f,
+        float ring3Spacing = 5.5f)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -345,7 +346,6 @@ public sealed unsafe class GroundCoverPass : IDisposable
             indirectArgBuffer!.Transition(commandList, ResourceStates.CopyDest);
             commandList.CopyBufferRegion(indirectArgBuffer.Resource, 0, initArgUpload, 0, (ulong)Unsafe.SizeOf<GroundCoverIndirectCmdGpu>() * 3UL);
             argsInitialized = true;
-            pendingInitCmds = null;
         }
 
         WriteUpload(frameBuffers[frameSlotIndex]!, frame);
@@ -391,6 +391,21 @@ public sealed unsafe class GroundCoverPass : IDisposable
             RingId = 1,
             GridSide = side2,
         }, (side2 * side2 + 63u) / 64u);
+
+        // Stage 1: Ring 3 (Far shrubs, 540..1350 m default)
+        if (ring3MaxRadius > ring3MinRadius)
+        {
+            var side3 = (uint)Math.Clamp((int)MathF.Ceiling(ring3MaxRadius * 2f / MathF.Max(2.0f, ring3Spacing)), 4, 256);
+            var snap3 = new Vector2(MathF.Floor(camXz.X / ring3Spacing) * ring3Spacing, MathF.Floor(camXz.Y / ring3Spacing) * ring3Spacing);
+            DispatchStage(commandList, frameSlotIndex, 3, new GroundCoverCullPushGpu
+            {
+                RingBounds = new Vector4(snap3.X, snap3.Y, ring3Spacing, ring3MinRadius),
+                RingExtents = new Vector4(ring3MaxRadius, 1.25f, densityKeep, 3.0f),
+                Stage = 1,
+                RingId = 2,
+                GridSide = side3,
+            }, (side3 * side3 + 63u) / 64u);
+        }
 
         commandList.ResourceBarrierUnorderedAccessView(indirectArgBuffer.Resource);
         commandList.ResourceBarrierUnorderedAccessView(instanceBuffer.Resource);

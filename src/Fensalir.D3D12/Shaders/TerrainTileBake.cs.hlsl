@@ -63,7 +63,8 @@ float sampleBaseDem(float wx, float wz, TileBakeParams params)
     float gridRes = params.demInfo.w;
     float2 clampedXz = clamp(float2(wx, wz), -mapSize * 0.5f, mapSize * 0.5f);
     float2 demUv = ((clampedXz + mapSize * 0.5f) / mapSize * (gridRes - 1.0f) + 0.5f) / gridRes;
-    return params.demInfo.x + baseDem.SampleLevel(clampSamp, demUv, 0.0f) * params.demInfo.y;
+    float raw = baseDem.SampleLevel(clampSamp, demUv, 0.0f);
+    return (params.demInfo.y > 0.0f) ? (params.demInfo.x + raw * params.demInfo.y) : raw;
 }
 
 [numthreads(8, 8, 1)]

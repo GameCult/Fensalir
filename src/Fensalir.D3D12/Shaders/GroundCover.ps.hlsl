@@ -120,20 +120,21 @@ float valueNoise(float2 p)
 }
 
 // Procedural botanical blade/twig alpha cutout mask (matches Castano mip-preserving threshold 0.44)
-float EvalFoliageAlpha(float2 uv, float biomeKind, float tip)
+float EvalFoliageAlpha(float2 uv, float biomeKind, float tip, float rndSeed)
 {
     bool isShrub = (biomeKind >= 0.5f && biomeKind < 4.5f);
     if (!isShrub)
     {
-        // 5 distinct slender arched grass blades per tussock card with airy gaps & feathery tips
+        // 5 distinct slender arched grass blades per tussock card with per-instance height/lean variation
         float mask = 0.0f;
         [unroll]
         for (int b = 0; b < 5; b++)
         {
             float fb = float(b);
-            float baseCenter = 0.14f + fb * 0.18f;
-            float lean = (fb - 2.0f) * 0.075f;
-            float hMax = 0.72f + 0.28f * frac(sin(fb * 12.9898f) * 43758.5453f);
+            float var = frac(sin(fb * 12.9898f + rndSeed * 78.233f) * 43758.5453f);
+            float baseCenter = 0.14f + fb * 0.18f + (var - 0.5f) * 0.05f;
+            float lean = (fb - 2.0f) * 0.095f + (var - 0.5f) * 0.14f;
+            float hMax = 0.62f + 0.38f * frac(sin(fb * 27.13f + rndSeed * 19.7f) * 43758.5453f);
             float bladeT = saturate(tip / hMax);
             float center = baseCenter + lean * bladeT * bladeT;
             float halfW = lerp(0.052f, 0.008f, bladeT * bladeT) * step(tip, hMax);
@@ -145,7 +146,7 @@ float EvalFoliageAlpha(float2 uv, float biomeKind, float tip)
     // Woody shrub multi-lobed leaf cluster silhouette
     float2 p = uv - float2(0.5f, 0.52f);
     float d = length(p * float2(1.18f, 1.08f));
-    float lobeA = valueNoise(uv * 9.5f + biomeKind * 3.1f) * 0.28f;
+    float lobeA = valueNoise(uv * 9.5f + biomeKind * 3.1f + rndSeed * 4.7f) * 0.28f;
     float lobeB = valueNoise(uv * 21.0f - float2(4.7f, 2.3f)) * 0.16f;
     float gap = smoothstep(0.18f, 0.55f, valueNoise(uv * 15.0f + float2(1.9f, 8.3f)));
     return saturate((1.0f - smoothstep(0.28f, 0.48f, d - lobeA - lobeB)) * lerp(0.35f, 1.0f, gap));
@@ -192,7 +193,7 @@ float SamplePssmShadow(ShadowDataGpu sd, float3 worldPos, float3 worldNormal, fl
     float texel = 1.0f / mapSize;
     float radius = texel * (1.5f + float(cascade) * 0.45f);
     float phi = frac(sin(dot(screenPos, float2(12.9898f, 78.233f))) * 43758.5453f) * 6.2831853f;
-    float receiverZ = lNdc.z + sd.DepthBias * (1.0f + float(cascade) * 0.45f);
+    float receiverZ = lNdc.z - sd.DepthBias * (1.0f + float(cascade) * 0.45f);
 
     float lit = 0.0f;
     [unroll]
@@ -200,7 +201,7 @@ float SamplePssmShadow(ShadowDataGpu sd, float3 worldPos, float3 worldNormal, fl
     {
         float2 off = VogelDisk(i, PCF_TAPS, phi) * radius;
         float stored = shadowMap.SampleLevel(clampSamp, float3(sUv + off, float(cascade)), 0.0f);
-        lit += (receiverZ >= stored) ? 1.0f : 0.0f;
+        lit += (receiverZ <= stored) ? 1.0f : 0.0f;
     }
     return lit / float(PCF_TAPS);
 }
@@ -214,7 +215,7 @@ void DepthMaskMain(PsIn input)
     {
         StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
         float camDist = length(input.WorldPos - camBuf[0].CameraPos);
-        float alpha = EvalFoliageAlpha(input.Uv, biomeKind, input.Meta.x);
+        float alpha = EvalFoliageAlpha(input.Uv, biomeKind, input.Meta.x, input.Meta.z);
         float mipBoost = 1.0f + smoothstep(10.0f, 85.0f, camDist) * 0.65f;
         if (alpha * mipBoost < 0.44f)
         {
@@ -249,7 +250,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
     if (!isRock)
     {
         // Castano mip-preserving ALPHA_MODE_MASK cutout
-        float alpha = EvalFoliageAlpha(input.Uv, biomeKind, tip);
+        float alpha = EvalFoliageAlpha(input.Uv, biomeKind, tip, rndSeed);
         float mipBoost = 1.0f + smoothstep(10.0f, 85.0f, camDist) * 0.65f;
         if (alpha * mipBoost < 0.44f)
         {

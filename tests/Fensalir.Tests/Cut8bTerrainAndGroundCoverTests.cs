@@ -541,11 +541,17 @@ public sealed class Cut8bTerrainAndGroundCoverTests
 
         var hdrPx = ReadRgba16f(hdrRb, hdrFp, ProofWidth, ProofHeight);
         var nonBlack = 0;
+        double lumaSum = 0;
         foreach (var p in hdrPx)
         {
-            if (0.2126f * p.X + 0.7152f * p.Y + 0.0722f * p.Z > 0.01f) nonBlack++;
+            var luma = 0.2126f * p.X + 0.7152f * p.Y + 0.0722f * p.Z;
+            lumaSum += luma;
+            if (luma > 0.01f) nonBlack++;
         }
+        var meanLuma = (float)(lumaSum / hdrPx.Length);
         Assert.True(nonBlack > hdrPx.Length / 2, $"Expected mostly non-black terrain/foliage/sky pixels, got {nonBlack}/{hdrPx.Length}");
+        // Guard against inverted PSSM shadow comparison (which leaves 100% of terrain/foliage in shadow, meanLuma < 0.12)
+        Assert.True(meanLuma > 0.15f, $"Expected sunlit terrain + sky meanLuma > 0.15 (PSSM Standard-Z guard), got {meanLuma:F4}");
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var bgra = device.ReadHeadlessBgraPixels();

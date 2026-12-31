@@ -179,7 +179,7 @@ float SamplePssmShadow(ShadowDataGpu sd, float3 worldPos, float3 worldNormal, fl
     float texel = 1.0f / mapSize;
     float radius = texel * (1.75f + float(cascade) * 0.5f);
     float phi = frac(sin(dot(screenPos, float2(12.9898f, 78.233f))) * 43758.5453f) * 6.2831853f;
-    float receiverZ = lNdc.z + sd.DepthBias * (1.0f + float(cascade) * 0.45f);
+    float receiverZ = lNdc.z - sd.DepthBias * (1.0f + float(cascade) * 0.45f);
 
     float lit = 0.0f;
     [unroll]
@@ -187,7 +187,7 @@ float SamplePssmShadow(ShadowDataGpu sd, float3 worldPos, float3 worldNormal, fl
     {
         float2 off = VogelDisk(i, PCF_TAPS, phi) * radius;
         float stored = shadowMap.SampleLevel(clampSamp, float3(sUv + off, float(cascade)), 0.0f);
-        lit += (receiverZ >= stored) ? 1.0f : 0.0f;
+        lit += (receiverZ <= stored) ? 1.0f : 0.0f;
     }
     return lit / float(PCF_TAPS);
 }

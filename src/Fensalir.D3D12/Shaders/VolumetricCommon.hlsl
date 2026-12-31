@@ -822,6 +822,7 @@ float ComputeCascadeEdgeFade(float3 worldPos, float3 origin, float brickSize)
 bool IsBrickOccupied(
     float3 worldPos,
     VolumetricFrameParams params,
+    bool poolSaturated,
     out uint hitCascade,
     out float3 cellOrigin,
     out float cellBrickSize)
@@ -829,13 +830,6 @@ bool IsBrickOccupied(
     hitCascade = INVALID_VOL_SRV;
     cellOrigin = params.CascadeOriginSize2.xyz;
     cellBrickSize = max(params.CascadeOriginSize2.w, 1e-4f);
-
-    bool poolSaturated = false;
-    if (params.BrickAllocSrv != INVALID_VOL_SRV)
-    {
-        ByteAddressBuffer allocBuf = ResourceDescriptorHeap[params.BrickAllocSrv];
-        poolSaturated = allocBuf.Load(0u) >= BRICK_MAX_COUNT;
-    }
 
     float3 gridDim = float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z);
 
@@ -1229,7 +1223,7 @@ float RemapCloud(float v, float lo, float hi, float nLo, float nHi)
     return nLo + ((v - lo) / max(hi - lo, 1e-5f)) * (nHi - nLo);
 }
 
-float SampleCloudDensity(float3 worldPos, CloudParams clouds, uint wrapSamplerIdx)
+float SampleCloudDensity(float3 worldPos, CloudParams clouds, uint wrapSamplerIdx, bool sampleDetail)
 {
     if (clouds.Enabled == 0u ||
         clouds.ShapeNoiseSrv == INVALID_VOL_SRV ||
@@ -1281,11 +1275,14 @@ float SampleCloudDensity(float3 worldPos, CloudParams clouds, uint wrapSamplerId
         return 0.0f;
     }
 
-    float3 detailUv = (worldPos - float3(windOffset.x * 1.4f, clouds.ElapsedTime * 2.5f, windOffset.y * 1.4f)) * 0.0018f;
-    float4 detailSample = detailTex.SampleLevel(wrapSamp, detailUv, 0.0f);
-    float highFreqFbm = detailSample.r * 0.625f + detailSample.g * 0.25f + detailSample.b * 0.125f;
-    float erosion = lerp(highFreqFbm, 1.0f - highFreqFbm, saturate(h * 4.0f));
-    density = saturate(RemapCloud(density, erosion * 0.22f, 1.0f, 0.0f, 1.0f));
+    if (sampleDetail)
+    {
+        float3 detailUv = (worldPos - float3(windOffset.x * 1.4f, clouds.ElapsedTime * 2.5f, windOffset.y * 1.4f)) * 0.0018f;
+        float4 detailSample = detailTex.SampleLevel(wrapSamp, detailUv, 0.0f);
+        float highFreqFbm = detailSample.r * 0.625f + detailSample.g * 0.25f + detailSample.b * 0.125f;
+        float erosion = lerp(highFreqFbm, 1.0f - highFreqFbm, saturate(h * 4.0f));
+        density = saturate(RemapCloud(density, erosion * 0.22f, 1.0f, 0.0f, 1.0f));
+    }
 
     return density * clouds.DensityScale;
 }
@@ -1333,16 +1330,19 @@ MediumSample EvaluateUnifiedMedium(
         float3 bS, bT, bE;
         float bG;
         SampleBrickmapMedium(worldPos, viewDir, params, coneWidth, bS, bT, bE, bG);
-        if (any(bT > 0.0f))
+        if (any(bT > 0.0f) || any(bE > 0.0f))
         {
-            float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * sunVisibility;
-            float phase = HenyeyGreensteinPhase(cosTheta, bG);
-            float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
-            float3 ambient = float3(0.18f, 0.21f, 0.26f);
             result.SigmaS += bS;
             result.SigmaT += bT;
-            result.InScatter += bS * (sunL * phase + ambient);
             result.Emission += bE;
+            if (any(bS > 0.0f))
+            {
+                float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * sunVisibility;
+                float phase = HenyeyGreensteinPhase(cosTheta, bG);
+                float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
+                float3 ambient = float3(0.18f, 0.21f, 0.26f);
+                result.InScatter += bS * (sunL * phase + ambient);
+            }
         }
     }
 
@@ -1367,12 +1367,12 @@ MediumSample EvaluateUnifiedMedium(
 
     if (includeClouds)
     {
-        float cD = SampleCloudDensity(worldPos, params.Clouds, params.WrapSamplerIdx);
+        float cD = SampleCloudDensity(worldPos, params.Clouds, params.WrapSamplerIdx, true);
         if (cD > 1e-5f)
         {
-            // Cheap 2-tap Beer-Powder sun lighting inside cloud layer.
-            float d0 = SampleCloudDensity(worldPos + sunDir * 180.0f, params.Clouds, params.WrapSamplerIdx);
-            float d1 = SampleCloudDensity(worldPos + sunDir * 520.0f, params.Clouds, params.WrapSamplerIdx);
+            // Cheap 2-tap Beer-Powder sun lighting inside cloud layer (skip detail 3D noise on shadow taps).
+            float d0 = SampleCloudDensity(worldPos + sunDir * 180.0f, params.Clouds, params.WrapSamplerIdx, false);
+            float d1 = SampleCloudDensity(worldPos + sunDir * 520.0f, params.Clouds, params.WrapSamplerIdx, false);
             float optDepth = d0 * 180.0f + d1 * 340.0f;
             float beer = exp(-optDepth * (1.0f + params.Clouds.PrecipAbs * 2.0f));
             float powder = 1.0f - exp(-optDepth * 2.0f);

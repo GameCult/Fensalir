@@ -55,7 +55,10 @@ public sealed class Cut11bVolumetricsPerfAndQualityTests(ITestOutputHelper outpu
                 atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
                 pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
                 pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
-                cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+                // Realistic Sponza courtyard mask: top 30% open sky (Reverse-Z 0.0), bottom 70% opaque geometry (~16.7 m viewZ).
+                var opaqueTop = (int)(h * 0.30f);
+                cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0, [new Vortice.RawRect(0, 0, (int)w, opaqueTop)]);
+                cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.015f, 0, [new Vortice.RawRect(0, opaqueTop, (int)w, (int)h)]);
                 cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.05f, 0.07f, 0.12f, 1f));
                 pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
 
@@ -90,12 +93,16 @@ public sealed class Cut11bVolumetricsPerfAndQualityTests(ITestOutputHelper outpu
             }
             Array.Sort(asyncMs);
             Array.Sort(resolveMs);
-            output.WriteLine($"Breakdown median: async={asyncMs[asyncMs.Length / 2]:F3} ms, resolve={resolveMs[resolveMs.Length / 2]:F3} ms");
+            var breakdownLine = $"Breakdown median: async={asyncMs[asyncMs.Length / 2]:F3} ms, resolve={resolveMs[resolveMs.Length / 2]:F3} ms";
+            output.WriteLine(breakdownLine);
+            Console.WriteLine(breakdownLine);
         }
 
         Array.Sort(samplesMs);
         var medianMs = samplesMs[samplesMs.Length / 2];
-        output.WriteLine($"VolumetricPass 1280x720 Half (4 braziers + fog + clouds) median={medianMs:F3} ms, samples=[{string.Join(", ", samplesMs.Select(s => s.ToString("F3")))}]");
+        var summaryLine = $"VolumetricPass 1280x720 Half (70% opaque / 30% sky, 4 braziers + fog + clouds) median={medianMs:F3} ms, samples=[{string.Join(", ", samplesMs.Select(s => s.ToString("F3")))}]";
+        output.WriteLine(summaryLine);
+        Console.WriteLine(summaryLine);
         Assert.True(medianMs < 6.0, $"Expected VolumetricPass median < 6.0 ms at 1280x720 Half, got {medianMs:F3} ms.");
 
         // 2. Correctness pass (GBV=true, 0 D3D12 validation errors).

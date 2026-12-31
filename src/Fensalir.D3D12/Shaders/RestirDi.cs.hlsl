@@ -1,0 +1,748 @@
+// SM 6.6 Bindless Unbiased Pairwise-MIS ReSTIR DI Compute Shader
+// Entry points: InitialAndTemporal, SpatialAndShade
+// Root constants: 4 DWORDs { ParamsSrv, FrameCameraSrv, LightBufSrv, HdrUav }
+// Uses Bitterli 2022 defensive Pairwise MIS for exact unbiased reuse with zero 1/M darkening.
+
+static const float PI = 3.14159265359f;
+static const uint INVALID_BINDLESS = 0xFFFFFFFFu;
+static const uint INITIAL_CANDIDATES = 16u;
+static const uint SPATIAL_NEIGHBORS = 5u;
+static const uint MAX_TEMPORAL_M = 20u;
+static const uint MAX_COMBINED_M = 64u;
+static const float SPATIAL_RADIUS_PX = 24.0f;
+static const float DEPTH_REJECT_REL = 0.05f;
+static const float NORMAL_REJECT_DOT = 0.90f;
+static const uint VIS_STEPS = 16u;
+
+struct RestirRootConstants
+{
+    uint ParamsSrv;
+    uint FrameCameraSrv;
+    uint LightBufSrv;
+    uint HdrUav;
+};
+
+ConstantBuffer<RestirRootConstants> gRoot : register(b0);
+
+struct PbrFrameCameraGpu
+{
+    row_major float4x4 ViewProjJittered;
+    row_major float4x4 ViewProjUnjittered;
+    row_major float4x4 PrevViewProjUnjittered;
+    row_major float4x4 InvViewProjUnjittered;
+    float3 CameraPos;
+    float Pad0;
+    float2 JitterNdc;
+    float2 PrevJitterNdc;
+};
+
+struct RestirLightGpu
+{
+    float3 Position;
+    float Range;
+    float3 Color;
+    float Intensity;
+    float3 Direction;
+    float Radius;
+};
+
+struct RestirReservoirGpu
+{
+    uint LightIdx;
+    float WeightSum;
+    float W;
+    uint M;
+    float TargetPdf;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+struct RestirParamsGpu
+{
+    uint DepthSrv;
+    uint NormalRoughnessSrv;
+    uint AlbedoMetallicSrv;
+    uint VelocitySrv;
+
+    uint BlueNoiseSrv;
+    uint PrevDepthSrv;
+    uint PrevDepthUav;
+    uint PrevNormalSrv;
+
+    uint PrevNormalUav;
+    uint PrevReservoirSrv;
+    uint SpatialReservoirSrv;
+    uint SpatialReservoirUav;
+
+    uint CurrReservoirUav;
+    uint Width;
+    uint Height;
+    uint LightCount;
+
+    uint FrameIndex;
+    uint HasHistory;
+    float ZNear;
+    float ZFar;
+};
+
+// ============================================================================
+// RNG & Blue Noise
+// ============================================================================
+
+uint PcgHash(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float Rand01(inout uint state)
+{
+    return float(PcgHash(state) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+float InterleavedGradientNoise(float2 pixelPos)
+{
+    return frac(52.9829189f * frac(dot(pixelPos, float2(0.06711056f, 0.00583715f))));
+}
+
+float SampleBlueNoise(uint2 px, uint frameIndex, uint blueNoiseSrv)
+{
+    if (blueNoiseSrv != INVALID_BINDLESS)
+    {
+        Texture2DArray<float> bnTex = ResourceDescriptorHeap[blueNoiseSrv];
+        float base = bnTex.Load(int4(px & 63u, frameIndex & 15u, 0));
+        return frac(base + 0.61803398875f * float(frameIndex / 16u));
+    }
+    return InterleavedGradientNoise(float2(px) + float2(frameIndex * 1.7f, frameIndex * 3.1f));
+}
+
+// ============================================================================
+// Reconstruction & Depth Helpers
+// ============================================================================
+
+float3 ReconstructWorldPos(float2 uv, float rawDepth, row_major float4x4 invViewProj)
+{
+    float4 ndc = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, rawDepth, 1.0f);
+    float4 world = mul(ndc, invViewProj);
+    return world.xyz / max(world.w, 1e-6f);
+}
+
+float LinearizeReverseZ(float rawDepth, float zNear, float zFar)
+{
+    // Exact inverse for PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ:
+    // ndcZ = (zFar * zNear - linearZ * zNear) / (linearZ * (zFar - zNear))
+    float denom = zNear + rawDepth * (zFar - zNear);
+    return (zNear * zFar) / max(denom, 1e-6f);
+}
+
+float Luminance(float3 rgb)
+{
+    return max(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+}
+
+// ============================================================================
+// Exact GGX + Lambert BRDF Evaluation & Target PDF
+// ============================================================================
+
+float DistributionGgx(float nDotH, float roughness)
+{
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PI * denom * denom, 1e-6f);
+}
+
+float GeometrySchlickGgx(float nDotV, float roughness)
+{
+    float r = roughness + 1.0f;
+    float k = (r * r) / 8.0f;
+    return nDotV / max(nDotV * (1.0f - k) + k, 1e-6f);
+}
+
+float3 FresnelSchlick(float cosTheta, float3 f0)
+{
+    return f0 + (1.0f - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
+}
+
+float3 EvalBrdfLight(
+    float3 worldPos,
+    float3 N,
+    float3 V,
+    float3 albedo,
+    float roughness,
+    float metallic,
+    RestirLightGpu light)
+{
+    float3 toLight = light.Position - worldPos;
+    float d2 = dot(toLight, toLight);
+    float d = sqrt(max(d2, 1e-6f));
+    if (d >= light.Range || light.Intensity <= 0.0f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float3 L = toLight / d;
+    float nDotL = saturate(dot(N, L));
+    if (nDotL <= 0.0f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float normDist = saturate(d / max(light.Range, 0.001f));
+    float win = saturate(1.0f - normDist * normDist * normDist * normDist);
+    float radius2 = light.Radius * light.Radius;
+    float atten = (win * win) / (d2 + max(radius2, 0.01f));
+    if (atten <= 1e-6f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float3 H = normalize(V + L);
+    float nDotV = max(dot(N, V), 1e-4f);
+    float nDotH = saturate(dot(N, H));
+    float vDotH = saturate(dot(V, H));
+    float r = clamp(roughness, 0.05f, 1.0f);
+    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo, metallic);
+
+    float D = DistributionGgx(nDotH, r);
+    float G = GeometrySchlickGgx(nDotV, r) * GeometrySchlickGgx(nDotL, r);
+    float3 F = FresnelSchlick(vDotH, f0);
+
+    float3 spec = (D * G * F) / max(4.0f * nDotV * nDotL, 1e-4f);
+    float3 kD = (1.0f - F) * (1.0f - metallic);
+    float3 diff = kD * albedo / PI;
+
+    float3 radiance = light.Color * (light.Intensity * atten);
+    return (diff + spec) * radiance * nDotL;
+}
+
+float EvalTargetPdf(
+    float3 worldPos,
+    float3 N,
+    float3 V,
+    float3 albedo,
+    float roughness,
+    float metallic,
+    RestirLightGpu light)
+{
+    return Luminance(EvalBrdfLight(worldPos, N, V, albedo, roughness, metallic, light));
+}
+
+// ============================================================================
+// 16-Step Screen-Space Visibility Raymarch (Reverse-Z Depth)
+// ============================================================================
+
+float TraceScreenSpaceVisibility(
+    float3 worldPos,
+    float3 N,
+    float3 lightPos,
+    float linearZ,
+    Texture2D<float> depthTex,
+    PbrFrameCameraGpu cam,
+    float zNear,
+    float zFar,
+    uint width,
+    uint height,
+    float jitter)
+{
+    float3 toLight = lightPos - worldPos;
+    float totalDist = length(toLight);
+    if (totalDist <= 0.05f)
+    {
+        return 1.0f;
+    }
+
+    float3 rayDir = toLight / totalDist;
+    // Slight normal + ray offset to prevent self-intersection.
+    float normalBias = clamp(linearZ * 0.008f, 0.015f, 0.12f);
+    float3 startPos = worldPos + N * normalBias + rayDir * 0.02f;
+    float remaining = length(lightPos - startPos);
+    if (remaining <= 0.04f)
+    {
+        return 1.0f;
+    }
+
+    // Stop slightly before the light itself so light geometry doesn't self-occlude.
+    float3 endPos = startPos + rayDir * max(remaining - 0.10f, 0.02f);
+    float2 size = float2(float(width), float(height));
+    float invSteps = 1.0f / float(VIS_STEPS);
+
+    [unroll]
+    for (uint i = 0u; i < VIS_STEPS; i++)
+    {
+        float t = (float(i) + 0.35f + jitter * 0.55f) * invSteps;
+        if (t >= 1.0f)
+        {
+            break;
+        }
+
+        float3 curPos = lerp(startPos, endPos, t);
+        float4 clip = mul(float4(curPos, 1.0f), cam.ViewProjUnjittered);
+        if (clip.w <= zNear)
+        {
+            continue;
+        }
+
+        float3 ndc = clip.xyz / clip.w;
+        float2 sampleUv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+        if (sampleUv.x <= 0.001f || sampleUv.x >= 0.999f || sampleUv.y <= 0.001f || sampleUv.y >= 0.999f)
+        {
+            continue;
+        }
+
+        int2 samplePx = clamp(int2(sampleUv * size), int2(0, 0), int2(int(width) - 1, int(height) - 1));
+        float storedDepth = depthTex.Load(int3(samplePx, 0));
+        if (storedDepth <= 1e-6f)
+        {
+            continue;
+        }
+
+        float rayZ = clip.w;
+        float sceneZ = LinearizeReverseZ(storedDepth, zNear, zFar);
+        float dz = rayZ - sceneZ;
+        float bias = max(sceneZ * 0.012f, 0.03f);
+        float thickness = max(sceneZ * 0.18f, 0.45f);
+        if (dz > bias && dz < thickness)
+        {
+            return 0.0f;
+        }
+    }
+
+    return 1.0f;
+}
+
+// ============================================================================
+// Reservoir Helpers
+// ============================================================================
+
+RestirReservoirGpu EmptyReservoir()
+{
+    RestirReservoirGpu r;
+    r.LightIdx = 0u;
+    r.WeightSum = 0.0f;
+    r.W = 0.0f;
+    r.M = 0u;
+    r.TargetPdf = 0.0f;
+    r.Pad0 = 0u;
+    r.Pad1 = 0u;
+    r.Pad2 = 0u;
+    return r;
+}
+
+void UpdateReservoir(inout RestirReservoirGpu r, uint lightIdx, float weight, float targetPdf, inout uint rng)
+{
+    if (!isfinite(weight) || weight <= 0.0f)
+    {
+        return;
+    }
+    r.WeightSum += weight;
+    if (Rand01(rng) * r.WeightSum < weight)
+    {
+        r.LightIdx = lightIdx;
+        r.TargetPdf = targetPdf;
+    }
+}
+
+bool IsFinitePositive(float v)
+{
+    return isfinite(v) && v > 0.0f;
+}
+
+// ============================================================================
+// Entry Point 1: InitialAndTemporal
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    StructuredBuffer<RestirParamsGpu> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
+    RestirParamsGpu p = paramsBuf[0];
+
+    uint2 px = dispatchThreadId.xy;
+    if (px.x >= p.Width || px.y >= p.Height)
+    {
+        return;
+    }
+
+    uint pixelIdx = px.y * p.Width + px.x;
+    RWStructuredBuffer<RestirReservoirGpu> spatialOut = ResourceDescriptorHeap[p.SpatialReservoirUav];
+
+    if (p.LightCount == 0u)
+    {
+        spatialOut[pixelIdx] = EmptyReservoir();
+        return;
+    }
+
+    Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
+    float rawDepth = depthTex.Load(int3(px, 0));
+    if (rawDepth <= 1e-6f)
+    {
+        spatialOut[pixelIdx] = EmptyReservoir();
+        return;
+    }
+
+    Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
+    float4 nr = normRoughTex.Load(int3(px, 0));
+    float nLen2 = dot(nr.xyz, nr.xyz);
+    if (nLen2 < 1e-6f)
+    {
+        spatialOut[pixelIdx] = EmptyReservoir();
+        return;
+    }
+    float3 N = nr.xyz * rsqrt(nLen2);
+    float roughness = clamp(nr.w, 0.05f, 1.0f);
+
+    Texture2D<float4> albMetTex = ResourceDescriptorHeap[p.AlbedoMetallicSrv];
+    float4 am = albMetTex.Load(int3(px, 0));
+    float3 albedo = am.rgb;
+    float metallic = saturate(am.a);
+
+    StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
+    PbrFrameCameraGpu cam = camBuf[0];
+
+    float2 size = float2(float(p.Width), float(p.Height));
+    float2 uv = (float2(px) + 0.5f) / size;
+    float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.InvViewProjUnjittered);
+    float3 V = normalize(cam.CameraPos - worldPos);
+    float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
+
+    StructuredBuffer<RestirLightGpu> lights = ResourceDescriptorHeap[gRoot.LightBufSrv];
+
+    uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (p.FrameIndex * 26699u) ^ 0x9E3779B9u;
+    PcgHash(rng);
+
+    // 1. Initial candidate sampling (M_init = 16 stratified random candidates).
+    RestirReservoirGpu cur = EmptyReservoir();
+    uint mInit = INITIAL_CANDIDATES;
+    float sourcePdf = 1.0f / float(p.LightCount);
+    uint baseOffset = PcgHash(rng) % p.LightCount;
+    float stride = float(p.LightCount) / float(mInit);
+
+    [loop]
+    for (uint k = 0u; k < mInit; k++)
+    {
+        uint candIdx;
+        if (p.LightCount >= mInit)
+        {
+            uint strataStart = uint(float(k) * stride);
+            uint strataEnd = min(uint(float(k + 1u) * stride), p.LightCount);
+            uint strataSpan = max(strataEnd - strataStart, 1u);
+            candIdx = (baseOffset + strataStart + (PcgHash(rng) % strataSpan)) % p.LightCount;
+        }
+        else
+        {
+            candIdx = PcgHash(rng) % p.LightCount;
+        }
+
+        RestirLightGpu light = lights[candIdx];
+        float pHat = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, light);
+        float w = pHat / sourcePdf;
+        UpdateReservoir(cur, candIdx, w, pHat, rng);
+    }
+    cur.M = mInit;
+    cur.W = (IsFinitePositive(cur.TargetPdf) && cur.M > 0u)
+        ? (cur.WeightSum / (float(cur.M) * cur.TargetPdf))
+        : 0.0f;
+
+    // 2. Visibility test on winning initial candidate so shadowed lights never poison reuse.
+    if (cur.W > 0.0f)
+    {
+        float bnJitter = SampleBlueNoise(px, p.FrameIndex, p.BlueNoiseSrv);
+        float vis = TraceScreenSpaceVisibility(
+            worldPos, N, lights[cur.LightIdx].Position, linearZ,
+            depthTex, cam, p.ZNear, p.ZFar, p.Width, p.Height, bnJitter);
+        if (vis <= 0.0f)
+        {
+            cur.W = 0.0f;
+            cur.WeightSum = 0.0f;
+        }
+    }
+
+    // 3. Temporal reuse with Bitterli 2022 Pairwise MIS (NOT naive 1/(M_cur + M_prev)).
+    if (p.HasHistory != 0u)
+    {
+        Texture2D<float2> velTex = ResourceDescriptorHeap[p.VelocitySrv];
+        float2 velocity = velTex.Load(int3(px, 0));
+        float2 prevUv = uv - velocity;
+
+        if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
+        {
+            int2 prevPx = clamp(int2(prevUv * size), int2(0, 0), int2(int(p.Width) - 1, int(p.Height) - 1));
+            Texture2D<float> prevDepthTex = ResourceDescriptorHeap[p.PrevDepthSrv];
+            Texture2D<float4> prevNormTex = ResourceDescriptorHeap[p.PrevNormalSrv];
+            float prevRawDepth = prevDepthTex.Load(int3(prevPx, 0));
+            float3 prevN = prevNormTex.Load(int3(prevPx, 0)).xyz;
+            float prevNLen2 = dot(prevN, prevN);
+
+            if (prevRawDepth > 1e-6f && prevNLen2 > 1e-6f)
+            {
+                float prevLinearZ = LinearizeReverseZ(prevRawDepth, p.ZNear, p.ZFar);
+                prevN *= rsqrt(prevNLen2);
+
+                bool depthOk = abs(linearZ - prevLinearZ) / max(linearZ, 0.1f) <= DEPTH_REJECT_REL;
+                bool normalOk = dot(N, prevN) >= NORMAL_REJECT_DOT;
+                if (depthOk && normalOk)
+                {
+                    StructuredBuffer<RestirReservoirGpu> prevBuf = ResourceDescriptorHeap[p.PrevReservoirSrv];
+                    RestirReservoirGpu prevR = prevBuf[uint(prevPx.y) * p.Width + uint(prevPx.x)];
+                    prevR.M = min(prevR.M, MAX_TEMPORAL_M);
+
+                    if (prevR.M > 0u && prevR.LightIdx < p.LightCount && IsFinitePositive(prevR.W))
+                    {
+                        float mc = float(cur.M);
+                        float mt = float(prevR.M);
+                        float p_c_yc = cur.TargetPdf;
+                        float p_c_yt = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, lights[prevR.LightIdx]);
+                        float p_t_yt = max(prevR.TargetPdf, 0.0f);
+                        float p_t_yc = (cur.M > 0u && cur.LightIdx < p.LightCount)
+                            ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, lights[cur.LightIdx])
+                            : 0.0f;
+
+                        // Defensive 2-sample pairwise MIS (k = 1 neighbor, denominator k + 1 = 2):
+                        // m_t + m_c = 1 identically for every light y.
+                        float denomT = p_t_yt * mt + p_c_yt * mc;
+                        float m_t = (denomT > 1e-8f) ? (0.5f * (p_t_yt * mt) / denomT) : 0.0f;
+                        float denomC = p_c_yc * mc + p_t_yc * mt;
+                        float m_c = 0.5f * (1.0f + ((denomC > 1e-8f) ? ((p_c_yc * mc) / denomC) : 1.0f));
+
+                        RestirReservoirGpu combined = EmptyReservoir();
+                        UpdateReservoir(combined, cur.LightIdx, m_c * p_c_yc * cur.W, p_c_yc, rng);
+                        UpdateReservoir(combined, prevR.LightIdx, m_t * p_c_yt * prevR.W, p_c_yt, rng);
+                        combined.M = min(cur.M + prevR.M, MAX_COMBINED_M);
+                        combined.W = IsFinitePositive(combined.TargetPdf)
+                            ? (combined.WeightSum / combined.TargetPdf)
+                            : 0.0f;
+                        cur = combined;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!isfinite(cur.W) || cur.W < 0.0f)
+    {
+        cur.W = 0.0f;
+        cur.WeightSum = 0.0f;
+    }
+
+    spatialOut[pixelIdx] = cur;
+}
+
+// ============================================================================
+// Entry Point 2: SpatialAndShade
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    StructuredBuffer<RestirParamsGpu> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
+    RestirParamsGpu p = paramsBuf[0];
+
+    uint2 px = dispatchThreadId.xy;
+    if (px.x >= p.Width || px.y >= p.Height)
+    {
+        return;
+    }
+
+    uint pixelIdx = px.y * p.Width + px.x;
+
+    Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
+    Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
+    RWTexture2D<float> prevDepthOut = ResourceDescriptorHeap[p.PrevDepthUav];
+    RWTexture2D<float4> prevNormOut = ResourceDescriptorHeap[p.PrevNormalUav];
+    RWStructuredBuffer<RestirReservoirGpu> currOut = ResourceDescriptorHeap[p.CurrReservoirUav];
+
+    float rawDepth = depthTex.Load(int3(px, 0));
+    float4 nr = normRoughTex.Load(int3(px, 0));
+
+    // Snapshot current depth & normal for next frame's temporal rejection.
+    prevDepthOut[px] = rawDepth;
+    prevNormOut[px] = nr;
+
+    if (p.LightCount == 0u || rawDepth <= 1e-6f || dot(nr.xyz, nr.xyz) < 1e-6f)
+    {
+        currOut[pixelIdx] = EmptyReservoir();
+        return;
+    }
+
+    float3 N = normalize(nr.xyz);
+    float roughness = clamp(nr.w, 0.05f, 1.0f);
+
+    Texture2D<float4> albMetTex = ResourceDescriptorHeap[p.AlbedoMetallicSrv];
+    float4 am = albMetTex.Load(int3(px, 0));
+    float3 albedo = am.rgb;
+    float metallic = saturate(am.a);
+
+    StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
+    PbrFrameCameraGpu cam = camBuf[0];
+
+    float2 size = float2(float(p.Width), float(p.Height));
+    float2 uv = (float2(px) + 0.5f) / size;
+    float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.InvViewProjUnjittered);
+    float3 V = normalize(cam.CameraPos - worldPos);
+    float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
+
+    StructuredBuffer<RestirLightGpu> lights = ResourceDescriptorHeap[gRoot.LightBufSrv];
+    StructuredBuffer<RestirReservoirGpu> spatialIn = ResourceDescriptorHeap[p.SpatialReservoirSrv];
+
+    uint rng = (px.x * 7919u) ^ (px.y * 6271u) ^ (p.FrameIndex * 40507u) ^ 0xA511E9B3u;
+    PcgHash(rng);
+
+    RestirReservoirGpu canonical = spatialIn[pixelIdx];
+    float mc = float(canonical.M);
+    float p_c_yc = canonical.TargetPdf;
+
+    // 1. Gather up to K = 5 valid spatial neighbors within a 24-pixel disk.
+    uint2 validPx[SPATIAL_NEIGHBORS];
+    float3 validN[SPATIAL_NEIGHBORS];
+    float3 validWorldPos[SPATIAL_NEIGHBORS];
+    float3 validAlbedo[SPATIAL_NEIGHBORS];
+    float validRoughness[SPATIAL_NEIGHBORS];
+    float validMetallic[SPATIAL_NEIGHBORS];
+    RestirReservoirGpu validRes[SPATIAL_NEIGHBORS];
+    uint validCount = 0u;
+
+    float bnBase = SampleBlueNoise(px, p.FrameIndex + 7u, p.BlueNoiseSrv);
+    [unroll]
+    for (uint s = 0u; s < SPATIAL_NEIGHBORS; s++)
+    {
+        float angle = (bnBase + float(s) / float(SPATIAL_NEIGHBORS)) * (2.0f * PI);
+        float radius = sqrt((float(s) + 0.35f + Rand01(rng) * 0.65f) / float(SPATIAL_NEIGHBORS)) * SPATIAL_RADIUS_PX;
+        int2 nbPx = int2(px) + int2(round(float2(cos(angle), sin(angle)) * radius));
+        if (nbPx.x < 0 || nbPx.x >= int(p.Width) || nbPx.y < 0 || nbPx.y >= int(p.Height))
+        {
+            continue;
+        }
+        if (nbPx.x == int(px.x) && nbPx.y == int(px.y))
+        {
+            continue;
+        }
+
+        float nbRawDepth = depthTex.Load(int3(nbPx, 0));
+        if (nbRawDepth <= 1e-6f)
+        {
+            continue;
+        }
+        float nbLinearZ = LinearizeReverseZ(nbRawDepth, p.ZNear, p.ZFar);
+        if (abs(linearZ - nbLinearZ) / max(linearZ, 0.1f) > DEPTH_REJECT_REL)
+        {
+            continue;
+        }
+
+        float4 nbNr = normRoughTex.Load(int3(nbPx, 0));
+        float nbNLen2 = dot(nbNr.xyz, nbNr.xyz);
+        if (nbNLen2 < 1e-6f)
+        {
+            continue;
+        }
+        float3 nbN = nbNr.xyz * rsqrt(nbNLen2);
+        if (dot(N, nbN) < NORMAL_REJECT_DOT)
+        {
+            continue;
+        }
+
+        RestirReservoirGpu nbR = spatialIn[uint(nbPx.y) * p.Width + uint(nbPx.x)];
+        if (nbR.M == 0u || nbR.LightIdx >= p.LightCount)
+        {
+            continue;
+        }
+
+        float4 nbAm = albMetTex.Load(int3(nbPx, 0));
+        float2 nbUv = (float2(nbPx) + 0.5f) / size;
+
+        validPx[validCount] = uint2(nbPx);
+        validN[validCount] = nbN;
+        validWorldPos[validCount] = ReconstructWorldPos(nbUv, nbRawDepth, cam.InvViewProjUnjittered);
+        validAlbedo[validCount] = nbAm.rgb;
+        validRoughness[validCount] = clamp(nbNr.w, 0.05f, 1.0f);
+        validMetallic[validCount] = saturate(nbAm.a);
+        validRes[validCount] = nbR;
+        validCount++;
+    }
+
+    // 2. Combine canonical + valid neighbors using exact Bitterli 2022 Pairwise MIS.
+    RestirReservoirGpu finalR = canonical;
+    if (validCount > 0u)
+    {
+        RestirReservoirGpu combined = EmptyReservoir();
+        float invTotal = 1.0f / float(validCount + 1u);
+        float m_c_sum = 1.0f;
+        uint mSum = canonical.M;
+
+        [loop]
+        for (uint i = 0u; i < validCount; i++)
+        {
+            RestirReservoirGpu nbR = validRes[i];
+            float m_i_count = float(nbR.M);
+            mSum += nbR.M;
+
+            float p_c_yi = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, lights[nbR.LightIdx]);
+            float p_i_yi = max(nbR.TargetPdf, 0.0f);
+            float denomI = p_i_yi * m_i_count + p_c_yi * mc;
+            float m_i = (denomI > 1e-8f) ? (invTotal * (p_i_yi * m_i_count) / denomI) : 0.0f;
+
+            if (IsFinitePositive(nbR.W) && p_c_yi > 0.0f)
+            {
+                UpdateReservoir(combined, nbR.LightIdx, m_i * p_c_yi * nbR.W, p_c_yi, rng);
+            }
+
+            if (canonical.M > 0u && canonical.LightIdx < p.LightCount)
+            {
+                float3 nbV = normalize(cam.CameraPos - validWorldPos[i]);
+                float p_i_yc = EvalTargetPdf(
+                    validWorldPos[i], validN[i], nbV,
+                    validAlbedo[i], validRoughness[i], validMetallic[i],
+                    lights[canonical.LightIdx]);
+                float denomC = p_c_yc * mc + p_i_yc * m_i_count;
+                m_c_sum += (denomC > 1e-8f) ? ((p_c_yc * mc) / denomC) : 1.0f;
+            }
+            else
+            {
+                m_c_sum += 1.0f;
+            }
+        }
+
+        float m_c = m_c_sum * invTotal;
+        if (IsFinitePositive(canonical.W) && p_c_yc > 0.0f && canonical.LightIdx < p.LightCount)
+        {
+            UpdateReservoir(combined, canonical.LightIdx, m_c * p_c_yc * canonical.W, p_c_yc, rng);
+        }
+
+        combined.M = min(mSum, MAX_COMBINED_M);
+        combined.W = IsFinitePositive(combined.TargetPdf)
+            ? (combined.WeightSum / combined.TargetPdf)
+            : 0.0f;
+        finalR = combined;
+    }
+
+    if (!isfinite(finalR.W) || finalR.W < 0.0f)
+    {
+        finalR.W = 0.0f;
+        finalR.WeightSum = 0.0f;
+    }
+
+    // Store updated reservoir for next frame's temporal history.
+    currOut[pixelIdx] = finalR;
+
+    // 3. Final screen-space visibility check & additive shading directly into HdrUav.
+    if (finalR.W > 0.0f && finalR.LightIdx < p.LightCount)
+    {
+        RestirLightGpu winLight = lights[finalR.LightIdx];
+        float bnVis = SampleBlueNoise(px, p.FrameIndex + 13u, p.BlueNoiseSrv);
+        float vis = TraceScreenSpaceVisibility(
+            worldPos, N, winLight.Position, linearZ,
+            depthTex, cam, p.ZNear, p.ZFar, p.Width, p.Height, bnVis);
+        if (vis > 0.0f)
+        {
+            float3 contrib = EvalBrdfLight(worldPos, N, V, albedo, roughness, metallic, winLight) * finalR.W;
+            if (all(isfinite(contrib)))
+            {
+                RWTexture2D<float4> hdrUav = ResourceDescriptorHeap[gRoot.HdrUav];
+                float4 prev = hdrUav[px];
+                hdrUav[px] = float4(prev.rgb + contrib, prev.a);
+            }
+        }
+    }
+}

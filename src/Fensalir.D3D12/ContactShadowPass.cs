@@ -8,11 +8,16 @@ using Vortice.DXGI;
 namespace Fensalir.D3D12;
 
 /// <summary>
-/// Async Compute screen-space contact shadows raymarched along the directional sun vector
-/// against Reverse-Z depth. Outputs an <see cref="Format.R8_UNorm"/> visibility mask SRV.
+/// Async Compute true screen-space contact shadows raymarched in UV space along the projected
+/// directional sun vector against Reverse-Z depth. Outputs an <see cref="Format.R8_UNorm"/>
+/// visibility mask SRV with zero per-step projection multiplies and no distance fadeout.
 /// </summary>
 public sealed unsafe class ContactShadowPass : IDisposable
 {
+    public const float DefaultScreenRayLength = 0.08f;
+    public const float DefaultThicknessScale = 0.03f;
+    public const float DefaultBiasScale = 0.004f;
+
     private readonly BindlessHeap bindless;
     private readonly ID3D12PipelineState? pso;
     private readonly ID3D12Resource?[] paramsBuffers;
@@ -118,6 +123,10 @@ public sealed unsafe class ContactShadowPass : IDisposable
     public D3D12TrackedResource MaskTarget => maskTarget!;
     public BindlessSrv ContactShadowSrv => maskSrv;
 
+    /// <summary>
+    /// Backward-compatible overload used by Cut 4/5/6 tests; forwards to the true screen-space
+    /// UV marcher using sensible depth-proportional defaults.
+    /// </summary>
     public void RecordCompute(
         ID3D12GraphicsCommandList computeCmd,
         int frameSlotIndex,
@@ -126,10 +135,44 @@ public sealed unsafe class ContactShadowPass : IDisposable
         Matrix4x4 proj,
         Matrix4x4 invProj,
         Vector3 directionToSunWorld,
-        float rayLength = 1.1f,
-        float thickness = 0.14f,
-        float bias = 0.015f,
+        float rayLength,
+        float thickness,
+        float bias,
         float strength = 0.85f)
+    {
+        _ = rayLength;
+        _ = thickness;
+        _ = bias;
+        RecordComputeScreenSpace(
+            computeCmd,
+            frameSlotIndex,
+            depthSrv,
+            view,
+            proj,
+            invProj,
+            directionToSunWorld,
+            screenRayLength: DefaultScreenRayLength,
+            thicknessScale: DefaultThicknessScale,
+            biasScale: DefaultBiasScale,
+            strength: strength,
+            blueNoiseSrv: null,
+            frameIndex: 0u);
+    }
+
+    public void RecordComputeScreenSpace(
+        ID3D12GraphicsCommandList computeCmd,
+        int frameSlotIndex,
+        BindlessSrv depthSrv,
+        Matrix4x4 view,
+        Matrix4x4 proj,
+        Matrix4x4 invProj,
+        Vector3 directionToSunWorld,
+        float screenRayLength = DefaultScreenRayLength,
+        float thicknessScale = DefaultThicknessScale,
+        float biasScale = DefaultBiasScale,
+        float strength = 0.85f,
+        BindlessSrv? blueNoiseSrv = null,
+        uint frameIndex = 0u)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -141,14 +184,16 @@ public sealed unsafe class ContactShadowPass : IDisposable
             InvProj = invProj,
             Proj = proj,
             SunDirView = sunDirView,
-            RayLength = rayLength,
+            ScreenRayLength = screenRayLength,
             DepthSrv = depthSrv.Index,
             OutputUav = maskUav.Index,
             Width = Width,
             Height = Height,
-            Thickness = thickness,
-            Bias = bias,
+            ThicknessScale = thicknessScale,
+            BiasScale = biasScale,
             Strength = strength,
+            BlueNoiseSrv = blueNoiseSrv is { IsValid: true } bn ? bn.Index : uint.MaxValue,
+            FrameIndex = frameIndex,
         };
         var pb = paramsBuffers[frameSlotIndex]!;
         var mapped = (byte*)pb.Map<byte>(0);
@@ -196,14 +241,18 @@ public sealed unsafe class ContactShadowPass : IDisposable
         public Matrix4x4 InvProj;
         public Matrix4x4 Proj;
         public Vector3 SunDirView;
-        public float RayLength;
+        public float ScreenRayLength;
         public uint DepthSrv;
         public uint OutputUav;
         public uint Width;
         public uint Height;
-        public float Thickness;
-        public float Bias;
+        public float ThicknessScale;
+        public float BiasScale;
         public float Strength;
-        public float Pad0;
+        public uint BlueNoiseSrv;
+        public uint FrameIndex;
+        public uint Pad0;
+        public uint Pad1;
+        public uint Pad2;
     }
 }

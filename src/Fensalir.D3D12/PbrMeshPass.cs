@@ -54,6 +54,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
 {
     public const Format HdrFormat = Format.R16G16B16A16_Float;
     public const Format VelocityFormat = Format.R16G16_Float;
+    public const Format NormalRoughnessFormat = Format.R16G16B16A16_Float;
+    public const Format AlbedoMetallicFormat = Format.R8G8B8A8_UNorm;
     public const Format DepthFormat = Format.D32_Float;
     public const Format DepthTypelessFormat = Format.R32_Typeless;
     public const Format DepthSrvFormat = Format.R32_Float;
@@ -75,10 +77,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
     private D3D12TrackedResource? hdrColor;
     private D3D12TrackedResource? velocityTarget;
+    private D3D12TrackedResource? normalRoughnessTarget;
+    private D3D12TrackedResource? albedoMetallicTarget;
     private D3D12TrackedResource? depthTarget;
     private BindlessSrv hdrColorSrv = BindlessSrv.Invalid;
     private BindlessUav hdrColorUav = BindlessUav.Invalid;
     private BindlessSrv velocitySrv = BindlessSrv.Invalid;
+    private BindlessSrv normalRoughnessSrv = BindlessSrv.Invalid;
+    private BindlessSrv albedoMetallicSrv = BindlessSrv.Invalid;
     private BindlessSrv depthSrv = BindlessSrv.Invalid;
 
     private readonly ID3D12Resource?[] instanceBuffers;
@@ -178,7 +184,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 DepthStencilState = depthState,
                 InputLayout = new InputLayoutDescription([]),
                 PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [HdrFormat, VelocityFormat],
+                RenderTargetFormats = [HdrFormat, VelocityFormat, NormalRoughnessFormat, AlbedoMetallicFormat],
                 DepthStencilFormat = DepthFormat,
                 SampleDescription = new SampleDescription(1, 0),
             };
@@ -249,7 +255,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
 
             rtvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
-                DescriptorHeapType.RenderTargetView, 2, DescriptorHeapFlags.None));
+                DescriptorHeapType.RenderTargetView, 4, DescriptorHeapFlags.None));
             rtvHeap.Name = "Fensalir.PbrRtvHeap";
             rtvIncrementSize = fensalirDevice.Device.GetDescriptorHandleIncrementSize(DescriptorHeapType.RenderTargetView);
 
@@ -258,7 +264,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             dsvHeap.Name = "Fensalir.PbrDsvHeap";
             dsvIncrementSize = fensalirDevice.Device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
 
-            (hdrColor, hdrColorSrv, hdrColorUav, velocityTarget, velocitySrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
+            (hdrColor, hdrColorSrv, hdrColorUav, velocityTarget, velocitySrv, normalRoughnessTarget, normalRoughnessSrv, albedoMetallicTarget, albedoMetallicSrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
 
             var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
             var camStride = (ulong)Unsafe.SizeOf<PbrFrameCameraGpu>();
@@ -356,10 +362,16 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public BindlessUav HdrColorUav => hdrColorUav;
     public D3D12TrackedResource VelocityTarget => velocityTarget!;
     public BindlessSrv VelocitySrv => velocitySrv;
+    public D3D12TrackedResource NormalRoughnessTarget => normalRoughnessTarget!;
+    public BindlessSrv NormalRoughnessSrv => normalRoughnessSrv;
+    public D3D12TrackedResource AlbedoMetallicTarget => albedoMetallicTarget!;
+    public BindlessSrv AlbedoMetallicSrv => albedoMetallicSrv;
     public D3D12TrackedResource DepthTarget => depthTarget!;
     public BindlessSrv DepthSrv => depthSrv;
     public CpuDescriptorHandle HdrRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle VelocityRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)rtvIncrementSize;
+    public CpuDescriptorHandle NormalRoughnessRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)(rtvIncrementSize * 2u);
+    public CpuDescriptorHandle AlbedoMetallicRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)(rtvIncrementSize * 3u);
     public CpuDescriptorHandle DepthDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle DepthReadOnlyDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize;
     public BindlessSrv GetFrameCameraSrv(int frameSlotIndex) => frameCameraSrvs[frameSlotIndex];
@@ -749,25 +761,31 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
         velocityTarget!.Transition(commandList, ResourceStates.RenderTarget);
+        normalRoughnessTarget!.Transition(commandList, ResourceStates.RenderTarget);
+        albedoMetallicTarget!.Transition(commandList, ResourceStates.RenderTarget);
         var hdrRtv = HdrRtv;
         var velRtv = VelocityRtv;
+        var normRtv = NormalRoughnessRtv;
+        var albRtv = AlbedoMetallicRtv;
         var dsv = DepthDsv;
 
         if (usedDepthPrepass)
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthRead);
-            commandList.OMSetRenderTargets([hdrRtv, velRtv], DepthReadOnlyDsv);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv, normRtv, albRtv], DepthReadOnlyDsv);
         }
         else
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
-            commandList.OMSetRenderTargets([hdrRtv, velRtv], dsv);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv, normRtv, albRtv], dsv);
             // Reverse-Z clear depth = 0.0f (far plane).
             commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
         }
 
         commandList.ClearRenderTargetView(hdrRtv, clearColor);
         commandList.ClearRenderTargetView(velRtv, new Color4(0f, 0f, 0f, 0f));
+        commandList.ClearRenderTargetView(normRtv, new Color4(0f, 0f, 0f, 0f));
+        commandList.ClearRenderTargetView(albRtv, new Color4(0f, 0f, 0f, 0f));
 
         commandList.RSSetViewport(new Viewport(0, 0, Width, Height, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)Width, (int)Height));
@@ -868,19 +886,23 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
         velocityTarget!.Transition(commandList, ResourceStates.RenderTarget);
+        normalRoughnessTarget!.Transition(commandList, ResourceStates.RenderTarget);
+        albedoMetallicTarget!.Transition(commandList, ResourceStates.RenderTarget);
         var hdrRtv = HdrRtv;
         var velRtv = VelocityRtv;
+        var normRtv = NormalRoughnessRtv;
+        var albRtv = AlbedoMetallicRtv;
         var dsv = DepthDsv;
 
         if (usedDepthPrepass)
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthRead);
-            commandList.OMSetRenderTargets([hdrRtv, velRtv], DepthReadOnlyDsv);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv, normRtv, albRtv], DepthReadOnlyDsv);
         }
         else
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
-            commandList.OMSetRenderTargets([hdrRtv, velRtv], dsv);
+            commandList.OMSetRenderTargets([hdrRtv, velRtv, normRtv, albRtv], dsv);
             if (clearTargets)
             {
                 commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
@@ -891,6 +913,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         {
             commandList.ClearRenderTargetView(hdrRtv, clearColor);
             commandList.ClearRenderTargetView(velRtv, new Color4(0f, 0f, 0f, 0f));
+            commandList.ClearRenderTargetView(normRtv, new Color4(0f, 0f, 0f, 0f));
+            commandList.ClearRenderTargetView(albRtv, new Color4(0f, 0f, 0f, 0f));
         }
 
         commandList.RSSetViewport(new Viewport(0, 0, Width, Height, 0f, 1f));
@@ -931,6 +955,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessUav ColorUav,
         D3D12TrackedResource Velocity,
         BindlessSrv VelocitySrv,
+        D3D12TrackedResource NormalRoughness,
+        BindlessSrv NormalRoughnessSrv,
+        D3D12TrackedResource AlbedoMetallic,
+        BindlessSrv AlbedoMetallicSrv,
         D3D12TrackedResource Depth,
         BindlessSrv DepthSrv) CreateTargets(
         ID3D12Device device,
@@ -991,6 +1019,54 @@ public sealed unsafe class PbrMeshPass : IDisposable
             Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
         });
 
+        var normDesc = ResourceDescription.Texture2D(
+            NormalRoughnessFormat,
+            width,
+            height,
+            arraySize: 1,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.AllowRenderTarget);
+        var normRes = device.CreateCommittedResource(
+            HeapType.Default,
+            normDesc,
+            ResourceStates.RenderTarget,
+            new ClearValue(NormalRoughnessFormat, new Color4(0f, 0f, 0f, 0f)));
+        var normTracked = new D3D12TrackedResource(normRes, ResourceStates.RenderTarget, "Fensalir.PbrNormalRoughness");
+        device.CreateRenderTargetView(normRes, null, rtvHeap.GetCPUDescriptorHandleForHeapStart() + (int)(rtvIncrementSize * 2u));
+        var nSrv = bindless.AllocateSrv(normRes, new ShaderResourceViewDescription
+        {
+            Format = NormalRoughnessFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        var albDesc = ResourceDescription.Texture2D(
+            AlbedoMetallicFormat,
+            width,
+            height,
+            arraySize: 1,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.AllowRenderTarget);
+        var albRes = device.CreateCommittedResource(
+            HeapType.Default,
+            albDesc,
+            ResourceStates.RenderTarget,
+            new ClearValue(AlbedoMetallicFormat, new Color4(0f, 0f, 0f, 0f)));
+        var albTracked = new D3D12TrackedResource(albRes, ResourceStates.RenderTarget, "Fensalir.PbrAlbedoMetallic");
+        device.CreateRenderTargetView(albRes, null, rtvHeap.GetCPUDescriptorHandleForHeapStart() + (int)(rtvIncrementSize * 3u));
+        var aSrv = bindless.AllocateSrv(albRes, new ShaderResourceViewDescription
+        {
+            Format = AlbedoMetallicFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
         var depthDesc = ResourceDescription.Texture2D(
             DepthTypelessFormat,
             width,
@@ -1037,7 +1113,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
         });
 
-        return (colorTracked, srv, colorUav, velTracked, vSrv, depthTracked, dSrv);
+        return (colorTracked, srv, colorUav, velTracked, vSrv, normTracked, nSrv, albTracked, aSrv, depthTracked, dSrv);
     }
 
     public void Dispose()
@@ -1088,6 +1164,16 @@ public sealed unsafe class PbrMeshPass : IDisposable
             bindless.Free(depthSrv);
             depthSrv = BindlessSrv.Invalid;
         }
+        if (albedoMetallicSrv.IsValid)
+        {
+            bindless.Free(albedoMetallicSrv);
+            albedoMetallicSrv = BindlessSrv.Invalid;
+        }
+        if (normalRoughnessSrv.IsValid)
+        {
+            bindless.Free(normalRoughnessSrv);
+            normalRoughnessSrv = BindlessSrv.Invalid;
+        }
         if (velocitySrv.IsValid)
         {
             bindless.Free(velocitySrv);
@@ -1105,6 +1191,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
         hdrColor?.Dispose();
         velocityTarget?.Dispose();
+        normalRoughnessTarget?.Dispose();
+        albedoMetallicTarget?.Dispose();
         depthTarget?.Dispose();
         if (linearClampSampler.IsValid)
         {

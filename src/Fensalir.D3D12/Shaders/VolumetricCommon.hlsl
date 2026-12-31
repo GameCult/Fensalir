@@ -438,9 +438,11 @@ float3 BlackbodyRgb(float tempK)
         b = 1.0f;
     }
 
-    // Convert approximate sRGB curve to linear and apply smooth Stefan-Boltzmann-inspired ramp.
+    // Convert approximate sRGB curve to linear and apply Stefan-Boltzmann T^4 intensity ramp.
     float3 lin = pow(max(float3(r, g, b), 0.0f), 2.2f);
-    float intensity = pow(saturate((tempK - 650.0f) / 2200.0f), 1.85f);
+    float tNorm = saturate((tempK - 650.0f) / 2750.0f);
+    float t2 = tNorm * tNorm;
+    float intensity = t2 * t2 * 2.2f; // T^4 curve: 3400K white-hot core, 2200K golden licks, 1300K deep orange-red tips
     return lin * intensity;
 }
 
@@ -685,11 +687,22 @@ void SampleBrickmapMedium(
     sigmaT = float3(density, density, density);
     if (emissiveBoost > 0.0f && tempK > 650.0f)
     {
-        // Hot incandescent core inside fireballs/plumes, cooler glowing smoky rim.
-        float coreTemp = tempK * lerp(0.76f, 1.24f, saturate(baseDensity * 0.45f));
+        // Upward-stretched turbulent curl for sharp flickering flame tongues.
+        float3 tongueP = float3(displacedPos.x * 2.25f, displacedPos.y * 0.95f - params.TimeSeconds * 2.6f, displacedPos.z * 2.25f);
+        float tongueNoise = Tri3D(tongueP, 0.55f, params.TimeSeconds * 0.85f);
+        float fuelSignal = baseDensity * lerp(0.55f, 1.55f, saturate(tongueNoise * 2.1f));
+        float flameMask = smoothstep(0.42f, 0.98f, fuelSignal);
+        float coreMask = smoothstep(0.85f, 1.65f, fuelSignal);
+
+        // Temperature stratification: white-hot core (3400K) -> golden-yellow mid-licks (2200K) -> orange-red tips (1300K).
+        float coreTemp = lerp(1300.0f, max(tempK, 2200.0f), flameMask);
+        coreTemp = lerp(coreTemp, max(tempK * 1.28f, 3400.0f), coreMask);
+
         float soot = 1.0f / (1.0f + 1.15f * density);
         sigmaS = albedo * (density * omega0 * soot);
-        emission = BlackbodyRgb(coreTemp) * emissiveBoost * density * lerp(0.75f, 1.55f, saturate(baseDensity * 0.5f));
+        float smokeFade = 1.0f - flameMask;
+        sigmaT = float3(density, density, density) * lerp(0.65f, 1.15f, smokeFade);
+        emission = BlackbodyRgb(coreTemp) * emissiveBoost * density * flameMask * lerp(0.85f, 1.85f, coreMask);
     }
     else
     {

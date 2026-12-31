@@ -121,6 +121,8 @@ struct PsOut
 {
     float4 Color : SV_Target0;
     float2 Velocity : SV_Target1;
+    float4 NormalRoughness : SV_Target2;
+    float4 AlbedoMetallic : SV_Target3;
 };
 
 float DistributionGgx(float nDotH, float roughness)
@@ -474,5 +476,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
     PsOut o;
     o.Color = float4(color, 1.0f);
     o.Velocity = velocityUv;
+    o.NormalRoughness = float4(normalize(n), roughness);
+    o.AlbedoMetallic = float4(saturate(baseColor.rgb), metallic);
     return o;
 }

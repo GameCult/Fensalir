@@ -5,19 +5,19 @@
 
 struct SkyRootConstants
 {
-    row_major float4x4 InvViewProj; // 16
-    float3 SunDir;                  // 3  (19)
-    float SunIntensity;             // 1  (20)
-    uint SkyViewSrv;                // 1  (21)
-    uint TransmittanceSrv;          // 1  (22)
-    uint ClampSamplerIdx;           // 1  (23)
-    uint SkyViewSamplerIdx;         // 1  (24)
-    float HorizonElevRad;           // 1  (25)
-    float SkyExposure;              // 1  (26)
-    float3 SunColor;                // 3  (29)
-    float PlanetRadiusM;            // 1  (30)
-    float AtmosphereRadiusM;        // 1  (31)
-    float ObserverAltM;             // 1  (32)
+    row_major float4x4 InvViewProj; // Offset   0 (0..15)
+    float3 SunDir;                  // Offset  64 (16..18)
+    float SunIntensity;             // Offset  76 (19)
+    uint SkyViewSrv;                // Offset  80 (20)
+    uint TransmittanceSrv;          // Offset  84 (21)
+    uint ClampSamplerIdx;           // Offset  88 (22)
+    uint SkyViewSamplerIdx;         // Offset  92 (23)
+    float3 SunColor;                // Offset  96 (24..26)
+    float PlanetRadiusM;            // Offset 108 (27)
+    float HorizonElevRad;           // Offset 112 (28)
+    float SkyExposure;              // Offset 116 (29)
+    float AtmosphereRadiusM;        // Offset 120 (30)
+    float ObserverAltM;             // Offset 124 (31)
 };
 
 ConstantBuffer<SkyRootConstants> gRoot : register(b0);

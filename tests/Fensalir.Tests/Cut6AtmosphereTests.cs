@@ -43,11 +43,13 @@ public sealed class Cut6AtmosphereTests
         var tFootprint = GetRgba16fFootprint(AtmospherePass.TransmittanceWidth, AtmospherePass.TransmittanceHeight, out var tSize);
         var mFootprint = GetRgba16fFootprint(AtmospherePass.MultiScatteringWidth, AtmospherePass.MultiScatteringHeight, out var mSize);
         var sFootprint = GetRgba16fFootprint(AtmospherePass.SkyViewWidth, AtmospherePass.SkyViewHeight, out var sSize);
+        var hdrFootprint = GetRgba16fFootprint(w, h, out var hdrSize);
 
         using var tReadback = CreateReadbackBuffer(device.Device, tSize);
         using var mReadback = CreateReadbackBuffer(device.Device, mSize);
         using var sNoonReadback = CreateReadbackBuffer(device.Device, sSize);
         using var sSunsetReadback = CreateReadbackBuffer(device.Device, sSize);
+        using var hdrSunsetReadback = CreateReadbackBuffer(device.Device, hdrSize);
 
         var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1.0f, 0.1f, 200f);
         var viewNoon = Matrix4x4.CreateLookAt(Vector3.Zero, new Vector3(noonSunDir.X, 0.12f, noonSunDir.Z), Vector3.UnitY);
@@ -87,7 +89,8 @@ public sealed class Cut6AtmosphereTests
         Assert.True(atmospherePass.IsDirty);
 
         var sunsetSunDir = sunsetPreset.SunDir;
-        var viewSunset = Matrix4x4.CreateLookAt(Vector3.Zero, new Vector3(sunsetSunDir.X, 0.08f, sunsetSunDir.Z), Vector3.UnitY);
+        // Aim camera directly at the low sunset sun disc so SkyAtmosphere.ps.hlsl evaluates SunColor + Transmittance.
+        var viewSunset = Matrix4x4.CreateLookAt(Vector3.Zero, sunsetSunDir, Vector3.UnitY);
         var viewProjSunset = viewSunset * proj;
         Assert.True(Matrix4x4.Invert(viewProjSunset, out var invViewProjSunset));
 
@@ -111,6 +114,13 @@ public sealed class Cut6AtmosphereTests
             skyPass.Record(cmd, pbrPass, invViewProjSunset, atmospherePass, sunsetSunDir, sunIntensity: 18f, skyExposure: 1.4f);
 
             CopyLut(cmd, atmospherePass.SkyViewTex, sSunsetReadback, sFootprint);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyTextureRegion(
+                new TextureCopyLocation(hdrSunsetReadback, hdrFootprint),
+                0, 0, 0,
+                new TextureCopyLocation(pbrPass.HdrColor.Resource, 0),
+                null);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
 
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
@@ -129,6 +139,23 @@ public sealed class Cut6AtmosphereTests
         var mPixels = ReadRgba16f(mReadback, mFootprint, AtmospherePass.MultiScatteringWidth, AtmospherePass.MultiScatteringHeight, "MultiScattering");
         var sNoonPixels = ReadRgba16f(sNoonReadback, sFootprint, AtmospherePass.SkyViewWidth, AtmospherePass.SkyViewHeight, "SkyViewNoon");
         var sSunsetPixels = ReadRgba16f(sSunsetReadback, sFootprint, AtmospherePass.SkyViewWidth, AtmospherePass.SkyViewHeight, "SkyViewSunset");
+        var hdrSunsetPixels = ReadRgba16f(hdrSunsetReadback, hdrFootprint, w, h, "HdrSunsetSky");
+
+        // Verify SkyPass HdrColor readback (looking directly at sunset sun disc): finite, non-zero, bounded.
+        var hdrMax = 0f;
+        var hdrNonZero = 0;
+        foreach (var p in hdrSunsetPixels)
+        {
+            var lum = MathF.Max(p.X, MathF.Max(p.Y, p.Z));
+            if (lum > 1e-4f)
+            {
+                hdrNonZero++;
+            }
+            hdrMax = MathF.Max(hdrMax, lum);
+        }
+        Assert.True(
+            hdrNonZero == hdrSunsetPixels.Length && hdrMax > 0.05f && hdrMax < 50.0f,
+            $"Expected finite non-zero bounded SkyPass HDR output (sun disc view). nonZero={hdrNonZero}/{hdrSunsetPixels.Length}, max={hdrMax:F4}");
 
         Assert.True(tPixels.Length > 0 && mPixels.Length > 0 && sNoonPixels.Length > 0 && sSunsetPixels.Length > 0);
 

@@ -102,10 +102,10 @@ public sealed unsafe class SkyPass : IDisposable
             TransmittanceSrv = atmospherePass.TransmittanceSrv.Index,
             ClampSamplerIdx = atmospherePass.ClampSamplerIdx,
             SkyViewSamplerIdx = atmospherePass.SkyViewSamplerIdx,
-            HorizonElevRad = atmospherePass.HorizonElevRad,
-            SkyExposure = skyExposure,
             SunColor = sunColor ?? new Vector3(1.0f, 0.98f, 0.94f),
             PlanetRadiusM = atmoParams.PlanetRadiusM,
+            HorizonElevRad = atmospherePass.HorizonElevRad,
+            SkyExposure = skyExposure,
             AtmosphereRadiusM = atmoParams.AtmosphereRadiusM,
             ObserverAltM = atmoParams.ObserverAltM,
         };
@@ -131,18 +131,18 @@ public sealed unsafe class SkyPass : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct SkyRootConstants
     {
-        public Matrix4x4 InvViewProj;    // 16
-        public Vector3 SunDir;           // 3  (19)
-        public float SunIntensity;       // 1  (20)
-        public uint SkyViewSrv;          // 1  (21)
-        public uint TransmittanceSrv;    // 1  (22)
-        public uint ClampSamplerIdx;     // 1  (23)
-        public uint SkyViewSamplerIdx;   // 1  (24)
-        public float HorizonElevRad;     // 1  (25)
-        public float SkyExposure;        // 1  (26)
-        public Vector3 SunColor;         // 3  (29)
-        public float PlanetRadiusM;      // 1  (30)
-        public float AtmosphereRadiusM;  // 1  (31)
-        public float ObserverAltM;       // 1  (32)
+        public Matrix4x4 InvViewProj;    // Offset   0 (0..15)
+        public Vector3 SunDir;           // Offset  64 (16..18)
+        public float SunIntensity;       // Offset  76 (19)
+        public uint SkyViewSrv;          // Offset  80 (20)
+        public uint TransmittanceSrv;    // Offset  84 (21)
+        public uint ClampSamplerIdx;     // Offset  88 (22)
+        public uint SkyViewSamplerIdx;   // Offset  92 (23)
+        public Vector3 SunColor;         // Offset  96 (24..26)
+        public float PlanetRadiusM;      // Offset 108 (27)
+        public float HorizonElevRad;     // Offset 112 (28)
+        public float SkyExposure;        // Offset 116 (29)
+        public float AtmosphereRadiusM;  // Offset 120 (30)
+        public float ObserverAltM;       // Offset 124 (31)
     }
 }

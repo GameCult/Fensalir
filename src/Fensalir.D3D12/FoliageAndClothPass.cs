@@ -16,6 +16,7 @@ namespace Fensalir.D3D12;
 /// </summary>
 public sealed unsafe class FoliageAndClothPass : IDisposable
 {
+    public const int MaxBatchesPerCategoryPerFrame = 32;
     private const int DefaultMaxInstancesPerCategory = 256;
     private const int BarkSlot = 0;
     private const int LeavesSlot = 1;
@@ -63,6 +64,9 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
     private readonly BindlessSrv[] paramSrvs;
     private readonly ID3D12Resource?[] instanceBuffers;
     private readonly BindlessSrv[] instanceSrvs;
+    private readonly int[] paramCursors;
+    private readonly int[] instanceCursors;
+    private readonly FoliageBatchSlice[] lastSlices;
 
     private readonly List<FoliageMeshHandle> ownedMeshes = [];
     private bool disposed;
@@ -92,6 +96,9 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         paramSrvs = new BindlessSrv[frameCount * CategoryCount];
         instanceBuffers = new ID3D12Resource?[frameCount * CategoryCount];
         instanceSrvs = new BindlessSrv[frameCount * CategoryCount];
+        paramCursors = new int[frameCount * CategoryCount];
+        instanceCursors = new int[frameCount * CategoryCount];
+        lastSlices = new FoliageBatchSlice[frameCount * CategoryCount];
         Array.Fill(paramSrvs, BindlessSrv.Invalid);
         Array.Fill(instanceSrvs, BindlessSrv.Invalid);
 
@@ -140,7 +147,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
                 for (var c = 0; c < CategoryCount; c++)
                 {
                     var idx = f * CategoryCount + c;
-                    (paramBuffers[idx], paramSrvs[idx]) = CreateUploadBuffer<FoliageParamsGpu>(1, $"Fensalir.FoliageParams[{f},{c}]");
+                    (paramBuffers[idx], paramSrvs[idx]) = CreateUploadBuffer<FoliageParamsGpu>(MaxBatchesPerCategoryPerFrame, $"Fensalir.FoliageParams[{f},{c}]");
                     (instanceBuffers[idx], instanceSrvs[idx]) = CreateUploadBuffer<FoliageInstanceGpu>(DefaultMaxInstancesPerCategory, $"Fensalir.FoliageInst[{f},{c}]");
                 }
             }
@@ -166,6 +173,15 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
 
     public FoliageMeshHandle UploadMesh(ReadOnlySpan<FoliageVertexGpu> vertices, ReadOnlySpan<uint> indices, string debugName = "FoliageMesh")
     {
+        if (vertices.Length == 0)
+        {
+            throw new ArgumentException("Vertex span must not be empty.", nameof(vertices));
+        }
+        if (indices.Length == 0)
+        {
+            throw new ArgumentException("Index span must not be empty.", nameof(indices));
+        }
+
         var vStride = (uint)Unsafe.SizeOf<FoliageVertexGpu>();
         var vbBytes = (ulong)vertices.Length * vStride;
         var vb = device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(vbBytes), ResourceStates.GenericRead);
@@ -200,16 +216,34 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         return handle;
     }
 
-    public void UpdateBark(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
+    /// <summary>
+    /// Resets per-category append cursors for <paramref name="frameSlotIndex"/> so multiple
+    /// <c>Update*</c> + <c>Record*</c> batches can be issued in the same frame slot without aliasing.
+    /// </summary>
+    public void BeginFrame(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var baseIdx = frameSlotIndex * CategoryCount;
+        for (var c = 0; c < CategoryCount; c++)
+        {
+            paramCursors[baseIdx + c] = 0;
+            instanceCursors[baseIdx + c] = 0;
+            lastSlices[baseIdx + c] = default;
+        }
+    }
+
+    public FoliageBatchSlice UpdateBark(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
         => UploadCategory(frameSlotIndex, BarkSlot, in paramsData, instances);
 
-    public void UpdateLeaves(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
+    public FoliageBatchSlice UpdateLeaves(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
         => UploadCategory(frameSlotIndex, LeavesSlot, in paramsData, instances);
 
-    public void UpdateImpostors(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
+    public FoliageBatchSlice UpdateImpostors(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
         => UploadCategory(frameSlotIndex, ImpostorSlot, in paramsData, instances);
 
-    public void UpdateFlags(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
+    public FoliageBatchSlice UpdateFlags(int frameSlotIndex, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
         => UploadCategory(frameSlotIndex, FlagSlot, in paramsData, instances);
 
     public void RecordDepthPrepass(
@@ -233,13 +267,13 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         cmd.SetGraphicsRootSignature(bindless.RootSignature);
 
         if (barkMesh is not null && barkCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, BarkSlot, barkDepthPso!, barkMesh, barkCount, barkAlbedoSrv, barkNormalSrv);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, BarkSlot, barkDepthPso!, barkMesh, ResolveSlice(frameSlotIndex, BarkSlot, barkCount), barkAlbedoSrv, barkNormalSrv);
         if (leafMesh is not null && leafCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, LeavesSlot, leavesDepthMaskPso!, leafMesh, leafCount, leafAlbedoSrv, BindlessSrv.Invalid);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, LeavesSlot, leavesDepthMaskPso!, leafMesh, ResolveSlice(frameSlotIndex, LeavesSlot, leafCount), leafAlbedoSrv, BindlessSrv.Invalid);
         if (impostorMesh is not null && impostorCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, ImpostorSlot, impostorDepthMaskPso!, impostorMesh, impostorCount, impostorAlbedoSrv, impostorNormalSrv);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, ImpostorSlot, impostorDepthMaskPso!, impostorMesh, ResolveSlice(frameSlotIndex, ImpostorSlot, impostorCount), impostorAlbedoSrv, impostorNormalSrv);
         if (flagMesh is not null && flagCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, FlagSlot, flagDepthPso!, flagMesh, flagCount, BindlessSrv.Invalid, BindlessSrv.Invalid);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, FlagSlot, flagDepthPso!, flagMesh, ResolveSlice(frameSlotIndex, FlagSlot, flagCount), BindlessSrv.Invalid, BindlessSrv.Invalid);
     }
 
     public void RecordMainPass(
@@ -271,13 +305,62 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         cmd.SetGraphicsRootSignature(bindless.RootSignature);
 
         if (barkMesh is not null && barkCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, BarkSlot, useDepthPrepassReadOnly ? barkPrepassShadedPso! : barkPso!, barkMesh, barkCount, barkAlbedoSrv, barkNormalSrv);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, BarkSlot, useDepthPrepassReadOnly ? barkPrepassShadedPso! : barkPso!, barkMesh, ResolveSlice(frameSlotIndex, BarkSlot, barkCount), barkAlbedoSrv, barkNormalSrv);
         if (leafMesh is not null && leafCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, LeavesSlot, useDepthPrepassReadOnly ? leavesPrepassShadedPso! : leavesPso!, leafMesh, leafCount, leafAlbedoSrv, BindlessSrv.Invalid);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, LeavesSlot, useDepthPrepassReadOnly ? leavesPrepassShadedPso! : leavesPso!, leafMesh, ResolveSlice(frameSlotIndex, LeavesSlot, leafCount), leafAlbedoSrv, BindlessSrv.Invalid);
         if (impostorMesh is not null && impostorCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, ImpostorSlot, useDepthPrepassReadOnly ? impostorPrepassShadedPso! : impostorPso!, impostorMesh, impostorCount, impostorAlbedoSrv, impostorNormalSrv);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, ImpostorSlot, useDepthPrepassReadOnly ? impostorPrepassShadedPso! : impostorPso!, impostorMesh, ResolveSlice(frameSlotIndex, ImpostorSlot, impostorCount), impostorAlbedoSrv, impostorNormalSrv);
         if (flagMesh is not null && flagCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, FlagSlot, useDepthPrepassReadOnly ? flagPrepassShadedPso! : flagPso!, flagMesh, flagCount, BindlessSrv.Invalid, BindlessSrv.Invalid);
+            DrawCategory(cmd, frameSlotIndex, pbrPass, FlagSlot, useDepthPrepassReadOnly ? flagPrepassShadedPso! : flagPso!, flagMesh, ResolveSlice(frameSlotIndex, FlagSlot, flagCount), BindlessSrv.Invalid, BindlessSrv.Invalid);
+    }
+
+    public void RecordFlagBatch(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        FoliageMeshHandle flagMesh,
+        FoliageBatchSlice slice,
+        bool depthPrepassOnly = false,
+        bool useDepthPrepassReadOnly = false)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+        ArgumentNullException.ThrowIfNull(pbrPass);
+        ArgumentNullException.ThrowIfNull(flagMesh);
+        if (slice.InstanceCount == 0)
+        {
+            return;
+        }
+
+        if (depthPrepassOnly)
+        {
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            cmd.OMSetRenderTargets([], pbrPass.DepthDsv);
+        }
+        else
+        {
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            pbrPass.VelocityTarget.Transition(cmd, ResourceStates.RenderTarget);
+            pbrPass.NormalRoughnessTarget.Transition(cmd, ResourceStates.RenderTarget);
+            pbrPass.AlbedoMetallicTarget.Transition(cmd, ResourceStates.RenderTarget);
+            pbrPass.DepthTarget.Transition(cmd, useDepthPrepassReadOnly ? ResourceStates.DepthRead : ResourceStates.DepthWrite);
+            var rtvs = new[] { pbrPass.HdrRtv, pbrPass.VelocityRtv, pbrPass.NormalRoughnessRtv, pbrPass.AlbedoMetallicRtv };
+            cmd.OMSetRenderTargets(rtvs, useDepthPrepassReadOnly ? pbrPass.DepthReadOnlyDsv : pbrPass.DepthDsv);
+        }
+
+        cmd.RSSetViewport(new Viewport(0, 0, pbrPass.Width, pbrPass.Height, 0f, 1f));
+        cmd.RSSetScissorRect(new RectI(0, 0, (int)pbrPass.Width, (int)pbrPass.Height));
+        cmd.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        bindless.Bind(cmd);
+        cmd.SetGraphicsRootSignature(bindless.RootSignature);
+
+        var pso = depthPrepassOnly ? flagDepthPso! : (useDepthPrepassReadOnly ? flagPrepassShadedPso! : flagPso!);
+        DrawCategory(cmd, frameSlotIndex, pbrPass, FlagSlot, pso, flagMesh, slice, BindlessSrv.Invalid, BindlessSrv.Invalid);
+    }
+
+    private FoliageBatchSlice ResolveSlice(int frameSlotIndex, int categorySlot, uint overrideCount)
+    {
+        var last = lastSlices[frameSlotIndex * CategoryCount + categorySlot];
+        return new FoliageBatchSlice(last.ParamsIndex, last.BaseInstance, overrideCount);
     }
 
     private void DrawCategory(
@@ -287,7 +370,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         int categorySlot,
         ID3D12PipelineState pso,
         FoliageMeshHandle mesh,
-        uint instanceCount,
+        FoliageBatchSlice slice,
         BindlessSrv albedoSrv,
         BindlessSrv normalSrv)
     {
@@ -305,35 +388,50 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
             NormalTexSrv = normalSrv.Index,
             LinearClampSampler = linearClampSampler.Index,
             LinearWrapSampler = linearWrapSampler.Index,
-            BaseInstance = 0u,
+            BaseInstance = slice.BaseInstance,
             DrawIndex = (uint)categorySlot,
+            ParamsIndex = slice.ParamsIndex,
         };
-        cmd.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
-        cmd.DrawInstanced(mesh.IndexCount, instanceCount, 0u, 0u);
+        cmd.SetGraphicsRoot32BitConstants(0, 13, &rc, 0);
+        cmd.DrawInstanced(mesh.IndexCount, slice.InstanceCount, 0u, 0u);
     }
 
-    private void UploadCategory(int frameSlotIndex, int categorySlot, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
+    private FoliageBatchSlice UploadCategory(int frameSlotIndex, int categorySlot, in FoliageParamsGpu paramsData, ReadOnlySpan<FoliageInstanceGpu> instances)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
-        if (instances.Length > DefaultMaxInstancesPerCategory)
-        {
-            throw new ArgumentOutOfRangeException(nameof(instances), instances.Length, $"Max {DefaultMaxInstancesPerCategory} instances per category.");
-        }
 
         var idx = frameSlotIndex * CategoryCount + categorySlot;
+        var paramOffset = paramCursors[idx];
+        if (paramOffset >= MaxBatchesPerCategoryPerFrame)
+        {
+            throw new InvalidOperationException($"Exceeded MaxBatchesPerCategoryPerFrame ({MaxBatchesPerCategoryPerFrame}) for frame {frameSlotIndex}, category {categorySlot}. Call BeginFrame(frameSlotIndex) at the start of each frame.");
+        }
+
+        var baseInstance = instanceCursors[idx];
+        if (baseInstance + instances.Length > DefaultMaxInstancesPerCategory)
+        {
+            throw new InvalidOperationException($"Exceeded DefaultMaxInstancesPerCategory ({DefaultMaxInstancesPerCategory}) for frame {frameSlotIndex}, category {categorySlot}. Call BeginFrame(frameSlotIndex) at the start of each frame.");
+        }
+
         var pBuf = paramBuffers[idx]!;
-        var pMap = pBuf.Map<FoliageParamsGpu>(0, 1);
-        pMap[0] = paramsData;
+        var pMap = pBuf.Map<FoliageParamsGpu>(0, MaxBatchesPerCategoryPerFrame);
+        pMap[paramOffset] = paramsData;
         pBuf.Unmap(0, null);
 
         if (instances.Length > 0)
         {
             var iBuf = instanceBuffers[idx]!;
-            var iMap = iBuf.Map<FoliageInstanceGpu>(0, instances.Length);
-            instances.CopyTo(iMap);
+            var iMap = iBuf.Map<FoliageInstanceGpu>(0, DefaultMaxInstancesPerCategory);
+            instances.CopyTo(iMap.Slice(baseInstance, instances.Length));
             iBuf.Unmap(0, null);
         }
+
+        paramCursors[idx] = paramOffset + 1;
+        instanceCursors[idx] = baseInstance + instances.Length;
+        var slice = new FoliageBatchSlice((uint)paramOffset, (uint)baseInstance, (uint)instances.Length);
+        lastSlices[idx] = slice;
+        return slice;
     }
 
     private ID3D12PipelineState CreateMrtPso(byte[] vs, byte[] ps, CullMode cullMode, bool writeDepth, string name)

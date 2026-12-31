@@ -21,6 +21,7 @@ struct FoliageRoot
     uint LinearWrapSampler;  // 9
     uint BaseInstance;       // 10
     uint DrawIndex;          // 11
+    uint ParamsIndex;        // 12
 };
 
 ConstantBuffer<FoliageRoot> gRoot : register(b0);

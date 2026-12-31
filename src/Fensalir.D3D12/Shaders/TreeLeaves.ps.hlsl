@@ -21,6 +21,7 @@ struct FoliageRoot
     uint LinearWrapSampler;  // 9
     uint BaseInstance;       // 10
     uint DrawIndex;          // 11
+    uint ParamsIndex;        // 12
 };
 
 ConstantBuffer<FoliageRoot> gRoot : register(b0);
@@ -183,7 +184,7 @@ void DepthMaskMain(PsIn input)
 {
     StructuredBuffer<FoliageParamsGpu> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
     SamplerState clampSamp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
 
     float4 tex = SampleLeafManualMip(input.Uv, clampSamp);
     float alpha = p.AlbedoColor.a * tex.a;
@@ -202,7 +203,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
 
     PbrFrameCameraGpu cam = camBuf[0];
     FrameLightingDataGpu fl = flBuf[0];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
 
     float4 tex = SampleLeafManualMip(input.Uv, clampSamp);
     float alpha = p.AlbedoColor.a * tex.a;

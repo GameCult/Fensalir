@@ -18,6 +18,7 @@ struct FoliageRoot
     uint LinearWrapSampler;  // 9
     uint BaseInstance;       // 10
     uint DrawIndex;          // 11
+    uint ParamsIndex;        // 12
 };
 
 ConstantBuffer<FoliageRoot> gRoot : register(b0);
@@ -151,7 +152,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     SamplerState clampSamp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
 
     PbrFrameCameraGpu cam = camBuf[0];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
     FoliageInstanceGpu inst = instBuf[gRoot.BaseInstance + instanceId];
     uint vIdx = idxBuf[vertexId];
     FoliageVertexGpu v = vertBuf[vIdx];
@@ -169,7 +170,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     float3 prevWorldPos = mul(float4(localPrev, 1.0f), inst.PrevModel).xyz;
 
     // Perturb local normal subtly along wave slope for richer fold shading
-    float3 localN = normalize(v.Normal + float3(-waveSlopeCurr * 0.35f, 0.0f, 0.0f));
+    float3 localN = normalize(v.Normal + float3(waveSlopeCurr * 0.35f, 0.0f, 0.0f));
     float3 worldN = normalize(mul(float4(localN, 0.0f), inst.Model).xyz);
 
     float4 clipPos = mul(float4(currWorldPos, 1.0f), cam.ViewProjJittered);

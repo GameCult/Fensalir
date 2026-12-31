@@ -85,6 +85,7 @@ public sealed class Cut10bTreesAndClothTests
 
             pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
             pbrPass.UpdateFrameLighting(slot.Index, emptyLighting);
+            foliagePass.BeginFrame(slot.Index);
             foliagePass.UpdateFlags(slot.Index, FoliageParamsGpu.DefaultFlag(t, prevT, FlagKind.Valais13Star), instances);
 
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
@@ -248,6 +249,7 @@ public sealed class Cut10bTreesAndClothTests
             var prevT = f == 0 ? 0.0f : 0.0f;
 
             pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            foliagePass.BeginFrame(slot.Index);
             foliagePass.UpdateBark(slot.Index, FoliageParamsGpu.DefaultBark(t, prevT, TreeBarkSpecies.Default), barkInstances);
             foliagePass.UpdateLeaves(slot.Index, FoliageParamsGpu.DefaultLeaves(t, prevT, backlightStrength: 0.85f), leafInstances);
             foliagePass.UpdateImpostors(slot.Index, FoliageParamsGpu.DefaultImpostor(t, prevT, scale: 4.2f, backlightStrength: 0.85f), impostorInstances);
@@ -345,6 +347,140 @@ public sealed class Cut10bTreesAndClothTests
         var bgra = device.ReadHeadlessBgraPixels();
         PngImageWriter.WriteBgra(proofPath, (int)ProofWidth, (int)ProofHeight, bgra);
         Assert.True(File.Exists(proofPath) && new FileInfo(proofPath).Length > 10_000);
+    }
+
+    [Fact]
+    public void FlagCloth_MultipleDrawsPerFrameSlot_DoNotClobber()
+    {
+        const uint w = 640;
+        const uint h = 360;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var foliagePass = new FoliageAndClothPass(device, bindless, frameCount: frameRing.FrameCount);
+
+        var (flagVerts, flagIdx) = FoliageAndClothPass.BuildClothFlagMesh(width: 3.0f, height: 2.0f, segX: 16, segY: 10);
+        var flagMesh = foliagePass.UploadMesh(flagVerts, flagIdx, "MultiDrawFlag");
+
+        var camPos = new Vector3(0f, 0f, 7.5f);
+        var target = new Vector3(0f, 0f, 0f);
+        var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(45f * (MathF.PI / 180f), (float)w / h, 0.25f, 100f);
+        var viewProj = view * proj;
+
+        var emptyLighting = new FrameLightingDataGpu
+        {
+            IrradianceSrv = BindlessSrv.Invalid.Index,
+            PmremSrv = BindlessSrv.Invalid.Index,
+            BrdfLutSrv = BindlessSrv.Invalid.Index,
+            ShadowDataSrv = BindlessSrv.Invalid.Index,
+            AoSrv = BindlessSrv.Invalid.Index,
+            ContactShadowSrv = BindlessSrv.Invalid.Index,
+            LightBufferSrv = BindlessSrv.Invalid.Index,
+            TileLightHeaderSrv = BindlessSrv.Invalid.Index,
+            TileLightIndicesSrv = BindlessSrv.Invalid.Index,
+            ViewportWidth = w,
+            ViewportHeight = h,
+        };
+
+        var valaisModel = Matrix4x4.CreateTranslation(-3.6f, 0f, 0f);
+        var sionModel = Matrix4x4.CreateTranslation(0.6f, 0f, 0f);
+        // InstanceCustom.z = -1f forces shader to read paramsBuf[gRoot.ParamsIndex].Mode!
+        var valaisInst = new[]
+        {
+            new FoliageInstanceGpu
+            {
+                Model = valaisModel,
+                PrevModel = valaisModel,
+                InstanceCustom = new Vector4(0f, 0.0f, -1f, 1f),
+                TintAndOffset = Vector4.Zero,
+            },
+        };
+        var sionInst = new[]
+        {
+            new FoliageInstanceGpu
+            {
+                Model = sionModel,
+                PrevModel = sionModel,
+                InstanceCustom = new Vector4(0f, 0.25f, -1f, 1f),
+                TintAndOffset = Vector4.Zero,
+            },
+        };
+
+        var albFp = GetPlacedFootprint(device.Device, PbrMeshPass.AlbedoMetallicFormat, w, h, out var albBytes);
+        using var albRb = CreateReadback(device.Device, albBytes);
+
+        var slot = frameRing.BeginFrame();
+        pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+        pbrPass.UpdateFrameLighting(slot.Index, emptyLighting);
+
+        foliagePass.BeginFrame(slot.Index);
+        var valaisSlice = foliagePass.UpdateFlags(slot.Index, FoliageParamsGpu.DefaultFlag(0.15f, 0.0f, FlagKind.Valais13Star), valaisInst);
+        var sionSlice = foliagePass.UpdateFlags(slot.Index, FoliageParamsGpu.DefaultFlag(0.15f, 0.0f, FlagKind.Sion2Star), sionInst);
+
+        Assert.Equal(0u, valaisSlice.ParamsIndex);
+        Assert.Equal(1u, sionSlice.ParamsIndex);
+        Assert.Equal(0u, valaisSlice.BaseInstance);
+        Assert.Equal(1u, sionSlice.BaseInstance);
+
+        using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+        ClearGbuffer(cmd, pbrPass);
+
+        foliagePass.RecordFlagBatch(cmd, slot.Index, pbrPass, flagMesh, valaisSlice, depthPrepassOnly: true);
+        foliagePass.RecordFlagBatch(cmd, slot.Index, pbrPass, flagMesh, sionSlice, depthPrepassOnly: true);
+
+        foliagePass.RecordFlagBatch(cmd, slot.Index, pbrPass, flagMesh, valaisSlice, useDepthPrepassReadOnly: true);
+        foliagePass.RecordFlagBatch(cmd, slot.Index, pbrPass, flagMesh, sionSlice, useDepthPrepassReadOnly: true);
+
+        CopyTex2DSub(cmd, pbrPass.AlbedoMetallicTarget, 0, albRb, albFp);
+        cmd.Close();
+        device.DirectQueue.ExecuteCommandList(cmd);
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+        var alb = ReadRgba8(albRb, albFp, w, h);
+
+        bool IsWhite(int px, int py)
+        {
+            var i = (py * (int)w + px) * 4;
+            return alb[i] > 100 && alb[i + 1] > 100 && alb[i + 2] > 100;
+        }
+        bool IsRed(int px, int py)
+        {
+            var i = (py * (int)w + px) * 4;
+            return alb[i] > 90 && alb[i] > alb[i + 1] * 2;
+        }
+
+        // Valais (left flag, white hoist / red fly): bottom-left quadrant must be mostly WHITE, bottom-right mostly RED
+        int leftWhite = 0, leftRed = 0;
+        for (var y = (int)(h * 0.62); y < (int)(h * 0.70); y++)
+        {
+            for (var x = (int)(w * 0.14); x < (int)(w * 0.28); x++)
+            {
+                if (IsWhite(x, y)) leftWhite++;
+                if (IsRed(x, y)) leftRed++;
+            }
+        }
+        Assert.True(leftWhite > leftRed * 2 && leftWhite > 100,
+            $"Expected Valais hoist bottom-left to be white (batch 1 must not be clobbered into Sion red bottom!), got white={leftWhite}, red={leftRed}");
+
+        // Sion (right flag, white upper chief / red lower field): bottom-left of right flag must be RED, top-center WHITE
+        int rightBotRed = 0, rightBotWhite = 0;
+        for (var y = (int)(h * 0.62); y < (int)(h * 0.70); y++)
+        {
+            for (var x = (int)(w * 0.58); x < (int)(w * 0.72); x++)
+            {
+                if (IsRed(x, y)) rightBotRed++;
+                if (IsWhite(x, y)) rightBotWhite++;
+            }
+        }
+        Assert.True(rightBotRed > rightBotWhite * 2 && rightBotRed > 100,
+            $"Expected Sion lower field bottom-left to be red (batch 2 must read paramsBuf[1]), got red={rightBotRed}, white={rightBotWhite}");
     }
 
     private static void ClearGbuffer(ID3D12GraphicsCommandList cmd, PbrMeshPass pbrPass)

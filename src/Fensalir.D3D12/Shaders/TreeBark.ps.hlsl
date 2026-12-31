@@ -21,6 +21,7 @@ struct FoliageRoot
     uint LinearWrapSampler;  // 9
     uint BaseInstance;       // 10
     uint DrawIndex;          // 11
+    uint ParamsIndex;        // 12
 };
 
 ConstantBuffer<FoliageRoot> gRoot : register(b0);
@@ -191,7 +192,7 @@ PsOut main(PsIn input)
 
     PbrFrameCameraGpu cam = camBuf[0];
     FrameLightingDataGpu fl = flBuf[0];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
 
     float3 tex = float3(0.7f, 0.65f, 0.58f);
     if (gRoot.AlbedoTexSrv != INVALID_BINDLESS)

@@ -20,6 +20,7 @@ struct FoliageRoot
     uint LinearWrapSampler;  // 9
     uint BaseInstance;       // 10
     uint DrawIndex;          // 11
+    uint ParamsIndex;        // 12
 };
 
 ConstantBuffer<FoliageRoot> gRoot : register(b0);
@@ -185,7 +186,7 @@ void DepthMaskMain(PsIn input)
 {
     StructuredBuffer<FoliageParamsGpu> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
     SamplerState clampSamp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
 
     if (gRoot.AlbedoTexSrv == INVALID_BINDLESS)
     {
@@ -211,7 +212,7 @@ PsOut main(PsIn input)
 
     PbrFrameCameraGpu cam = camBuf[0];
     FrameLightingDataGpu fl = flBuf[0];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
 
     float2 frameSize = 1.0f / max(float2(2.0f, 2.0f), p.ImpostorParams.xy);
     float2 atlasA = atlas_uv(input.UvA, input.FrameA, frameSize);

@@ -18,6 +18,7 @@ struct FoliageRoot
     uint LinearWrapSampler;  // 9
     uint BaseInstance;       // 10
     uint DrawIndex;          // 11
+    uint ParamsIndex;        // 12
 };
 
 ConstantBuffer<FoliageRoot> gRoot : register(b0);
@@ -141,7 +142,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     SamplerState clampSamp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
 
     PbrFrameCameraGpu cam = camBuf[0];
-    FoliageParamsGpu p = paramsBuf[0];
+    FoliageParamsGpu p = paramsBuf[gRoot.ParamsIndex];
     FoliageInstanceGpu inst = instBuf[gRoot.BaseInstance + instanceId];
     uint vIdx = idxBuf[vertexId];
     FoliageVertexGpu v = vertBuf[vIdx];

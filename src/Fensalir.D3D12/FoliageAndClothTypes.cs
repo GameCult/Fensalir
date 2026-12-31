@@ -27,7 +27,7 @@ public enum FlagKind : uint
 }
 
 /// <summary>
-/// 64-byte bindless vertex layout shared by <see cref="FoliageAndClothPass"/> shaders.
+/// 80-byte bindless vertex layout shared by <see cref="FoliageAndClothPass"/> shaders.
 /// Color encodes (r = AO / outer_crown, g = flex, b = limb_phase, a = norm_h).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -156,7 +156,14 @@ internal struct FoliageRootConstants
     public uint LinearWrapSampler;
     public uint BaseInstance;
     public uint DrawIndex;
+    public uint ParamsIndex;
 }
+
+/// <summary>
+/// Non-aliasing slice descriptor returned by <see cref="FoliageAndClothPass"/> <c>Update*</c> calls
+/// so multiple draws per category can coexist in the same frame slot without overwriting offset 0.
+/// </summary>
+public readonly record struct FoliageBatchSlice(uint ParamsIndex, uint BaseInstance, uint InstanceCount);
 
 /// <summary>
 /// Uploaded bindless mesh handle owned by <see cref="FoliageAndClothPass"/> or a caller.

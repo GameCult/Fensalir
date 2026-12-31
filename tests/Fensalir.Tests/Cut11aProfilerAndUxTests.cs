@@ -134,9 +134,48 @@ public sealed class Cut11aProfilerAndUxTests
         {
             Assert.InRange(bowls[i].X, expectedCenters[i].X - 0.05f, expectedCenters[i].X + 0.05f);
             Assert.InRange(bowls[i].Z, expectedCenters[i].Y - 0.05f, expectedCenters[i].Y + 0.05f);
-            // Emitter base in BuildEmitters is center.Y + 0.04f; must sit inside the bowl cavity (not floating above rim).
-            var flameBaseY = bowls[i].Y + 0.04f;
+            // Emitter base in BuildEmitters is center.Y + 0.08f; must sit cleanly inside the bowl rim (no under-bowl spill).
+            var flameBaseY = bowls[i].Y + 0.08f;
             Assert.InRange(flameBaseY, bowlMinY, bowlRimY);
         }
+    }
+
+    [Fact]
+    public void CornerBasinEmittersAndVpls_SitInsideActualSponzaPrim95Bounds()
+    {
+        // Actual Sponza.gltf mesh[0] prim[95] (node scale 0.008) 4 carved octagonal stone corner basins:
+        //   rim top Y = 1.0641, inner lip radius = 0.4345
+        //   NW=(-9.6176, -3.5922), SW=(-9.6176, 3.2303), NE=(8.9576, -3.5922), SE=(8.9576, 3.2303)
+        const float basinRimY = 1.0641f;
+        const float innerLipRadius = 0.4345f;
+
+        var basins = SponzaShowcaseRunner.DefaultCornerBasins;
+        var bowls = SponzaShowcaseRunner.DefaultDistantCourtyardBowls;
+        Assert.Equal(4, basins.Length);
+
+        var expectedCenters = new[]
+        {
+            new Vector2(-9.6176f, -3.5922f),
+            new Vector2(-9.6176f,  3.2303f),
+            new Vector2( 8.9576f, -3.5922f),
+            new Vector2( 8.9576f,  3.2303f),
+        };
+
+        var emitters = SponzaShowcaseRunner.BuildEmitters(basins, bowls);
+        Assert.Equal(6, emitters.Length);
+
+        for (var i = 0; i < basins.Length; i++)
+        {
+            Assert.InRange(basins[i].X, expectedCenters[i].X - 0.02f, expectedCenters[i].X + 0.02f);
+            Assert.InRange(basins[i].Z, expectedCenters[i].Y - 0.02f, expectedCenters[i].Y + 0.02f);
+            Assert.InRange(basins[i].Y, basinRimY - 0.01f, basinRimY + 0.01f);
+
+            // Flame base must start just below the stone rim and well inside the inner lip radius.
+            Assert.InRange(emitters[i].PosA.Y, basinRimY - 0.12f, basinRimY);
+            Assert.True(emitters[i].RadiusA < innerLipRadius * 0.75f);
+        }
+
+        var vpls = SponzaShowcaseRunner.BuildBrazierVpls(basins, bowls, timeSeconds: 2.0f);
+        Assert.Equal(64, vpls.Length);
     }
 }

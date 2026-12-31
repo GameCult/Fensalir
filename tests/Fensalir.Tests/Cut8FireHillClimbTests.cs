@@ -31,69 +31,53 @@ public sealed class Cut8FireHillClimbTests
 
         var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
         var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
-        var brazierGlb = Path.Combine(Path.GetTempPath(), $"fensalir-fire-climb-brazier-{Guid.NewGuid():N}.glb");
 
-        try
+        using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var blueNoise = new BlueNoiseResource(device, bindless);
+
+        using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
+        using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
+        using var skyPass = new SkyPass(device, bindless);
+        using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, SponzaShowcaseRunner.DefaultSponzaPath);
+
+        var sunDir = Vector3.Normalize(new Vector3(0.42f, 0.08f, -0.90f));
+        var sunColor = new Vector3(0.58f, 0.68f, 1.0f);
+        const float sunIntensity = 0.8f;
+        const float iblIntensity = 0.25f;
+        const float exposure = 1.35f;
+        const float bloomIntensity = 0.30f;
+
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.Sunset(sunDir), frameCount: frameRing.FrameCount);
+        using var pbrPass = new PbrMeshPass(device, bindless, width, height, frameCount: frameRing.FrameCount);
+        using var gtaoPass = new GtaoPass(device, bindless, width, height);
+        using var contactShadowPass = new ContactShadowPass(device, bindless, width, height, frameCount: frameRing.FrameCount);
+        using var volumetricPass = new VolumetricPass(
+            device, bindless, width, height,
+            marchScale: VolumetricMarchScale.Half,
+            sharedBlueNoise: blueNoise,
+            frameCount: frameRing.FrameCount);
+        using var restirPass = new RestirDiPass(
+            device, bindless, width, height,
+            sharedBlueNoise: blueNoise,
+            frameCount: frameRing.FrameCount);
+        using var taaPass = new TaaPass(device, bindless, width, height);
+        using var postPass = new PostPass(device, bindless, width, height);
+
+        var cornerBasins = SponzaShowcaseRunner.DefaultCornerBasins;
+        var distantCourtyardBowls = SponzaShowcaseRunner.DefaultDistantCourtyardBowls;
+
+        var brickCfg = VolumetricBrickmapConfig.Default;
+        var emitters = SponzaShowcaseRunner.BuildEmitters(cornerBasins, distantCourtyardBowls);
+        var drawItems = new[]
         {
-            SponzaShowcaseRunner.WriteBrazierBasketGlb(brazierGlb);
+            new PbrMeshPass.DrawItem(sponza, Matrix4x4.Identity),
+        };
 
-            using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: true, enableGpuBasedValidation: true);
-            using var bindless = new BindlessHeap(device.Device);
-            using var frameRing = new FrameRing(device.Device);
-            using var blueNoise = new BlueNoiseResource(device, bindless);
-
-            using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
-            using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
-            using var skyPass = new SkyPass(device, bindless);
-            using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, SponzaShowcaseRunner.DefaultSponzaPath);
-            using var brazier = GltfMeshLoader.LoadFromFile(device, bindless, brazierGlb);
-
-            var sunDir = Vector3.Normalize(new Vector3(0.42f, 0.08f, -0.90f));
-            var sunColor = new Vector3(0.58f, 0.68f, 1.0f);
-            const float sunIntensity = 0.8f;
-            const float iblIntensity = 0.25f;
-            const float exposure = 1.35f;
-            const float bloomIntensity = 0.30f;
-
-            using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.Sunset(sunDir), frameCount: frameRing.FrameCount);
-            using var pbrPass = new PbrMeshPass(device, bindless, width, height, frameCount: frameRing.FrameCount);
-            using var gtaoPass = new GtaoPass(device, bindless, width, height);
-            using var contactShadowPass = new ContactShadowPass(device, bindless, width, height, frameCount: frameRing.FrameCount);
-            using var volumetricPass = new VolumetricPass(
-                device, bindless, width, height,
-                marchScale: VolumetricMarchScale.Half,
-                sharedBlueNoise: blueNoise,
-                frameCount: frameRing.FrameCount);
-            using var restirPass = new RestirDiPass(
-                device, bindless, width, height,
-                sharedBlueNoise: blueNoise,
-                frameCount: frameRing.FrameCount);
-            using var taaPass = new TaaPass(device, bindless, width, height);
-            using var postPass = new PostPass(device, bindless, width, height);
-
-            var freestandingBrazierBases = new[]
-            {
-                new Vector3(0.45f, 0.0f, -3.35f),
-                new Vector3(0.85f, 0.0f,  2.95f),
-            };
-            var distantCourtyardBowls = new[]
-            {
-                new Vector3(3.90f, 1.55f, -1.76f),
-                new Vector3(3.90f, 1.55f,  1.15f),
-            };
-
-            var brickCfg = VolumetricBrickmapConfig.Default;
-            var emitters = SponzaShowcaseRunner.BuildEmitters(freestandingBrazierBases, distantCourtyardBowls);
-            var drawItems = new[]
-            {
-                new PbrMeshPass.DrawItem(sponza, Matrix4x4.Identity),
-                new PbrMeshPass.DrawItem(brazier, Matrix4x4.CreateTranslation(freestandingBrazierBases[0])),
-                new PbrMeshPass.DrawItem(brazier, Matrix4x4.CreateRotationY(0.85f) * Matrix4x4.CreateTranslation(freestandingBrazierBases[1])),
-            };
-
-            // Camera 1.85 m directly in front of the north colonnade brazier, matching close-up inspection angle.
-            var camPos = new Vector3(-1.40f, 1.10f, -3.35f);
-            var target = new Vector3(0.45f, 1.06f, -3.35f);
+        // Camera ~2.2 m directly east of the NW octagonal stone corner basin inside the north colonnade.
+        var camPos = new Vector3(-7.40f, 1.60f, -3.592f);
+        var target = cornerBasins[0] + new Vector3(0f, 0.18f, 0f);
             var aspect = (float)width / height;
             var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
             var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(fovRad, aspect, zNear, zFar);
@@ -169,7 +153,7 @@ public sealed class Cut8FireHillClimbTests
 
                     skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
 
-                    var vpls = SponzaShowcaseRunner.BuildBrazierVpls(freestandingBrazierBases, distantCourtyardBowls, timeSeconds);
+                    var vpls = SponzaShowcaseRunner.BuildBrazierVpls(cornerBasins, distantCourtyardBowls, timeSeconds);
                     restirPass.Record(cmd, slot.Index, camSrv, pbrPass, vpls, frameIdx, zNear: zNear, zFar: zFar);
                     volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
@@ -263,14 +247,6 @@ public sealed class Cut8FireHillClimbTests
                 }
             }
             Assert.True(warmPixels > 1000, $"Expected >1000 bright warm flame pixels in close-up, got {warmPixels}");
-        }
-        finally
-        {
-            if (File.Exists(brazierGlb))
-            {
-                try { File.Delete(brazierGlb); } catch { }
-            }
-        }
     }
 
     private static string FindRepoRoot()

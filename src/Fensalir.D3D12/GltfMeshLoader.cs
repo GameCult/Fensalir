@@ -119,9 +119,68 @@ public sealed class GltfGpuMesh : IDisposable
     }
 }
 
+public sealed class DecodedGltfTexture
+{
+    internal DecodedGltfTexture(
+        string name,
+        uint width,
+        uint height,
+        uint mipCount,
+        bool isSrgb,
+        List<(byte[] Data, int Width, int Height)> mips)
+    {
+        Name = name;
+        Width = width;
+        Height = height;
+        MipCount = mipCount;
+        IsSrgb = isSrgb;
+        Mips = mips;
+    }
+
+    public string Name { get; }
+    public uint Width { get; }
+    public uint Height { get; }
+    public uint MipCount { get; }
+    public bool IsSrgb { get; }
+    public IReadOnlyList<(byte[] Data, int Width, int Height)> Mips { get; }
+}
+
+public sealed class DecodedGltfAsset
+{
+    internal DecodedGltfAsset(
+        string name,
+        List<PbrVertex> vertices,
+        List<uint> indices,
+        List<PbrMaterialGpu> materials,
+        List<PbrSubMesh> subMeshes,
+        List<DecodedGltfTexture> textures,
+        Vector3 boundsMin,
+        Vector3 boundsMax)
+    {
+        Name = name;
+        Vertices = vertices;
+        Indices = indices;
+        Materials = materials;
+        SubMeshes = subMeshes;
+        Textures = textures;
+        BoundsMin = boundsMin;
+        BoundsMax = boundsMax;
+    }
+
+    public string Name { get; }
+    public IReadOnlyList<PbrVertex> Vertices { get; }
+    public IReadOnlyList<uint> Indices { get; }
+    public IReadOnlyList<PbrMaterialGpu> Materials { get; }
+    public IReadOnlyList<PbrSubMesh> SubMeshes { get; }
+    public IReadOnlyList<DecodedGltfTexture> Textures { get; }
+    public Vector3 BoundsMin { get; }
+    public Vector3 BoundsMax { get; }
+}
+
 /// <summary>
 /// Loads .glb/.gltf 2.0 assets into D3D12 default-heap buffers and bindless RGBA8 PBR textures.
-/// Uploads synchronously via a temporary command list + fence wait during asset load (outside the render loop).
+/// Supports CPU-only <see cref="DecodeFromFile"/> on background threads followed by fast
+/// <see cref="UploadToGpu"/> on the D3D12 thread.
 /// </summary>
 public sealed unsafe class GltfMeshLoader
 {
@@ -132,8 +191,16 @@ public sealed unsafe class GltfMeshLoader
         BindlessHeap bindless,
         string glbPath)
     {
-        ArgumentNullException.ThrowIfNull(fensalirDevice);
-        ArgumentNullException.ThrowIfNull(bindless);
+        var decoded = DecodeFromFile(glbPath);
+        return UploadToGpu(fensalirDevice, bindless, decoded);
+    }
+
+    /// <summary>
+    /// CPU-only glTF 2.0 decode + RGBA8 mip-pyramid generation.
+    /// Zero D3D12 calls; safe to invoke on a background worker thread.
+    /// </summary>
+    public static DecodedGltfAsset DecodeFromFile(string glbPath)
+    {
         if (!File.Exists(glbPath))
         {
             throw new FileNotFoundException($"glTF asset not found: {glbPath}", glbPath);
@@ -143,29 +210,49 @@ public sealed unsafe class GltfMeshLoader
         var indices = new List<uint>();
         var subMeshes = new List<PbrSubMesh>();
         var materialGpus = new List<PbrMaterialGpu>();
+        var textures = new List<DecodedGltfTexture>();
         var materialIndexMap = new Dictionary<Material, uint>();
         var materialFlagsMap = new Dictionary<uint, (bool DoubleSided, uint AlphaMode)>();
-        var textureSrvMap = new Dictionary<(Image Image, bool IsSrgb), uint>();
+        var textureIndexMap = new Dictionary<(Image Image, bool IsSrgb), uint>();
 
-        var resources = new List<ID3D12Resource>();
-        var uploadResources = new List<ID3D12Resource>();
-        var allocatedSrvs = new List<BindlessSrv>();
+        var model = ModelRoot.Load(glbPath);
+        var boundsMin = new Vector3(float.PositiveInfinity);
+        var boundsMax = new Vector3(float.NegativeInfinity);
 
-        var device = fensalirDevice.Device;
-        using var uploadAllocator = device.CreateCommandAllocator(CommandListType.Direct);
-        using var uploadCmd = device.CreateCommandList<ID3D12GraphicsCommandList>(
-            CommandListType.Direct,
-            uploadAllocator);
-        uploadCmd.Name = $"Fensalir.GltfUpload.{Path.GetFileName(glbPath)}";
-        var cmdClosed = false;
-
-        try
+        uint GetOrDecodeImage(Image image, bool isSrgb, bool isNormalMap)
         {
-            var model = ModelRoot.Load(glbPath);
-            var boundsMin = new Vector3(float.PositiveInfinity);
-            var boundsMax = new Vector3(float.NegativeInfinity);
+            var key = (image, isSrgb);
+            if (textureIndexMap.TryGetValue(key, out var existing))
+            {
+                return existing;
+            }
 
-            uint GetOrCreateMaterial(Material? mat)
+            var content = image.Content.Content;
+            if (content.IsEmpty)
+            {
+                return InvalidBindless;
+            }
+
+            using var stream = new MemoryStream(content.ToArray(), writable: false);
+            var decoded = ImageResult.FromStream(stream, ColorComponents.RedGreenBlueAlpha);
+            var width = (uint)Math.Max(1, decoded.Width);
+            var height = (uint)Math.Max(1, decoded.Height);
+            var mipCount = ComputeMipCount(width, height);
+            var mips = GenerateMipChain(decoded.Data, (int)width, (int)height, (int)mipCount, isSrgb, isNormalMap);
+
+            var texIndex = (uint)textures.Count;
+            textures.Add(new DecodedGltfTexture(
+                image.Name ?? texIndex.ToString(),
+                width,
+                height,
+                mipCount,
+                isSrgb,
+                mips));
+            textureIndexMap[key] = texIndex;
+            return texIndex;
+        }
+
+        uint GetOrCreateMaterial(Material? mat)
         {
             if (mat is not null && materialIndexMap.TryGetValue(mat, out var existing))
             {
@@ -203,7 +290,7 @@ public sealed unsafe class GltfMeshLoader
                     gpu.BaseColorFactor = baseChannel.Value.Color;
                     if (baseChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.BaseColorSrv = GetOrUploadImage(baseChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
+                        gpu.BaseColorSrv = GetOrDecodeImage(baseChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
                     }
                 }
 
@@ -216,7 +303,7 @@ public sealed unsafe class GltfMeshLoader
                     gpu.RoughnessFactor = roughness;
                     if (mrChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.MetallicRoughnessSrv = GetOrUploadImage(mrChannel.Value.Texture.PrimaryImage, isSrgb: false, isNormalMap: false);
+                        gpu.MetallicRoughnessSrv = GetOrDecodeImage(mrChannel.Value.Texture.PrimaryImage, isSrgb: false, isNormalMap: false);
                     }
                 }
 
@@ -226,7 +313,7 @@ public sealed unsafe class GltfMeshLoader
                     gpu.NormalScale = normalChannel.Value.GetFactor("NormalScale");
                     if (normalChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.NormalSrv = GetOrUploadImage(normalChannel.Value.Texture.PrimaryImage, isSrgb: false, isNormalMap: true);
+                        gpu.NormalSrv = GetOrDecodeImage(normalChannel.Value.Texture.PrimaryImage, isSrgb: false, isNormalMap: true);
                     }
                 }
 
@@ -239,7 +326,7 @@ public sealed unsafe class GltfMeshLoader
                     gpu.EmissiveFactorAndMetallic.Z = c.Z;
                     if (emissiveChannel.Value.Texture?.PrimaryImage is not null)
                     {
-                        gpu.EmissiveSrv = GetOrUploadImage(emissiveChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
+                        gpu.EmissiveSrv = GetOrDecodeImage(emissiveChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
                     }
                 }
             }
@@ -253,116 +340,6 @@ public sealed unsafe class GltfMeshLoader
             }
 
             return index;
-        }
-
-        uint GetOrUploadImage(Image image, bool isSrgb, bool isNormalMap)
-        {
-            var key = (image, isSrgb);
-            if (textureSrvMap.TryGetValue(key, out var existing))
-            {
-                return existing;
-            }
-
-            var content = image.Content.Content;
-            if (content.IsEmpty)
-            {
-                return InvalidBindless;
-            }
-
-            using var stream = new MemoryStream(content.ToArray(), writable: false);
-            var decoded = ImageResult.FromStream(stream, ColorComponents.RedGreenBlueAlpha);
-            var width = (uint)Math.Max(1, decoded.Width);
-            var height = (uint)Math.Max(1, decoded.Height);
-            var mipCount = ComputeMipCount(width, height);
-            var format = isSrgb ? Format.R8G8B8A8_UNorm_SRgb : Format.R8G8B8A8_UNorm;
-
-            var texDesc = ResourceDescription.Texture2D(
-                format,
-                width,
-                height,
-                arraySize: 1,
-                mipLevels: (ushort)mipCount,
-                sampleCount: 1,
-                sampleQuality: 0);
-
-            var texResource = device.CreateCommittedResource(
-                HeapType.Default,
-                texDesc,
-                ResourceStates.CopyDest);
-            texResource.Name = $"Fensalir.GltfTex.{image.Name ?? textureSrvMap.Count.ToString()}";
-            resources.Add(texResource);
-
-            // Build full CPU mip pyramid (sRGB downsampled in linear space, normal maps renormalized).
-            var mips = GenerateMipChain(decoded.Data, (int)width, (int)height, (int)mipCount, isSrgb, isNormalMap);
-
-            var footprints = new PlacedSubresourceFootPrint[mipCount];
-            ulong uploadCursor = 0;
-            for (var mip = 0; mip < mips.Count; mip++)
-            {
-                var (_, mw, mh) = mips[mip];
-                var rowBytes = (ulong)mw * 4UL;
-                var alignedRowPitch = (rowBytes + 255UL) & ~255UL;
-                uploadCursor = (uploadCursor + 511UL) & ~511UL;
-
-                footprints[mip] = new PlacedSubresourceFootPrint
-                {
-                    Offset = uploadCursor,
-                    Footprint = new SubresourceFootPrint(format, (uint)mw, (uint)mh, 1, (uint)alignedRowPitch),
-                };
-                uploadCursor += alignedRowPitch * (ulong)mh;
-            }
-
-            var uploadBuf = device.CreateCommittedResource(
-                HeapType.Upload,
-                ResourceDescription.Buffer(uploadCursor),
-                ResourceStates.GenericRead);
-            uploadResources.Add(uploadBuf);
-
-            var mapped = (byte*)uploadBuf.Map<byte>(0);
-            try
-            {
-                for (var mip = 0; mip < mips.Count; mip++)
-                {
-                    var (data, mw, mh) = mips[mip];
-                    var fp = footprints[mip];
-                    var rowBytes = mw * 4;
-                    var pitch = (int)fp.Footprint.RowPitch;
-                    var dstBase = mapped + fp.Offset;
-                    var src = data.AsSpan();
-                    for (var y = 0; y < mh; y++)
-                    {
-                        src.Slice(y * rowBytes, rowBytes)
-                            .CopyTo(new Span<byte>(dstBase + y * pitch, rowBytes));
-                    }
-                }
-            }
-            finally
-            {
-                uploadBuf.Unmap(0, null);
-            }
-
-            for (uint mip = 0; mip < mipCount; mip++)
-            {
-                var srcLoc = new TextureCopyLocation(uploadBuf, footprints[mip]);
-                var dstLoc = new TextureCopyLocation(texResource, mip);
-                uploadCmd.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
-            }
-
-            uploadCmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
-                texResource,
-                ResourceStates.CopyDest,
-                ResourceStates.PixelShaderResource));
-
-            var srv = bindless.AllocateSrv(texResource, new ShaderResourceViewDescription
-            {
-                Format = format,
-                ViewDimension = ShaderResourceViewDimension.Texture2D,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Texture2D = new Texture2DShaderResourceView { MipLevels = mipCount },
-            });
-            allocatedSrvs.Add(srv);
-            textureSrvMap[key] = srv.Index;
-            return srv.Index;
         }
 
         // Traverse scene nodes so node transforms are preserved.
@@ -440,41 +417,190 @@ public sealed unsafe class GltfMeshLoader
             GetOrCreateMaterial(null);
         }
 
-        var (vertexBuf, vertexSrv) = CreateStructuredBuffer(
-            device, uploadCmd, bindless, CollectionsMarshal.AsSpan(vertices),
-            resources, uploadResources, allocatedSrvs, $"Fensalir.GltfVB.{Path.GetFileName(glbPath)}");
-        var (indexBuf, indexSrv) = CreateStructuredBuffer(
-            device, uploadCmd, bindless, CollectionsMarshal.AsSpan(indices),
-            resources, uploadResources, allocatedSrvs, $"Fensalir.GltfIB.{Path.GetFileName(glbPath)}");
-        var (matBuf, matSrv) = CreateStructuredBuffer(
-            device, uploadCmd, bindless, CollectionsMarshal.AsSpan(materialGpus),
-            resources, uploadResources, allocatedSrvs, $"Fensalir.GltfMat.{Path.GetFileName(glbPath)}");
-        _ = vertexBuf;
-        _ = indexBuf;
-        _ = matBuf;
-
-        uploadCmd.Close();
-        cmdClosed = true;
-        fensalirDevice.DirectQueue.ExecuteCommandList(uploadCmd);
-        fensalirDevice.WaitForIdle();
-
-        foreach (var upload in uploadResources)
-        {
-            upload.Dispose();
-        }
-        uploadResources.Clear();
-
-        return new GltfGpuMesh(
-            bindless,
+        return new DecodedGltfAsset(
             Path.GetFileName(glbPath),
-            vertexSrv,
-            indexSrv,
-            matSrv,
+            vertices,
+            indices,
+            materialGpus,
             subMeshes,
+            textures,
             boundsMin,
-            boundsMax,
-            resources,
-            allocatedSrvs);
+            boundsMax);
+    }
+
+    /// <summary>
+    /// Uploads a previously decoded glTF asset to D3D12 default-heap buffers and bindless textures.
+    /// </summary>
+    public static GltfGpuMesh UploadToGpu(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless,
+        DecodedGltfAsset decoded)
+    {
+        ArgumentNullException.ThrowIfNull(fensalirDevice);
+        ArgumentNullException.ThrowIfNull(bindless);
+        ArgumentNullException.ThrowIfNull(decoded);
+
+        var resources = new List<ID3D12Resource>();
+        var uploadResources = new List<ID3D12Resource>();
+        var allocatedSrvs = new List<BindlessSrv>();
+
+        var device = fensalirDevice.Device;
+        using var uploadAllocator = device.CreateCommandAllocator(CommandListType.Direct);
+        using var uploadCmd = device.CreateCommandList<ID3D12GraphicsCommandList>(
+            CommandListType.Direct,
+            uploadAllocator);
+        uploadCmd.Name = $"Fensalir.GltfUpload.{decoded.Name}";
+        var cmdClosed = false;
+
+        try
+        {
+            var texSrvIndices = new uint[decoded.Textures.Count];
+            for (var ti = 0; ti < decoded.Textures.Count; ti++)
+            {
+                var tex = decoded.Textures[ti];
+                var format = tex.IsSrgb ? Format.R8G8B8A8_UNorm_SRgb : Format.R8G8B8A8_UNorm;
+
+                var texDesc = ResourceDescription.Texture2D(
+                    format,
+                    tex.Width,
+                    tex.Height,
+                    arraySize: 1,
+                    mipLevels: (ushort)tex.MipCount,
+                    sampleCount: 1,
+                    sampleQuality: 0);
+
+                var texResource = device.CreateCommittedResource(
+                    HeapType.Default,
+                    texDesc,
+                    ResourceStates.CopyDest);
+                texResource.Name = $"Fensalir.GltfTex.{tex.Name}";
+                resources.Add(texResource);
+
+                var footprints = new PlacedSubresourceFootPrint[tex.MipCount];
+                ulong uploadCursor = 0;
+                for (var mip = 0; mip < tex.Mips.Count; mip++)
+                {
+                    var (_, mw, mh) = tex.Mips[mip];
+                    var rowBytes = (ulong)mw * 4UL;
+                    var alignedRowPitch = (rowBytes + 255UL) & ~255UL;
+                    uploadCursor = (uploadCursor + 511UL) & ~511UL;
+
+                    footprints[mip] = new PlacedSubresourceFootPrint
+                    {
+                        Offset = uploadCursor,
+                        Footprint = new SubresourceFootPrint(format, (uint)mw, (uint)mh, 1, (uint)alignedRowPitch),
+                    };
+                    uploadCursor += alignedRowPitch * (ulong)mh;
+                }
+
+                var uploadBuf = device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(uploadCursor),
+                    ResourceStates.GenericRead);
+                uploadResources.Add(uploadBuf);
+
+                var mapped = (byte*)uploadBuf.Map<byte>(0);
+                try
+                {
+                    for (var mip = 0; mip < tex.Mips.Count; mip++)
+                    {
+                        var (data, mw, mh) = tex.Mips[mip];
+                        var fp = footprints[mip];
+                        var rowBytes = mw * 4;
+                        var pitch = (int)fp.Footprint.RowPitch;
+                        var dstBase = mapped + fp.Offset;
+                        var src = data.AsSpan();
+                        for (var y = 0; y < mh; y++)
+                        {
+                            src.Slice(y * rowBytes, rowBytes)
+                                .CopyTo(new Span<byte>(dstBase + y * pitch, rowBytes));
+                        }
+                    }
+                }
+                finally
+                {
+                    uploadBuf.Unmap(0, null);
+                }
+
+                for (uint mip = 0; mip < tex.MipCount; mip++)
+                {
+                    var srcLoc = new TextureCopyLocation(uploadBuf, footprints[mip]);
+                    var dstLoc = new TextureCopyLocation(texResource, mip);
+                    uploadCmd.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+                }
+
+                uploadCmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                    texResource,
+                    ResourceStates.CopyDest,
+                    ResourceStates.PixelShaderResource));
+
+                var srv = bindless.AllocateSrv(texResource, new ShaderResourceViewDescription
+                {
+                    Format = format,
+                    ViewDimension = ShaderResourceViewDimension.Texture2D,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Texture2D = new Texture2DShaderResourceView { MipLevels = tex.MipCount },
+                });
+                allocatedSrvs.Add(srv);
+                texSrvIndices[ti] = srv.Index;
+            }
+
+            static uint MapSrv(uint decodedIndex, uint[] srvs) =>
+                decodedIndex < (uint)srvs.Length ? srvs[decodedIndex] : InvalidBindless;
+
+            var materialGpus = new PbrMaterialGpu[decoded.Materials.Count];
+            for (var mi = 0; mi < decoded.Materials.Count; mi++)
+            {
+                var mat = decoded.Materials[mi];
+                mat.BaseColorSrv = MapSrv(mat.BaseColorSrv, texSrvIndices);
+                mat.MetallicRoughnessSrv = MapSrv(mat.MetallicRoughnessSrv, texSrvIndices);
+                mat.NormalSrv = MapSrv(mat.NormalSrv, texSrvIndices);
+                mat.EmissiveSrv = MapSrv(mat.EmissiveSrv, texSrvIndices);
+                materialGpus[mi] = mat;
+            }
+
+            var verticesSpan = decoded.Vertices is List<PbrVertex> vList
+                ? CollectionsMarshal.AsSpan(vList)
+                : decoded.Vertices.ToArray().AsSpan();
+            var indicesSpan = decoded.Indices is List<uint> iList
+                ? CollectionsMarshal.AsSpan(iList)
+                : decoded.Indices.ToArray().AsSpan();
+
+            var (vertexBuf, vertexSrv) = CreateStructuredBuffer(
+                device, uploadCmd, bindless, verticesSpan,
+                resources, uploadResources, allocatedSrvs, $"Fensalir.GltfVB.{decoded.Name}");
+            var (indexBuf, indexSrv) = CreateStructuredBuffer(
+                device, uploadCmd, bindless, indicesSpan,
+                resources, uploadResources, allocatedSrvs, $"Fensalir.GltfIB.{decoded.Name}");
+            var (matBuf, matSrv) = CreateStructuredBuffer(
+                device, uploadCmd, bindless, materialGpus.AsSpan(),
+                resources, uploadResources, allocatedSrvs, $"Fensalir.GltfMat.{decoded.Name}");
+            _ = vertexBuf;
+            _ = indexBuf;
+            _ = matBuf;
+
+            uploadCmd.Close();
+            cmdClosed = true;
+            fensalirDevice.DirectQueue.ExecuteCommandList(uploadCmd);
+            fensalirDevice.WaitForIdle();
+
+            foreach (var upload in uploadResources)
+            {
+                upload.Dispose();
+            }
+            uploadResources.Clear();
+
+            return new GltfGpuMesh(
+                bindless,
+                decoded.Name,
+                vertexSrv,
+                indexSrv,
+                matSrv,
+                decoded.SubMeshes,
+                decoded.BoundsMin,
+                decoded.BoundsMax,
+                resources,
+                allocatedSrvs);
         }
         catch
         {

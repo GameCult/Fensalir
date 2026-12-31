@@ -1,14 +1,10 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using System.Text;
 using Fensalir.Contracts.Input;
 using Fensalir.D3D12;
 using Fensalir.D3D12.Thing;
 using Fensalir.Host.Platform;
-using SharpGLTF.Memory;
-using SharpGLTF.Schema2;
 using Vortice.Direct3D12;
 using Vortice.Mathematics;
 
@@ -33,12 +29,24 @@ public static class SponzaShowcaseRunner
     /// <summary>
     /// Exact hanging courtyard vase/bowl centers derived from Sponza.gltf
     /// (mesh[0] prim[74] &amp; prim[80], node scale 0.008; bowl Y range 0.7894..1.0975).
-    /// Y=0.98 places the flame base (Y+0.04 = 1.02) squarely inside the bowl cavity below the 1.0975 rim.
+    /// Y=0.98 places the flame base (Y+0.08 = 1.06) cleanly near the top rim (1.0975) with zero under-bowl spill.
     /// </summary>
     public static readonly Vector3[] DefaultDistantCourtyardBowls =
     [
         new Vector3(3.901f, 0.98f, -1.765f),
         new Vector3(3.901f, 0.98f,  1.154f),
+    ];
+
+    /// <summary>
+    /// Exact 4 carved octagonal stone corner basin rim centers derived from Sponza.gltf
+    /// (mesh[0] prim[95], node scale 0.008; outer width 1.1916m x 1.1916m, rim top Y=1.0641, inner lip r=0.4345m).
+    /// </summary>
+    public static readonly Vector3[] DefaultCornerBasins =
+    [
+        new Vector3(-9.618f, 1.064f, -3.592f), // NW
+        new Vector3(-9.618f, 1.064f,  3.230f), // SW
+        new Vector3( 8.958f, 1.064f, -3.592f), // NE
+        new Vector3( 8.958f, 1.064f,  3.230f), // SE
     ];
 
     public static bool ShouldIgnoreMovementInput(bool lWinDown, bool rWinDown, bool altDown, bool ctrlDown) =>
@@ -267,11 +275,8 @@ public static class SponzaShowcaseRunner
             Console.WriteLine("Thing HUD skipped (thing_ffi.dll or font not found).");
         }
 
-        var brazierGlb = Path.Combine(Path.GetTempPath(), $"fensalir-sponza-brazier-{Guid.NewGuid():N}.glb");
         try
         {
-            WriteBrazierBasketGlb(brazierGlb);
-
             var input = new InputState();
             using Win32Window? window = isHeadless
                 ? null
@@ -407,7 +412,7 @@ public static class SponzaShowcaseRunner
                         device.DirectQueue.ExecuteCommandList(cmd);
                     }
 
-                    device.Present(0);
+                    device.Present(1);
                     frameRing.EndFrame(device.DirectQueue);
                     return window is null || window.PumpMessages();
                 }
@@ -423,22 +428,42 @@ public static class SponzaShowcaseRunner
                     device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
                 using var blueNoise = new BlueNoiseResource(device, bindless);
 
-                if (!PresentSplash("Loading IBL & Atmosphere..."))
+                DecodedGltfAsset? decodedSponza = null;
+                if (!isHeadless && splashPass is not null)
                 {
-                    return 0;
+                    string loadingStatus = "Decoding Sponza glTF & Textures...";
+                    var loadTask = Task.Run(() =>
+                    {
+                        var decoded = GltfMeshLoader.DecodeFromFile(options.SponzaPath);
+                        Volatile.Write(ref loadingStatus, "Reading IBL Environment Maps...");
+                        // Warm OS page cache for IBL DDS files on the worker thread so GPU load does not stall.
+                        _ = File.ReadAllBytes(irrPath);
+                        _ = File.ReadAllBytes(pmremPath);
+                        return decoded;
+                    });
+
+                    while (!loadTask.IsCompleted)
+                    {
+                        if (!PresentSplash(Volatile.Read(ref loadingStatus)))
+                        {
+                            return 0;
+                        }
+                    }
+
+                    decodedSponza = loadTask.GetAwaiter().GetResult();
+                    if (!PresentSplash("Uploading GPU Assets & Passes..."))
+                    {
+                        return 0;
+                    }
                 }
 
                 using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
                 using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
                 using var skyPass = new SkyPass(device, bindless);
 
-                if (!PresentSplash("Loading Sponza glTF..."))
-                {
-                    return 0;
-                }
-
-                using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, options.SponzaPath);
-                using var brazier = GltfMeshLoader.LoadFromFile(device, bindless, brazierGlb);
+                using var sponza = decodedSponza is not null
+                    ? GltfMeshLoader.UploadToGpu(device, bindless, decodedSponza)
+                    : GltfMeshLoader.LoadFromFile(device, bindless, options.SponzaPath);
 
                 var lightingMode = LightingMode.Twilight;
                 var restirEnabled = true;
@@ -584,23 +609,17 @@ public static class SponzaShowcaseRunner
                         : null;
                 }
 
-                // Cut 7c exact brazier placement: 2 freestanding wrought-iron basket braziers tucked behind side colonnade pillars.
-                var freestandingBrazierBases = new[]
-                {
-                    new Vector3(0.45f, 0.0f, -3.35f),
-                    new Vector3(0.85f, 0.0f,  2.95f),
-                };
+                // 4 carved octagonal stone corner basins (exact Sponza.gltf mesh[0] prim[95] rim centers).
+                var cornerBasins = DefaultCornerBasins;
 
                 // 2 distant rear courtyard hanging bowls for corridor depth (exact Sponza.gltf bounds).
                 var distantCourtyardBowls = DefaultDistantCourtyardBowls;
 
                 var sponzaBrickCfg = VolumetricBrickmapConfig.Default;
-                var emitters = BuildEmitters(freestandingBrazierBases, distantCourtyardBowls);
+                var emitters = BuildEmitters(cornerBasins, distantCourtyardBowls);
                 var drawItems = new[]
                 {
                     new PbrMeshPass.DrawItem(sponza, Matrix4x4.Identity),
-                    new PbrMeshPass.DrawItem(brazier, Matrix4x4.CreateTranslation(freestandingBrazierBases[0])),
-                    new PbrMeshPass.DrawItem(brazier, Matrix4x4.CreateRotationY(0.85f) * Matrix4x4.CreateTranslation(freestandingBrazierBases[1])),
                 };
 
                 // Initial Cut 7c camera pose.
@@ -898,22 +917,22 @@ public static class SponzaShowcaseRunner
                     Vector3 target;
                     if (motionProofMode)
                     {
-                        var brazierCenter = new Vector3(0.45f, 1.05f, -3.35f);
+                        var basinTarget = cornerBasins[0] + new Vector3(0f, 0.18f, 0f);
                         if (frameIndex <= 7)
                         {
-                            // Close-up inside north corridor (~2.1m away, clear view of freestanding brazier).
-                            camPos = new Vector3(-1.65f, 1.35f, -3.35f);
-                            target = brazierCenter;
+                            // Close-up inside north corridor (~2.2m away, clear view of NW octagonal stone corner basin).
+                            camPos = new Vector3(-7.40f, 1.60f, -3.592f);
+                            target = basinTarget;
                         }
                         else if (frameIndex <= 15)
                         {
-                            // Smooth lateral/orbit sweep inside the north corridor tracking the brazier.
+                            // Smooth lateral/orbit sweep inside the north corridor tracking the NW stone corner basin.
                             var u = (frameIndex - 7) / 8.0f;
                             camPos = new Vector3(
-                                float.Lerp(-1.65f, -1.10f, u),
-                                1.35f,
-                                float.Lerp(-3.35f, -2.75f, u));
-                            target = new Vector3(0.45f, 0.95f, -3.35f);
+                                float.Lerp(-7.40f, -7.80f, u),
+                                1.65f,
+                                float.Lerp(-3.592f, -3.05f, u));
+                            target = basinTarget;
                         }
                         else
                         {
@@ -1055,7 +1074,7 @@ public static class SponzaShowcaseRunner
                         if (restirEnabled)
                         {
                             directProfiler.BeginScope(cmd, "ReSTIR+Denoise");
-                            var vpls = BuildBrazierVpls(freestandingBrazierBases, distantCourtyardBowls, elapsedAnimTime);
+                            var vpls = BuildBrazierVpls(cornerBasins, distantCourtyardBowls, elapsedAnimTime);
                             restirDenoiser.PrepareRawTarget(cmd);
                             restirPass.Record(
                                 cmd, slot.Index, camSrv, pbrPass, vpls, frameIndex,
@@ -1216,20 +1235,6 @@ public static class SponzaShowcaseRunner
             Console.Error.WriteLine($"Sponza showcase failed ({ex.GetType().Name}): {ex.Message}");
             return 1;
         }
-        finally
-        {
-            if (File.Exists(brazierGlb))
-            {
-                try
-                {
-                    File.Delete(brazierGlb);
-                }
-                catch
-                {
-                    // Best-effort temp cleanup.
-                }
-            }
-        }
     }
 
     private static Vector3 GetForwardVector(float yaw, float pitch)
@@ -1241,52 +1246,56 @@ public static class SponzaShowcaseRunner
             MathF.Sin(yaw) * cosPitch));
     }
 
-    public static VolumetricEmitterGpu[] BuildEmitters(Vector3[] freestandingBrazierBases, Vector3[] distantCourtyardBowls)
+    public static VolumetricEmitterGpu[] BuildEmitters(Vector3[] cornerBasins, Vector3[] distantCourtyardBowls)
     {
-        var emitters = new List<VolumetricEmitterGpu>(8);
-        foreach (var basePos in freestandingBrazierBases)
+        var emitters = new List<VolumetricEmitterGpu>(cornerBasins.Length + distantCourtyardBowls.Length);
+        foreach (var rimCenter in cornerBasins)
         {
-            var bowl = basePos + new Vector3(0f, 0.72f, 0f);
+            // Start cleanly inside the upper cavity (just below the 1.064m stone rim) so zero fire clips the stone sides.
+            var basePos = rimCenter + new Vector3(0f, -0.06f, 0f);
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                bowl,
-                bowl + new Vector3(0f, 1.18f, 0f),
-                baseRadius: 0.29f,
-                tipRadius: 0.15f,
+                basePos,
+                basePos + new Vector3(0f, 0.88f, 0f),
+                baseRadius: 0.23f,
+                tipRadius: 0.08f,
                 tempK: 2600f,
-                density: 1.35f,
-                emissiveBoost: 8.0f));
+                density: 1.10f,
+                emissiveBoost: 7.2f));
         }
 
         foreach (var center in distantCourtyardBowls)
         {
+            // Trim hanging courtyard oil-bowl flames so base sits at the top of the bowl rim with zero under-bowl spill.
+            var basePos = center + new Vector3(0f, 0.08f, 0f);
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                center + new Vector3(0f, 0.04f, 0f),
-                center + new Vector3(0f, 0.85f, 0f),
-                baseRadius: 0.32f,
-                tipRadius: 0.13f,
+                basePos,
+                basePos + new Vector3(0f, 0.52f, 0f),
+                baseRadius: 0.14f,
+                tipRadius: 0.045f,
                 tempK: 2500f,
-                density: 1.25f,
-                emissiveBoost: 6.5f));
+                density: 1.05f,
+                emissiveBoost: 6.0f));
         }
 
         return emitters.ToArray();
     }
 
-    public static RestirLightGpu[] BuildBrazierVpls(Vector3[] freestandingBrazierBases, Vector3[] distantCourtyardBowls, float timeSeconds)
+    public static RestirLightGpu[] BuildBrazierVpls(Vector3[] cornerBasins, Vector3[] distantCourtyardBowls, float timeSeconds)
     {
         var vpls = new RestirLightGpu[64];
         var idx = 0;
         var animPhase = timeSeconds * 10.5f;
 
-        for (var b = 0; b < freestandingBrazierBases.Length; b++)
+        // 4 octagonal stone corner basins: 12 VPLs each = 48 VPLs.
+        for (var b = 0; b < cornerBasins.Length; b++)
         {
-            var c = freestandingBrazierBases[b] + new Vector3(0f, 0.88f, 0f);
-            for (var k = 0; k < 24; k++)
+            var c = cornerBasins[b] + new Vector3(0f, 0.16f, 0f);
+            for (var k = 0; k < 12; k++)
             {
                 var phase = animPhase + idx * 1.37f;
-                var angle = k * (MathF.Tau / 24.0f) + MathF.Sin(phase) * 0.25f;
-                var r = 0.10f + (k % 3) * 0.10f;
-                var hOff = 0.08f + (k % 4) * 0.16f + MathF.Cos(phase * 1.3f) * 0.05f;
+                var angle = k * (MathF.Tau / 12.0f) + MathF.Sin(phase) * 0.25f;
+                var r = 0.08f + (k % 3) * 0.08f;
+                var hOff = 0.06f + (k % 4) * 0.14f + MathF.Cos(phase * 1.3f) * 0.04f;
                 var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.7f);
                 var warmColor = Vector3.Lerp(
                     new Vector3(1.0f, 0.38f, 0.06f),
@@ -1297,24 +1306,25 @@ public static class SponzaShowcaseRunner
                     range: 16.0f,
                     color: warmColor,
                     intensity: 3.1f * flicker,
-                    radius: 0.20f);
+                    radius: 0.18f);
             }
         }
 
+        // 2 hanging courtyard bowls: 8 VPLs each = 16 VPLs (total = 64).
         for (var b = 0; b < distantCourtyardBowls.Length; b++)
         {
-            var c = distantCourtyardBowls[b];
+            var c = distantCourtyardBowls[b] + new Vector3(0f, 0.08f, 0f);
             for (var k = 0; k < 8; k++)
             {
                 var phase = timeSeconds * 9.5f + idx * 1.21f;
                 var angle = k * (MathF.Tau / 8.0f) + MathF.Sin(phase) * 0.2f;
                 var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.5f);
                 vpls[idx++] = RestirLightGpu.CreatePoint(
-                    c + new Vector3(MathF.Cos(angle) * 0.18f, 0.32f, MathF.Sin(angle) * 0.18f),
+                    c + new Vector3(MathF.Cos(angle) * 0.12f, 0.22f, MathF.Sin(angle) * 0.12f),
                     range: 12.0f,
                     color: new Vector3(1.0f, 0.56f, 0.16f),
-                    intensity: 2.8f * flicker,
-                    radius: 0.24f);
+                    intensity: 2.6f * flicker,
+                    radius: 0.18f);
             }
         }
 
@@ -1444,208 +1454,5 @@ public static class SponzaShowcaseRunner
         var payload = ThingSurfaceBuilder.BuildHudSurface(
             providerId, "hud", version, title, [title, subtitle], cardWidth: cardWidth);
         thingPass.AdmitAndShowSurface(providerId, $"thing:surface:{providerId}.hud", payload);
-    }
-
-    public static void WriteBrazierBasketGlb(string path)
-    {
-        var model = ModelRoot.CreateModel();
-
-        var ironMat = model.CreateMaterial("WroughtIron");
-        ironMat.InitializePBRMetallicRoughness();
-        var ironBaseColor = ironMat.FindChannel("BaseColor")!.Value;
-        ironBaseColor.Color = new Vector4(0.09f, 0.085f, 0.08f, 1.0f);
-        var ironMr = ironMat.FindChannel("MetallicRoughness")!.Value;
-        ironMr.Parameters[0].Value = 0.85f;
-        ironMr.Parameters[1].Value = 0.48f;
-
-        var logMat = model.CreateMaterial("CharredLog");
-        logMat.InitializePBRMetallicRoughness();
-        var logBaseColor = logMat.FindChannel("BaseColor")!.Value;
-        logBaseColor.Color = new Vector4(0.07f, 0.048f, 0.032f, 1.0f);
-        var logMr = logMat.FindChannel("MetallicRoughness")!.Value;
-        logMr.Parameters[0].Value = 0.0f;
-        logMr.Parameters[1].Value = 0.94f;
-
-        var ironPos = new List<Vector3>();
-        var ironNrm = new List<Vector3>();
-        var ironUv = new List<Vector2>();
-        var ironIdx = new List<uint>();
-
-        var logPos = new List<Vector3>();
-        var logNrm = new List<Vector3>();
-        var logUv = new List<Vector2>();
-        var logIdx = new List<uint>();
-
-        static void AddTubeSegment(
-            List<Vector3> pos, List<Vector3> nrm, List<Vector2> uv, List<uint> idx,
-            Vector3 p0, Vector3 p1, float r0, float r1, int sides, bool capEnds = true)
-        {
-            var axis = p1 - p0;
-            var len = axis.Length();
-            if (len < 1e-5f) return;
-            var up = axis / len;
-            var refVec = MathF.Abs(up.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
-            var right = Vector3.Normalize(Vector3.Cross(refVec, up));
-            var fwd = Vector3.Cross(up, right);
-
-            var baseIdx = (uint)pos.Count;
-            for (var s = 0; s <= sides; s++)
-            {
-                var u = (float)s / sides;
-                var ang = u * MathF.Tau;
-                var radial = right * MathF.Cos(ang) + fwd * MathF.Sin(ang);
-                pos.Add(p0 + radial * r0);
-                nrm.Add(radial);
-                uv.Add(new Vector2(u, 0f));
-
-                pos.Add(p1 + radial * r1);
-                nrm.Add(radial);
-                uv.Add(new Vector2(u, 1f));
-            }
-            for (var s = 0; s < sides; s++)
-            {
-                var i0 = baseIdx + (uint)(s * 2);
-                idx.Add(i0); idx.Add(i0 + 2); idx.Add(i0 + 1);
-                idx.Add(i0 + 1); idx.Add(i0 + 2); idx.Add(i0 + 3);
-            }
-            if (capEnds)
-            {
-                var c0 = (uint)pos.Count;
-                pos.Add(p0); nrm.Add(-up); uv.Add(new Vector2(0.5f, 0.5f));
-                for (var s = 0; s < sides; s++)
-                {
-                    var ang0 = (float)s / sides * MathF.Tau;
-                    var ang1 = (float)(s + 1) / sides * MathF.Tau;
-                    var v0 = (uint)pos.Count;
-                    pos.Add(p0 + (right * MathF.Cos(ang0) + fwd * MathF.Sin(ang0)) * r0); nrm.Add(-up); uv.Add(Vector2.Zero);
-                    pos.Add(p0 + (right * MathF.Cos(ang1) + fwd * MathF.Sin(ang1)) * r0); nrm.Add(-up); uv.Add(Vector2.UnitX);
-                    idx.Add(c0); idx.Add(v0); idx.Add(v0 + 1);
-                }
-                var c1 = (uint)pos.Count;
-                pos.Add(p1); nrm.Add(up); uv.Add(new Vector2(0.5f, 0.5f));
-                for (var s = 0; s < sides; s++)
-                {
-                    var ang0 = (float)s / sides * MathF.Tau;
-                    var ang1 = (float)(s + 1) / sides * MathF.Tau;
-                    var v0 = (uint)pos.Count;
-                    pos.Add(p1 + (right * MathF.Cos(ang0) + fwd * MathF.Sin(ang0)) * r1); nrm.Add(up); uv.Add(Vector2.Zero);
-                    pos.Add(p1 + (right * MathF.Cos(ang1) + fwd * MathF.Sin(ang1)) * r1); nrm.Add(up); uv.Add(Vector2.UnitX);
-                    idx.Add(c1); idx.Add(v0 + 1); idx.Add(v0);
-                }
-            }
-        }
-
-        static void AddTorusRing(
-            List<Vector3> pos, List<Vector3> nrm, List<Vector2> uv, List<uint> idx,
-            float y, float majorR, float tubeR, int majorSegs, int tubeSegs)
-        {
-            var baseIdx = (uint)pos.Count;
-            for (var i = 0; i <= majorSegs; i++)
-            {
-                var u = (float)i / majorSegs;
-                var theta = u * MathF.Tau;
-                var cosT = MathF.Cos(theta);
-                var sinT = MathF.Sin(theta);
-                var center = new Vector3(cosT * majorR, y, sinT * majorR);
-                var radDir = new Vector3(cosT, 0f, sinT);
-                for (var j = 0; j <= tubeSegs; j++)
-                {
-                    var v = (float)j / tubeSegs;
-                    var phi = v * MathF.Tau;
-                    var n = radDir * MathF.Cos(phi) + Vector3.UnitY * MathF.Sin(phi);
-                    pos.Add(center + n * tubeR);
-                    nrm.Add(n);
-                    uv.Add(new Vector2(u, v));
-                }
-            }
-            var stride = (uint)(tubeSegs + 1);
-            for (var i = 0; i < majorSegs; i++)
-            {
-                for (var j = 0; j < tubeSegs; j++)
-                {
-                    var a = baseIdx + (uint)i * stride + (uint)j;
-                    var b = a + stride;
-                    idx.Add(a); idx.Add(b); idx.Add(a + 1);
-                    idx.Add(a + 1); idx.Add(b); idx.Add(b + 1);
-                }
-            }
-        }
-
-        // Lower & upper iron basket rings + waist collar ring.
-        AddTorusRing(ironPos, ironNrm, ironUv, ironIdx, y: 0.34f, majorR: 0.16f, tubeR: 0.015f, majorSegs: 24, tubeSegs: 8);
-        AddTorusRing(ironPos, ironNrm, ironUv, ironIdx, y: 0.52f, majorR: 0.23f, tubeR: 0.018f, majorSegs: 28, tubeSegs: 8);
-        AddTorusRing(ironPos, ironNrm, ironUv, ironIdx, y: 0.96f, majorR: 0.37f, tubeR: 0.020f, majorSegs: 32, tubeSegs: 8);
-
-        // Bottom grate cross-bars supporting the charred logs.
-        for (var g = 0; g < 3; g++)
-        {
-            var ang = g * (MathF.PI / 3f);
-            var dir = new Vector3(MathF.Cos(ang), 0f, MathF.Sin(ang));
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, -dir * 0.22f + new Vector3(0f, 0.52f, 0f), dir * 0.22f + new Vector3(0f, 0.52f, 0f), 0.012f, 0.012f, 6);
-        }
-
-        // 3 splayed wrought-iron legs with subtle outward curve and foot pads.
-        for (var l = 0; l < 3; l++)
-        {
-            var ang = l * (MathF.Tau / 3f);
-            var dir = new Vector3(MathF.Cos(ang), 0f, MathF.Sin(ang));
-            var pFoot = dir * 0.33f + new Vector3(0f, 0.01f, 0f);
-            var pKnee = dir * 0.21f + new Vector3(0f, 0.19f, 0f);
-            var pWaist = dir * 0.16f + new Vector3(0f, 0.34f, 0f);
-            var pBowl = dir * 0.23f + new Vector3(0f, 0.52f, 0f);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, pFoot, pKnee, 0.022f, 0.020f, 8);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, pKnee, pWaist, 0.020f, 0.020f, 8);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, pWaist, pBowl, 0.020f, 0.019f, 8);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, dir * 0.33f, dir * 0.33f + new Vector3(0f, 0.025f, 0f), 0.036f, 0.030f, 8);
-        }
-
-        // 12 curved vertical iron ribs flaring outward from the lower ring to the upper rim + curled finial tips.
-        for (var r = 0; r < 12; r++)
-        {
-            var ang = r * (MathF.Tau / 12f);
-            var dir = new Vector3(MathF.Cos(ang), 0f, MathF.Sin(ang));
-            var p0 = dir * 0.22f + new Vector3(0f, 0.50f, 0f);
-            var p1 = dir * 0.27f + new Vector3(0f, 0.65f, 0f);
-            var p2 = dir * 0.33f + new Vector3(0f, 0.82f, 0f);
-            var p3 = dir * 0.38f + new Vector3(0f, 0.98f, 0f);
-            var pTip = dir * 0.43f + new Vector3(0f, 1.03f, 0f);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p0, p1, 0.013f, 0.013f, 6, capEnds: false);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p1, p2, 0.013f, 0.012f, 6, capEnds: false);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p2, p3, 0.012f, 0.011f, 6, capEnds: false);
-            AddTubeSegment(ironPos, ironNrm, ironUv, ironIdx, p3, pTip, 0.011f, 0.008f, 6, capEnds: true);
-        }
-
-        // 3 dark charred logs sitting crossed inside the iron basket.
-        AddTubeSegment(logPos, logNrm, logUv, logIdx, new Vector3(-0.18f, 0.56f, -0.10f), new Vector3(0.20f, 0.86f, 0.08f), 0.055f, 0.044f, 9);
-        AddTubeSegment(logPos, logNrm, logUv, logIdx, new Vector3(0.16f, 0.56f, -0.14f), new Vector3(-0.14f, 0.88f, 0.16f), 0.052f, 0.040f, 9);
-        AddTubeSegment(logPos, logNrm, logUv, logIdx, new Vector3(-0.04f, 0.57f, 0.19f), new Vector3(0.06f, 0.91f, -0.18f), 0.048f, 0.036f, 9);
-
-        var mesh = model.CreateMesh("BrazierBasket");
-
-        void AddPrimitive(List<Vector3> p, List<Vector3> n, List<Vector2> u, List<uint> i, Material mat)
-        {
-            var prim = mesh.CreatePrimitive();
-            prim.Material = mat;
-            var posAcc = model.CreateAccessor();
-            posAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(p)).ToArray()), 0, p.Count, new AttributeFormat(DimensionType.VEC3, EncodingType.FLOAT, false));
-            prim.SetVertexAccessor("POSITION", posAcc);
-            var nrmAcc = model.CreateAccessor();
-            nrmAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(n)).ToArray()), 0, n.Count, new AttributeFormat(DimensionType.VEC3, EncodingType.FLOAT, false));
-            prim.SetVertexAccessor("NORMAL", nrmAcc);
-            var uvAcc = model.CreateAccessor();
-            uvAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(u)).ToArray()), 0, u.Count, new AttributeFormat(DimensionType.VEC2, EncodingType.FLOAT, false));
-            prim.SetVertexAccessor("TEXCOORD_0", uvAcc);
-            var idxAcc = model.CreateAccessor();
-            idxAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(i)).ToArray()), 0, i.Count, new AttributeFormat(DimensionType.SCALAR, EncodingType.UNSIGNED_INT, false));
-            prim.SetIndexAccessor(idxAcc);
-        }
-
-        AddPrimitive(ironPos, ironNrm, ironUv, ironIdx, ironMat);
-        AddPrimitive(logPos, logNrm, logUv, logIdx, logMat);
-
-        var scene = model.UseScene("Default");
-        var node = scene.CreateNode("Brazier");
-        node.Mesh = mesh;
-        model.SaveGLB(path);
     }
 }

@@ -106,7 +106,7 @@ float3 Perlin2DGrad(float2 p)
 
 // Continuous multi-octave C2 Quintic Perlin ferrofluid evaluated in smooth logarithmic
 // perspective space so ripples widen organically from fine silky horizon bands to sleek
-// horizontal liquid-obsidian ribbons with ZERO mirror-smooth shelf and ZERO sub-pixel aliasing.
+// horizontal liquid-obsidian ribbons with crisp capillary slicing and ZERO sub-pixel aliasing.
 // Returns float4(height, dh/dpX, dh/dpY, filteredRoughnessVar).
 float4 EvalFerrofluidPersp(float2 pWave, float t, float2 fp)
 {
@@ -116,26 +116,26 @@ float4 EvalFerrofluidPersp(float2 pWave, float t, float2 fp)
 
     // Octave 0: broad sleek horizontal liquid-obsidian swells
     {
-        const float2 s = float2(0.85f, 1.85f);
+        const float2 s = float2(0.88f, 2.05f);
         float fPx = length(fp * s);
         float w = exp(-14.0f * Sq(max(fPx - 0.055f, 0.0f)));
-        const float amp = 0.44f;
-        float2 p = pWave * s + float2(t * 0.05f, -t * 0.30f);
+        const float amp = 0.42f;
+        float2 p = pWave * s + float2(t * 0.05f, -t * 0.28f);
         float3 n = Perlin2DGrad(p);
         h += n.x * (amp * w);
         g += n.yz * (s * amp * w);
-        filteredVar += (1.0f - w) * 0.09f;
+        filteredVar += (1.0f - w) * 0.08f;
     }
 
     // Octave 1: organic horizontal ribbon breaks (gentle 14-deg cross-angle prevents blobs)
     {
-        const float2 s = float2(1.55f, 3.30f);
+        const float2 s = float2(1.62f, 3.85f);
         float fPx = length(fp * s);
-        float w = exp(-18.0f * Sq(max(fPx - 0.045f, 0.0f)));
-        const float amp = 0.22f;
+        float w = exp(-16.0f * Sq(max(fPx - 0.050f, 0.0f)));
+        const float amp = 0.26f;
         if (w > 0.01f)
         {
-            float2 p = mul(kOctRot, pWave * s) + float2(-t * 0.08f + 11.3f, -t * 0.46f - 5.7f);
+            float2 p = mul(kOctRot, pWave * s) + float2(-t * 0.08f + 11.3f, -t * 0.44f - 5.7f);
             float3 n = Perlin2DGrad(p);
             h += n.x * (amp * w);
             g += mul(n.yz, kOctRot) * (s * amp * w);
@@ -143,24 +143,40 @@ float4 EvalFerrofluidPersp(float2 pWave, float t, float2 fp)
         filteredVar += (1.0f - w) * 0.07f;
     }
 
-    // Octave 2: fine silky capillary striations (automatically Nyquist-faded as horizon compresses)
+    // Octave 2: crisp capillary horizontal striations (Nyquist-faded cleanly at horizon)
     {
-        const float2 s = float2(2.70f, 5.60f);
+        const float2 s = float2(2.85f, 7.20f);
         float fPx = length(fp * s);
-        float w = exp(-22.0f * Sq(max(fPx - 0.035f, 0.0f)));
-        const float amp = 0.09f;
+        float w = exp(-18.0f * Sq(max(fPx - 0.048f, 0.0f)));
+        const float amp = 0.14f;
         if (w > 0.01f)
         {
-            float2 p = mul(kOctRot, mul(kOctRot, pWave * s)) + float2(t * 0.11f - 23.1f, -t * 0.64f + 17.4f);
+            float2 p = mul(kOctRot, mul(kOctRot, pWave * s)) + float2(t * 0.11f - 23.1f, -t * 0.62f + 17.4f);
             float3 n = Perlin2DGrad(p);
             h += n.x * (amp * w);
             g += mul(mul(n.yz, kOctRot), kOctRot) * (s * amp * w);
         }
+        filteredVar += (1.0f - w) * 0.05f;
+    }
+
+    // Octave 3: fine high-frequency horizontal capillary slicing (splits center cyan into staggered zigzag slivers!)
+    {
+        const float2 s = float2(1.55f, 12.60f);
+        float fPx = length(fp * s);
+        float w = exp(-20.0f * Sq(max(fPx - 0.052f, 0.0f)));
+        const float amp = 0.095f;
+        if (w > 0.01f)
+        {
+            float2 p = pWave * s + float2(-t * 0.06f + 37.9f, -t * 0.78f - 13.2f);
+            float3 n = Perlin2DGrad(p);
+            h += n.x * (amp * w);
+            g += n.yz * (s * amp * w);
+        }
         filteredVar += (1.0f - w) * 0.04f;
     }
 
-    // Smooth ferrofluid crest rounding (keeps specular faces silky without spiky pinching)
-    float k = 0.30f;
+    // Mild crest rounding keeps glints liquid without turning troughs mushy
+    float k = 0.22f;
     float denom = 1.0f + k * h * h;
     float shaped = h / denom;
     float dShaped = (1.0f - k * h * h) / (denom * denom);
@@ -222,74 +238,93 @@ float3 SampleCathedralBloom(Texture2D<float4> bloomTex, SamplerState smp, float2
     float3 m4 = bloomTex.SampleLevel(smp, cUv, min(4.0f, maxMip)).rgb;
     float3 m5 = bloomTex.SampleLevel(smp, cUv, min(5.0f, maxMip)).rgb;
 
-    float3 b0 = max(m0 - 0.030f, 0.0f);
-    float3 b1 = max(m1 - 0.032f, 0.0f);
-    float3 b2 = max(m2 - 0.030f, 0.0f);
-    float3 b3 = max(m3 - 0.025f, 0.0f);
-    float3 b4 = max(m4 - 0.018f, 0.0f);
-    float3 b5 = max(m5 - 0.012f, 0.0f);
+    float3 b0 = max(m0 - 0.045f, 0.0f);
+    float3 b1 = max(m1 - 0.044f, 0.0f);
+    float3 b2 = max(m2 - 0.040f, 0.0f);
+    float3 b3 = max(m3 - 0.032f, 0.0f);
+    float3 b4 = max(m4 - 0.024f, 0.0f);
+    float3 b5 = max(m5 - 0.016f, 0.0f);
 
-    // Subtle warm-gold ember halo around the amber spire sparks (r > g > b)
-    float3 gSample = m0 * 0.6f + m1 * 0.4f;
-    float goldWeight = saturate((gSample.r - gSample.b) * 2.4f) * saturate((gSample.g - gSample.b) * 1.6f);
-    float3 goldBoost = float3(1.18f, 0.72f, 0.22f) * (goldWeight * 0.24f);
+    // Subtle warm champagne-amber halo around sparse edge glints (r > g > b)
+    float3 gSample = m0 * 0.65f + m1 * 0.35f;
+    float goldWeight = saturate((gSample.r - gSample.b) * 2.2f) * saturate((gSample.g - gSample.b) * 1.5f);
+    float3 goldBoost = float3(1.10f, 0.78f, 0.34f) * (goldWeight * 0.22f);
 
-    float3 sum = b0 * 0.50f + b1 * 0.44f + b2 * 0.40f + b3 * 0.38f + b4 * 0.36f + b5 * 0.28f + goldBoost;
+    float3 sum = b0 * 0.44f + b1 * 0.38f + b2 * 0.34f + b3 * 0.30f + b4 * 0.26f + b5 * 0.20f + goldBoost;
     return sum * strength;
 }
 
-// Ultra-subtle dark smoky charcoal-teal upper-cathedral shroud (zero bright side-blobs, outer sky stays obsidian!)
+// Deep subtle petrol-teal atmospheric void (#010306 corners -> #03090c mid -> #071820 dome)
+// dialed carefully for ACES filmic toe so outer corners stay dark mysterious obsidian!
 float4 EvaluateUpperShroud(float2 uv, float t)
 {
     float dx = abs(uv.x - 0.5f);
-    // Smooth wide dome centered tightly around the cathedral silhouette (no twin blobs!)
-    float xMask = exp(-Sq(dx / 0.165f)) * smoothstep(0.35f, 0.18f, dx);
-    float yMask = smoothstep(0.58f, 0.34f, uv.y) * smoothstep(0.0f, 0.16f, uv.y);
-    float upperVeil = smoothstep(0.50f, 0.06f, uv.y) * smoothstep(0.34f, 0.08f, dx);
+    float aspect = gSplash.Width / max(gSplash.Height, 1.0f);
+    float2 domeDelta = float2((uv.x - 0.5f) * aspect * 0.90f, (uv.y - gSplash.HorizonY * 0.72f) * 1.10f);
+    float domeR = length(domeDelta);
 
-    float n0 = Perlin2DGrad(float2(uv.x * 3.8f + t * 0.015f, uv.y * 5.2f - t * 0.010f)).x;
-    float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 8.6f - t * 0.022f, uv.y * 11.4f + t * 0.014f))).x;
-    float mist = saturate(0.46f + 0.62f * (n0 * 0.68f + n1 * 0.32f));
-    mist = smoothstep(0.22f, 0.94f, mist);
+    // Subtle petrol-teal air dome matching GT's dark cinematic value range
+    float domeMid = exp(-Sq(domeR / 0.56f));
+    float domeCore = exp(-Sq(domeR / 0.30f));
+    float3 cornerVoid = float3(0.0003f, 0.0010f, 0.0020f);
+    float3 midTeal    = float3(0.0012f, 0.0038f, 0.0056f);
+    float3 coreTeal   = float3(0.0032f, 0.0108f, 0.0160f);
+    float3 airMass = lerp(cornerVoid, midTeal, domeMid);
+    airMass = lerp(airMass, coreTeal, domeCore);
 
-    // Very dark smoky obsidian-teal (#030A0F - #07161E) — wraps spires gently without painting blue clouds
-    float3 fogCol = lerp(float3(0.0008f, 0.0022f, 0.0036f), float3(0.0026f, 0.0078f, 0.0112f), mist);
+    // Soft drifting wispy petrol-teal mist veiling mid-lower flanks and upper spire tips
+    float n0 = Perlin2DGrad(float2(uv.x * 4.4f + t * 0.014f, uv.y * 6.0f - t * 0.009f)).x;
+    float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 9.6f - t * 0.020f, uv.y * 13.0f + t * 0.012f))).x;
+    float mist = saturate(0.46f + 0.64f * (n0 * 0.68f + n1 * 0.32f));
+    mist = smoothstep(0.20f, 0.92f, mist);
 
-    // Veil density softly dissolves upper/outer spire tips while keeping the razor central beam completely clear!
-    float beamClear = exp(-Sq(dx / 0.0048f));
-    float sideVeil = smoothstep(0.05f, 0.22f, dx);
-    float veilAlpha = saturate((upperVeil * (0.28f + 0.42f * sideVeil) * (0.68f + 0.45f * mist)) * (1.0f - beamClear));
+    float flankMist = exp(-Sq((uv.y - (gSplash.HorizonY - 0.12f)) / 0.14f)) * exp(-Sq((dx - 0.24f) / 0.17f));
+    float upperMask = smoothstep(0.50f, 0.08f, uv.y) * exp(-Sq(dx / 0.22f));
+    float3 wispCol = float3(0.0036f, 0.0115f, 0.0168f) * mist * (flankMist * 1.15f + upperMask * 0.55f);
 
-    return float4(fogCol * (xMask * yMask * (0.55f + 0.65f * mist)), veilAlpha);
+    // Lighter veil preserves crisp spire glass rims & recessed runes while softly fading upper tips!
+    float beamClear = exp(-Sq(dx / 0.0046f));
+    float upperVeil = smoothstep(0.42f, 0.03f, uv.y) * smoothstep(0.36f, 0.08f, dx);
+    float sideVeil = smoothstep(0.055f, 0.22f, dx);
+    float veilAlpha = saturate((upperVeil * (0.14f + 0.28f * sideVeil) * (0.58f + 0.42f * mist)) * (1.0f - beamClear));
+
+    return float4(airMass + wispCol, veilAlpha);
 }
 
-// Cheap 2-octave scrolled Perlin drifting marsh fog hugging LOW along the waterline & spire bases
-float3 EvaluateMarshFog(float2 uv, float t)
+// Cheap 2-octave scrolled Perlin drifting marsh mist (cold petrol-teal flanks + localized dusty rose plumes)
+float3 EvaluateMarshFog(float2 uv, float t, float waterMode)
 {
     float dx = abs(uv.x - 0.5f);
     float dyH = uv.y - gSplash.HorizonY;
 
-    float fogBand = exp(-Sq((dyH + 0.012f) / 0.068f));
-    float lowSkim = exp(-Sq((dyH - 0.004f) / 0.024f));
+    float fogBand = exp(-Sq((dyH + 0.016f) / 0.072f));
+    float lowSkim = exp(-Sq((dyH - 0.002f) / 0.024f));
     if (fogBand < 0.004f && lowSkim < 0.004f)
     {
         return 0.0f;
     }
 
-    float n0 = Perlin2DGrad(float2(uv.x * 5.4f + t * 0.032f, uv.y * 9.5f - t * 0.015f)).x;
-    float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 11.8f - t * 0.048f, uv.y * 18.0f + t * 0.020f))).x;
-    float wisp = saturate(0.45f + 0.85f * (n0 * 0.66f + n1 * 0.34f));
-    wisp = pow(smoothstep(0.20f, 0.92f, wisp), 1.55f);
+    float n0 = Perlin2DGrad(float2(uv.x * 5.6f + t * 0.028f, uv.y * 10.2f - t * 0.014f)).x;
+    float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 12.4f - t * 0.044f, uv.y * 19.0f + t * 0.018f))).x;
+    float wisp = saturate(0.44f + 0.88f * (n0 * 0.66f + n1 * 0.34f));
+    wisp = pow(smoothstep(0.20f, 0.90f, wisp), 1.45f);
 
-    float cyanZone = exp(-Sq(dx / 0.095f));
-    float magZone  = exp(-Sq((dx - 0.195f) / 0.088f));
-    float mistZone = exp(-Sq((dx - 0.37f) / 0.16f));
+    // Cold petrol-teal misty flank veil (zero magenta flood in the water!)
+    float mistZone = exp(-Sq((dx - 0.34f) / 0.19f));
+    float3 fogCol = float3(0.016f, 0.036f, 0.052f) * mistZone * 1.15f;
 
-    float3 fogCol = float3(0.032f, 0.062f, 0.118f) * mistZone * 0.96f
-        + float3(0.065f, 0.48f, 0.68f) * cyanZone * 0.40f
-        + float3(0.76f, 0.14f, 0.42f) * magZone * 0.38f;
+    if (waterMode < 0.5f)
+    {
+        // Tight localized dusty-rose mist plumes ONLY above the horizon (separated by dark troughs!)
+        float p0 = exp(-Sq((dx - 0.146f) / 0.018f));
+        float p1 = exp(-Sq((dx - 0.214f) / 0.024f));
+        float p2 = exp(-Sq((dx - 0.294f) / 0.019f));
+        float cyanCore = exp(-Sq(dx / 0.022f));
+        fogCol += float3(0.06f, 0.42f, 0.54f) * cyanCore * 0.30f;
+        fogCol += float3(0.68f, 0.15f, 0.34f) * (p0 * 0.38f + p1 * 0.52f + p2 * 0.34f);
+    }
 
-    return fogCol * (fogBand * 0.88f + lowSkim * 0.64f) * wisp;
+    return fogCol * (fogBand * 0.82f + lowSkim * 0.54f) * wisp;
 }
 
 float3 VolumetricAtmosphere(float2 uv, float t)
@@ -301,48 +336,68 @@ float3 VolumetricAtmosphere(float2 uv, float t)
 
     float3 col = 0.0f;
 
-    // Soft teal-cyan cathedral radiance behind the crystalline diamond spine (tighter so obsidian spires pop!)
-    float coreX = exp(-Sq(dx) / 0.0018f);
-    float coreY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.13f)) / 0.22f));
-    col += float3(0.018f, 0.28f, 0.40f) * (coreX * coreY * 0.36f * pulse);
+    // Tight teal-cyan radiance behind the frosted crystalline diamond spine (never smears over dark spires!)
+    float coreX = exp(-Sq(dx) / 0.00105f);
+    float coreY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.16f)) / 0.22f));
+    col += float3(0.024f, 0.30f, 0.40f) * (coreX * coreY * 0.34f * pulse);
 
-    // Rich electric-cyan sanctuary glow inside the lower diamond stack
-    float lowerX = exp(-Sq(dx) / 0.00090f);
-    float lowerY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.075f)) / 0.095f));
-    col += float3(0.07f, 0.85f, 1.15f) * (lowerX * lowerY * 0.44f * pulse);
+    // Milky ice-cyan sanctuary glow concentrated INSIDE the overlapping lower diamond panes
+    float lowerX = exp(-Sq(dx) / 0.00038f);
+    float lowerY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.095f)) / 0.088f));
+    col += float3(0.14f, 0.82f, 1.02f) * (lowerX * lowerY * 0.46f * pulse);
 
-    // Tight blazing cyan-white flare right at bottom diamond tip / top dais step
-    float daisX = exp(-Sq(dx) / 0.00022f);
-    float daisY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.012f)) / 0.022f));
-    col += float3(0.42f, 1.32f, 1.58f) * (daisX * daisY * 0.42f * pulse);
+    // Narrow super-bright vertical white-cyan needle eruption piercing the dark obsidian dais!
+    float daisX = exp(-Sq(dx) / 0.000048f);
+    float daisY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.016f)) / 0.034f));
+    col += float3(0.88f, 1.56f, 1.72f) * (daisX * daisY * 0.68f * pulse);
 
     // Crisp narrow vertical needle radiance fading softly near top edge
-    float needleX = exp(-Sq(dx) / 0.000055f);
+    float needleX = exp(-Sq(dx) / 0.000038f);
     float needleY = smoothstep(0.0f, 0.65f, uv.y) * smoothstep(gSplash.HorizonY + 0.01f, gSplash.HorizonY - 0.01f, uv.y);
-    col += float3(0.11f, 0.58f, 0.78f) * (needleX * needleY * 0.38f);
+    col += float3(0.14f, 0.62f, 0.80f) * (needleX * needleY * 0.36f);
 
-    // Velvety magenta-rose horizon pools flanking the dais
-    float magPoolA = exp(-Sq((dx - 0.192f) / 0.052f));
-    float magPoolB = exp(-Sq((dx - 0.248f) / 0.072f));
-    float magYLow = exp(-Sq(aboveH) / 0.00095f);
-    float magYMid = exp(-Sq(aboveH) / 0.0062f);
-    col += float3(1.18f, 0.15f, 0.56f) * (magPoolA * magYLow * 0.50f * pulse);
-    col += float3(0.42f, 0.07f, 0.30f) * (magPoolB * magYMid * 0.18f * pulse);
+    // 3 localized vertical dusty-rose / blush-white / muted-plum spire flares with crisp dark troughs!
+    float plume0 = exp(-Sq((dx - 0.148f) / 0.010f)); // inner lower flare flanking dais buttress
+    float plume1 = exp(-Sq((dx - 0.214f) / 0.015f)); // primary tall flare at Tower B
+    float plume2 = exp(-Sq((dx - 0.292f) / 0.011f)); // outer low flare inside Fin E
 
-    // Soft backlit dark slate-teal marsh mist behind the tall foreground curved reeds (stays obsidian above y=0.45!)
-    float mistX = exp(-Sq((dx - 0.39f) / 0.18f));
-    float mistY = exp(-Sq(aboveH) / 0.022f);
-    col += float3(0.018f, 0.038f, 0.062f) * (mistX * mistY * 0.72f);
+    float p0Y = exp(-Sq(aboveH / 0.040f));
+    float p1Y = exp(-Sq(aboveH / 0.072f));
+    float p2Y = exp(-Sq(aboveH / 0.036f));
 
-    // Razor-sharp luminous horizon beam: white-cyan core -> rose-pink flanks -> misty fade
-    float hLineTight = exp(-Sq(dyH) / 0.0000036f);
-    float hLineSoft = exp(-Sq(dyH) / 0.000075f);
-    float spanFade = smoothstep(0.50f, 0.16f, dx);
-    float cMask = exp(-Sq(dx) / 0.0068f);
-    float mMask = exp(-Sq((dx - 0.198f) / 0.115f));
-    float3 hColor = lerp(float3(0.14f, 0.22f, 0.42f), float3(1.22f, 0.25f, 0.66f), saturate(mMask * 1.18f));
-    hColor = lerp(hColor, float3(0.82f, 1.54f, 1.78f), saturate(cMask * 1.38f));
-    col += hColor * (hLineTight * 0.94f + hLineSoft * 0.16f) * spanFade;
+    // Faint vertical smoky wisp breakup so flares feel like backlit cathedral mist, NOT flat spheres!
+    float vWisp = 0.72f + 0.56f * saturate(Perlin2DGrad(float2(uv.x * 28.0f + t * 0.02f, uv.y * 5.2f)).x * 0.5f + 0.5f);
+
+    // Dark negative-space troughs carved cleanly between spire bases so dark obsidian pops in front!
+    float trough = 1.0f
+        - 0.56f * exp(-Sq((dx - 0.178f) / 0.010f))
+        - 0.54f * exp(-Sq((dx - 0.256f) / 0.011f));
+
+    float3 dustyRose = float3(0.76f, 0.14f, 0.36f);
+    float3 blushCore = float3(1.00f, 0.74f, 0.86f);
+    float3 mutedPlum = float3(0.24f, 0.055f, 0.135f);
+
+    col += dustyRose * (plume0 * p0Y * 0.50f + plume1 * p1Y * 0.66f + plume2 * p2Y * 0.44f) * trough * vWisp * pulse;
+    col += blushCore * (plume0 * exp(-Sq(aboveH / 0.014f)) * 0.42f
+                      + plume1 * exp(-Sq(aboveH / 0.022f)) * 0.62f
+                      + plume2 * exp(-Sq(aboveH / 0.012f)) * 0.34f) * vWisp * pulse;
+    // Soft muted plum upper atmospheric bloom above the outer flank cluster
+    col += mutedPlum * exp(-Sq((dx - 0.228f) / 0.068f)) * exp(-Sq(aboveH / 0.095f)) * 0.34f;
+
+    // Soft backlit deep petrol-teal marsh mist behind the tall foreground layered reeds
+    float mistX = exp(-Sq((dx - 0.38f) / 0.16f));
+    float mistY = exp(-Sq(aboveH / 0.024f));
+    col += float3(0.010f, 0.028f, 0.040f) * (mistX * mistY * 0.72f);
+
+    // Razor-thin dusty-rose / white horizon lip (brighter across cathedral span!)
+    float hLineTight = exp(-Sq(dyH) / 0.0000022f);
+    float hLineSoft = exp(-Sq(dyH) / 0.000038f);
+    float spanFade = smoothstep(0.49f, 0.14f, dx);
+    float cMask = exp(-Sq(dx) / 0.0032f);
+    float mMask = (plume0 * 0.90f + plume1 * 1.20f + plume2 * 0.85f) + 0.28f * exp(-Sq((dx - 0.21f) / 0.12f));
+    float3 hColor = lerp(float3(0.08f, 0.16f, 0.24f), float3(0.98f, 0.30f, 0.56f), saturate(mMask));
+    hColor = lerp(hColor, float3(0.88f, 1.56f, 1.76f), saturate(cMask * 1.48f));
+    col += hColor * (hLineTight * 1.08f + hLineSoft * 0.18f) * spanFade;
 
     return col;
 }
@@ -379,54 +434,92 @@ float3 EvaluateCrystalGrain(float2 uv, float3 baseCol)
     return baseCol * clamp(mask * midTone * (striation + caustic + depthMod), -0.58f, 0.72f);
 }
 
-float3 EvaluateMarshPads(float2 uv, float t)
+float3 EvaluateMarshPads(float2 uv, float t, inout float waterOccl)
 {
-    // Organic broken dark glossy marsh lily leaves with faint cyan/blue sheen
-    float3 glow = 0.0f;
+    // Crisp, flat-perspective dark matte slate-teal lily pads with notched circular SDF,
+    // thin directional rim-light facing center cyan/rose horizon, and dark contact occlusion!
+    float3 outCol = 0.0f;
     float aspect = gSplash.Width / max(gSplash.Height, 1.0f);
+    float2 horizonDir = normalize(float2((0.5f - uv.x) * aspect, -(uv.y - gSplash.HorizonY) * 1.4f));
 
-    const float4 pads[5] = {
-        float4(0.180f, 0.916f, 0.022f, 0.0f),
-        float4(0.242f, 0.946f, 0.032f, 0.0f),
-        float4(0.308f, 0.898f, 0.016f, 2.0f),
-        float4(0.716f, 0.908f, 0.018f, 2.0f),
-        float4(0.818f, 0.942f, 0.026f, 2.0f)
+    // (cx, cy, radius, notchAngle, roseMix)
+    const float pads[8][5] = {
+        { 0.198f, 0.892f, 0.015f,  0.55f, 0.12f },
+        { 0.242f, 0.922f, 0.024f, -0.78f, 0.06f },
+        { 0.296f, 0.880f, 0.012f,  2.15f, 0.00f },
+        { 0.322f, 0.948f, 0.020f,  1.25f, 0.00f },
+        { 0.688f, 0.894f, 0.013f, -2.35f, 0.00f },
+        { 0.728f, 0.930f, 0.023f,  0.92f, 0.10f },
+        { 0.786f, 0.902f, 0.016f,  2.55f, 0.24f },
+        { 0.838f, 0.944f, 0.021f, -1.45f, 0.18f }
     };
 
     [unroll]
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 8; i++)
     {
-        float2 c = pads[i].xy;
-        c.y += sin(t * 0.55f + i * 2.1f) * 0.0008f;
-        float r = pads[i].z;
-        float2 d = uv - c;
-        d.x *= aspect * 0.36f;
-        d.y *= 3.8f;
-        float dist = length(d) / r;
-        float mask = smoothstep(0.20f, 0.85f, Perlin2DGrad(uv * float2(42.0f, 95.0f) + i * 3.7f).x * 0.5f + 0.55f);
-        float rim = exp(-Sq((dist - 0.84f) / 0.25f));
-        float fill = smoothstep(1.0f, 0.30f, dist);
-        float3 tint = (pads[i].w < 0.5f)
-            ? float3(0.06f, 0.28f, 0.82f)
-            : float3(0.10f, 0.50f, 0.72f);
-        glow += tint * (rim * 0.11f + fill * 0.055f) * mask * smoothstep(1.25f, 0.65f, dist);
+        float2 c = float2(pads[i][0], pads[i][1]);
+        c.y += sin(t * 0.45f + i * 1.9f) * 0.0005f;
+        float r = pads[i][2];
+        float notchAng = pads[i][3];
+        float roseMix = pads[i][4];
+
+        // Foreshortened flat perspective disc coords
+        float2 p = float2((uv.x - c.x) * aspect * 0.50f, (uv.y - c.y) * 4.2f) / r;
+        float len = length(p);
+        if (len > 1.38f)
+        {
+            continue;
+        }
+
+        // Rotate into notch frame to carve a crisp V-shaped lily pad notch!
+        float ca = cos(notchAng);
+        float sa = sin(notchAng);
+        float2 pn = float2(ca * p.x + sa * p.y, -sa * p.x + ca * p.y);
+        float notchDist = abs(pn.y) - max(pn.x, 0.0f) * 0.42f;
+        float notchCut = smoothstep(-0.04f, 0.09f, notchDist + step(pn.x, 0.0f) * 1.5f);
+
+        // Soft dark contact occlusion shadow on water directly beneath pad edge
+        float shadow = (1.0f - smoothstep(0.88f, 1.34f, len)) * (0.28f + 0.72f * notchCut);
+        waterOccl = min(waterOccl, lerp(1.0f, 0.22f, shadow));
+
+        // Crisp matte leaf silhouette SDF (no feathered glowing ellipse!)
+        float disc = (1.0f - smoothstep(0.90f, 1.01f, len)) * notchCut;
+        if (disc > 0.001f)
+        {
+            // Subtle organic matte leaf vein micro-variation
+            float vein = Perlin2DGrad(p * 3.8f + float2(i * 4.3f, i * 1.7f)).x;
+            float3 matteBase = lerp(float3(0.0032f, 0.0105f, 0.0155f), float3(0.0075f, 0.0225f, 0.0305f), saturate(0.5f + vein * 0.6f));
+            // Subtle darker interior radial dip
+            matteBase *= lerp(0.75f, 1.12f, smoothstep(0.15f, 0.90f, len));
+
+            // Thin crisp directional rim-light strictly facing center cyan/rose horizon (subtle physical sheen!)
+            float2 n2 = p / max(len, 1e-4f);
+            float facing = saturate(dot(n2, horizonDir) * 0.72f + 0.34f);
+            float edge = smoothstep(0.81f, 0.93f, len) * (1.0f - smoothstep(0.96f, 1.02f, len));
+            float3 rimTint = lerp(float3(0.09f, 0.44f, 0.58f), float3(0.58f, 0.19f, 0.36f), roseMix);
+            float3 padCol = matteBase + rimTint * (edge * facing * 0.34f);
+
+            // Solidly occlude underlying bright reflections (matte physical leaf on water!)
+            waterOccl = min(waterOccl, lerp(1.0f, 0.04f, disc));
+            outCol += padCol * disc;
+        }
     }
 
-    // Soft warm amber marsh firefly glows tucked low in the dark reeds
+    // Tiny pinpoint warm champagne-amber firefly specks nestled in the outer reeds
     const float2 sparks[6] = {
-        float2(0.054f, 0.916f), float2(0.118f, 0.958f), float2(0.156f, 0.908f),
-        float2(0.772f, 0.918f), float2(0.852f, 0.946f), float2(0.922f, 0.930f)
+        float2(0.046f, 0.916f), float2(0.104f, 0.956f), float2(0.148f, 0.918f),
+        float2(0.808f, 0.922f), float2(0.868f, 0.946f), float2(0.934f, 0.928f)
     };
     [unroll]
     for (int s = 0; s < 6; s++)
     {
         float2 d = (uv - sparks[s]) * float2(aspect, 1.0f);
-        float twinkle = 0.68f + 0.32f * sin(t * 1.9f + s * 2.7f);
-        float pt = exp(-dot(d, d) / 0.000018f);
-        glow += float3(1.08f, 0.68f, 0.20f) * (pt * 0.58f * twinkle);
+        float twinkle = 0.62f + 0.38f * sin(t * 1.9f + s * 2.7f);
+        float pt = exp(-dot(d, d) / 0.0000022f);
+        outCol += float3(1.18f, 0.84f, 0.38f) * (pt * 0.68f * twinkle);
     }
 
-    return glow;
+    return outCol;
 }
 
 float4 main(PsIn input) : SV_Target0
@@ -444,22 +537,22 @@ float4 main(PsIn input) : SV_Target0
     {
         float3 baseCol = SampleCathedralLinear(cathedralTex, smp, uv);
         baseCol += EvaluateCrystalGrain(uv, baseCol);
-        float3 bloom = SampleCathedralBloom(bloomTex, smp, uv, gSplash.BloomStrength);
+        float3 bloom = SampleCathedralBloom(bloomTex, smp, uv, gSplash.BloomStrength * 0.82f);
         float3 atmo = VolumetricAtmosphere(uv, t);
-        float3 fog = EvaluateMarshFog(uv, t);
+        float3 fog = EvaluateMarshFog(uv, t, 0.0f);
         float4 shroud = EvaluateUpperShroud(uv, t);
 
-        // Softly shroud upper spires as they retreat into misty obsidian; ONLY central beam pierces crisply to y=0!
+        // Softly shroud upper spires as they retreat into petrol-teal mist; ONLY central beam pierces crisply to y=0!
         float dxCenter = abs(uv.x - 0.5f);
-        float needleKeep = exp(-Sq(dxCenter / 0.0046f));
+        float needleKeep = exp(-Sq(dxCenter / 0.0042f));
         float topFade = smoothstep(0.015f, 0.24f, uv.y) * 0.88f + 0.12f;
         float skyMask = lerp(topFade, 1.0f, needleKeep);
 
-        // Dampen outer/upper cathedral silhouettes under the smoky indigo veil while keeping the beam sharp
+        // Composite spires over petrol-teal air mass, softly veiling upper/outer tips without killing the beam
         float3 spireCol = (baseCol * skyMask + bloom * skyMask);
-        spireCol = lerp(spireCol, shroud.rgb * 1.15f, shroud.a * 0.62f);
-
-        float3 linearCol = spireCol + atmo + fog * 0.90f + shroud.rgb;
+        float3 linearCol = shroud.rgb * (1.0f - saturate(dot(spireCol, float3(0.3f, 0.5f, 0.2f)) * 1.4f));
+        spireCol = lerp(spireCol, shroud.rgb * 1.25f, shroud.a * 0.58f);
+        linearCol += spireCol + atmo + fog * 0.85f;
         float3 mapped = LinearToSrgb(FilmTonemap(linearCol * 1.08f));
         return float4(saturate(mapped), 1.0f);
     }
@@ -477,13 +570,13 @@ float4 main(PsIn input) : SV_Target0
     float3 rd = normalize(float3(px * fovX, -dy * fovY, 1.0f));
 
     // Smooth logarithmic-perspective wave coordinates:
-    // - Elongated horizontal marsh-lake ribbons (NOT circular blobs!)
+    // - Crisp horizontal capillary zigzag slivers compressed logarithmically toward horizon
     // - Zero 1/dy singularity, zero mirror-smooth band near horizon, zero shelf!
     // - Analytic screen-space pixel footprint (fpX, fpY) — zero 2x2 quad ddx/ddy artifacts!
-    const float kPerspScaleX = 4.6f;
-    const float kPerspScaleY = 1.65f;
-    const float kPerspOffY   = 0.016f;
-    float fanX = lerp(1.30f, 0.90f, pow(v, 0.55f));
+    const float kPerspScaleX = 5.0f;
+    const float kPerspScaleY = 1.85f;
+    const float kPerspOffY   = 0.013f;
+    float fanX = lerp(1.36f, 0.88f, pow(v, 0.55f));
     float2 pWave = float2(
         (uv.x - 0.5f) * aspect * fanX * kPerspScaleX,
         log(dy + kPerspOffY) * kPerspScaleY);
@@ -494,33 +587,34 @@ float4 main(PsIn input) : SV_Target0
 
     float4 wave = EvalFerrofluidPersp(pWave, t, fp);
 
-    // Gentle 4-pixel ease ONLY right at the razor horizon seam (no 30px mirror band!)
-    float seamEase = smoothstep(0.0f, 0.0055f, dy);
+    // Tight 3-pixel ease right at the razor horizon seam
+    float seamEase = smoothstep(0.0f, 0.0040f, dy);
 
-    // Horizontal ribbon-dominant normals: strong Z pitch breaks spires into silky horizontal
-    // bands while gentle X sway keeps the central cyan spine & magenta columns recognizable!
-    float slopeX = lerp(0.08f, 0.14f, pow(v, 0.65f)) * seamEase;
-    float slopeZ = lerp(0.24f, 0.42f, pow(v, 0.60f)) * seamEase;
+    // Crisp vertical-coherent capillary normals: gentle X keeps spire mirror streaks slim & vertical
+    // while strong Z pitch slices reflections into staggered turquoise-cyan zigzag slivers!
+    float slopeX = lerp(0.06f, 0.12f, pow(v, 0.62f)) * seamEase;
+    float slopeZ = lerp(0.42f, 0.68f, pow(v, 0.56f)) * seamEase;
     float3 N = normalize(float3(
         -wave.y * slopeX,
         1.0f,
         -wave.z * slopeZ));
 
     // Analytic roughness with residual Nyquist normal-variance AA (zero fireflies!)
-    float roughEff = saturate(0.06f + wave.w * 0.36f + lerp(0.08f, 0.04f, v));
+    float roughEff = saturate(0.04f + wave.w * 0.34f + lerp(0.07f, 0.03f, v));
 
     float3 V = -rd;
-    const float3 baseColor = float3(0.008f, 0.012f, 0.018f);
+    // Cold abyssal obsidian-teal water base (#010508 - #051118)
+    const float3 baseColor = float3(0.0018f, 0.0068f, 0.0112f);
     const float metallic = 0.94f;
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColor, metallic);
-    float3 f0Chrome = lerp(f0, float3(0.46f, 0.52f, 0.60f), 0.90f);
+    float3 f0Chrome = lerp(f0, float3(0.46f, 0.54f, 0.62f), 0.90f);
 
     float ndotv = saturate(dot(N, V));
     float3 F_chrome = FresnelSchlickRoughness(ndotv, f0Chrome, roughEff);
 
-    // Mirror reflection vector with smooth glossy trough darkening (zero hard-edged black puddles!)
+    // Mirror reflection vector with sharp pitch-black trough darkening
     float3 R = reflect(rd, N);
-    float selfVis = lerp(0.22f, 1.0f, smoothstep(-0.32f, 0.16f, R.y));
+    float selfVis = lerp(0.03f, 1.0f, smoothstep(-0.24f, 0.18f, R.y));
     float reflY = max(R.y, 0.002f);
     float reflZ = max(R.z, 0.25f);
 
@@ -530,65 +624,83 @@ float4 main(PsIn input) : SV_Target0
 
     // Continuous liquid-ribbon reflection projection onto live cathedralTex + mip pyramid
     float mirrorScaleY = lerp(0.96f, 1.32f, v);
-    float liquidSwayX = -N.x * (0.009f + 0.016f * v);
-    float liquidShiftY = -N.z * (0.010f + 0.020f * v);
+    float liquidSwayX = -N.x * (0.013f + 0.022f * v);
+    float liquidShiftY = -N.z * (0.011f + 0.024f * v);
     float2 reflUv = float2(
         0.5f + (R.x / reflZ) / (aspect * fovX),
         hY - ((reflY / reflZ) / fovY) * mirrorScaleY);
     float2 baseMirror = float2(
         uv.x + liquidSwayX,
         hY - dy * lerp(0.96f, 1.36f, v) + liquidShiftY);
-    float2 blendedUv = lerp(baseMirror, reflUv, lerp(0.10f, 0.18f, v));
+    float2 blendedUv = lerp(baseMirror, reflUv, lerp(0.11f, 0.20f, v));
 
     float inBoundsX = smoothstep(0.0f, 0.06f, blendedUv.x) * smoothstep(1.0f, 0.94f, blendedUv.x);
     float inBoundsY = smoothstep(0.0f, 0.06f, blendedUv.y) * smoothstep(hY, hY - 0.01f, blendedUv.y);
     float liveWeight = saturate(inBoundsX * inBoundsY);
     float2 cUv = clamp(blendedUv, float2(0.001f, 0.001f), float2(0.999f, hY - 0.001f));
 
-    // Hardware mipmapped reflection fetch: crisp architectural columns + ZERO 1px aliasing dots!
-    float distMip = lerp(0.28f, 0.92f, pow(v, 0.75f));
-    float reflMip = clamp(roughEff * 2.2f + distMip + wave.w * 1.4f, 0.25f, 3.0f);
+    // Hardware mipmapped reflection fetch: sharp zigzag slivers in center, zero 1px aliasing dots!
+    float centerSharp = exp(-Sq(dx) / 0.0016f);
+    float distMip = lerp(0.18f, 0.86f, pow(v, 0.78f));
+    float reflMip = clamp(roughEff * 1.85f + distMip * (1.0f - 0.45f * centerSharp) + wave.w * 1.45f, 0.16f, 3.0f);
     float3 reflBase = SampleCathedralFiltered(cathedralTex, bloomTex, smp, cUv, reflMip);
-    float3 reflBloom = SampleCathedralBloom(bloomTex, smp, cUv, gSplash.BloomStrength * 0.48f);
-    float3 reflAtmo = VolumetricAtmosphere(cUv, t) * 0.78f;
+    float3 reflBloom = SampleCathedralBloom(bloomTex, smp, cUv, gSplash.BloomStrength * 0.34f);
+    float3 reflAtmo = VolumetricAtmosphere(cUv, t) * 0.68f;
     float3 liveRefl = reflBase + reflBloom + reflAtmo;
 
-    float3 envRefl = lerp(envDome * 0.55f, liveRefl, lerp(0.84f, 0.98f, liveWeight));
+    float3 envRefl = lerp(envDome * 0.28f, liveRefl, lerp(0.84f, 0.98f, liveWeight));
 
-    // Metallic black ferrofluid shading: deep moody obsidian troughs + electric molten ribbons!
-    float crestMask = smoothstep(-0.34f, 0.34f, wave.x);
-    float centerBoost = lerp(1.0f, 2.75f, exp(-Sq(dx) / 0.0012f));
-    float outerCalm = lerp(0.58f, 1.0f, exp(-Sq(dx) / 0.018f));
-    float depthFade = lerp(1.06f, 0.88f, pow(v, 0.85f));
+    // Crush diffuse flank brightness into cold obsidian-blue; let turquoise-cyan + slim dusty-rose streaks POP!
+    float crestMask = smoothstep(-0.22f, 0.24f, wave.x);
+    float troughCut = smoothstep(-0.20f, 0.26f, -N.z * 1.50f + wave.x * 0.85f);
+    float centerBoost = lerp(1.0f, 3.35f, exp(-Sq(dx) / 0.00086f));
+    float streak0 = exp(-Sq((dx - 0.148f) / 0.0072f));
+    float streak1 = exp(-Sq((dx - 0.214f) / 0.0096f));
+    float streak2 = exp(-Sq((dx - 0.292f) / 0.0074f));
+    float roseStreakPop = saturate(streak0 * 0.96f + streak1 * 1.30f + streak2 * 0.88f);
+    float outerCalm = lerp(0.34f, 0.96f, max(exp(-Sq(dx) / 0.0062f), roseStreakPop * 0.98f));
+    float depthFade = lerp(1.12f, 0.96f, pow(v, 0.85f));
 
-    float waveTilt = saturate(0.28f + 1.55f * max(-N.z, 0.0f) + 0.52f * crestMask);
-    float waveContrast = lerp(0.18f, 1.92f, pow(waveTilt, 1.28f));
-    // Match horizon seam gently ONLY in top 4px so ripples begin immediately below the beam!
-    waveContrast = lerp(0.92f, waveContrast, seamEase);
-    float selfVisCenter = lerp(selfVis, max(selfVis, 0.50f), exp(-Sq(dx) / 0.0012f));
-    float3 waterCol = baseColor * 0.015f + envRefl * F_chrome * selfVisCenter * outerCalm * centerBoost * depthFade * waveContrast;
+    // Razor high-contrast capillary slicing: bright staggered slivers separated by pitch-black troughs!
+    float waveTilt = saturate(0.10f + 2.05f * max(-N.z, 0.0f) + 0.56f * crestMask);
+    float waveContrast = lerp(0.025f, 2.38f, pow(waveTilt, 1.54f) * (0.24f + 0.76f * troughCut));
+    waveContrast = lerp(0.88f, waveContrast, seamEase);
+    float selfVisCenter = lerp(selfVis, max(selfVis, 0.18f), exp(-Sq(dx) / 0.0010f));
+    float3 waterCol = baseColor * (0.22f + 0.40f * (1.0f - v))
+        + envRefl * F_chrome * selfVisCenter * outerCalm * centerBoost * depthFade * waveContrast;
 
-    // Drifting horizon marsh fog softly skimming the waterline
-    waterCol += EvaluateMarshFog(uv, t) * 0.42f;
+    // Electric turquoise-cyan shimmer wrapping the central zigzag reflection all the way down
+    float centerTurq = exp(-Sq(dx) / 0.00062f) * exp(-Sq(v / 0.92f));
+    waterCol += float3(0.08f, 0.78f, 1.04f) * (centerTurq * waveContrast * 0.28f);
 
-    // Seamless glowing horizon waterline
-    float horizonBlend = exp(-Sq(dy) / 0.000018f);
-    float cSeam = exp(-Sq(dx) / 0.0085f);
-    float mSeam = exp(-Sq((dx - 0.196f) / 0.115f));
-    float3 seamCol = lerp(float3(0.11f, 0.18f, 0.34f), float3(1.12f, 0.24f, 0.62f), saturate(mSeam * 1.15f));
-    seamCol = lerp(seamCol, float3(0.82f, 1.52f, 1.78f), saturate(cSeam * 1.40f));
-    waterCol += seamCol * horizonBlend * smoothstep(0.49f, 0.16f, dx) * 0.66f;
+    // Slim vertical dusty-rose mirror streaks popping strictly beneath the 3 localized flare points
+    float streakFalloff = exp(-Sq(v / 0.56f));
+    float3 roseMirror = float3(0.84f, 0.20f, 0.46f) * (roseStreakPop * streakFalloff * waveContrast * 0.24f);
+    waterCol += roseMirror;
 
-    // Gentle darkening right beneath the obsidian stepped dais plinth
-    float daisShade = exp(-Sq(dy / 0.011f)) * smoothstep(0.138f, 0.075f, dx) * smoothstep(0.020f, 0.052f, dx);
-    waterCol *= lerp(1.0f, 0.22f, daisShade);
+    // Cold petrol-teal horizon mist only (ZERO diffuse pink fog spill across water flanks!)
+    waterCol += EvaluateMarshFog(uv, t, 1.0f) * 0.26f;
 
-    // Subtle foreground marsh pads & warm amber reed sparkles
-    waterCol += EvaluateMarshPads(uv, t);
+    // Razor-thin glowing horizon waterline lip matching sky pass
+    float horizonBlend = exp(-Sq(dy) / 0.000010f);
+    float cSeam = exp(-Sq(dx) / 0.0030f);
+    float mSeam = roseStreakPop;
+    float3 seamCol = lerp(float3(0.06f, 0.14f, 0.22f), float3(0.92f, 0.28f, 0.52f), saturate(mSeam));
+    seamCol = lerp(seamCol, float3(0.90f, 1.48f, 1.66f), saturate(cSeam * 1.45f));
+    waterCol += seamCol * horizonBlend * smoothstep(0.49f, 0.15f, dx) * 0.62f;
 
-    // Gentle darkening in far bottom corners so silhouetted reeds pop against the misty horizon
-    float cornerDark = smoothstep(0.24f, 0.48f, dx) * smoothstep(0.32f, 0.94f, v);
-    waterCol *= lerp(1.0f, 0.30f, cornerDark);
+    // Crisp shadow darkening right beneath the solid obsidian stepped dais plinth
+    float daisShade = exp(-Sq(dy / 0.012f)) * smoothstep(0.142f, 0.072f, dx) * smoothstep(0.018f, 0.048f, dx);
+    waterCol *= lerp(1.0f, 0.16f, daisShade);
+
+    // Crisp flat-perspective dark matte rim-lit lily pads + pinpoint reed embers
+    float waterOccl = 1.0f;
+    float3 padGlow = EvaluateMarshPads(uv, t, waterOccl);
+    waterCol = waterCol * waterOccl + padGlow;
+
+    // Deep abyssal darkening in far bottom corners so lush layered reeds frame the image cleanly
+    float cornerDark = smoothstep(0.20f, 0.48f, dx) * smoothstep(0.26f, 0.92f, v);
+    waterCol *= lerp(1.0f, 0.20f, cornerDark);
 
     float3 mapped = LinearToSrgb(FilmTonemap(waterCol * 1.06f));
     return float4(saturate(mapped), 1.0f);

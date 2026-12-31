@@ -8,6 +8,8 @@ struct IntegrateRootConstants
     uint FroxelIntegratedUav;
     uint DimXY; // (DimX & 0xFFFF) | ((DimY & 0xFFFF) << 16)
     uint DimZ;
+    float ZNear;
+    float ZFar;
 };
 
 ConstantBuffer<IntegrateRootConstants> gRoot : register(b0);
@@ -30,8 +32,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     Texture3D<float4> scatterTex = ResourceDescriptorHeap[gRoot.FroxelScatterSrv];
     RWTexture3D<float4> integratedUav = ResourceDescriptorHeap[gRoot.FroxelIntegratedUav];
 
-    const float zNear = 0.25f;
-    const float zFar = 500.0f;
+    float zNear = max(gRoot.ZNear, 1e-4f);
+    float zFar = max(gRoot.ZFar, zNear + 1e-3f);
     float fDimZ = float(max(gRoot.DimZ, 1u));
 
     float3 accumL = 0.0f;

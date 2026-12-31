@@ -509,8 +509,12 @@ void EvalHeightFogMedium(
     }
 
     float height = worldPos.y - fog.BaseY;
-    float baseExp = exp(-max(height, -8.0f) * max(fog.HeightFalloff, 1e-4f));
-    float density = fog.Density * baseExp;
+    float density = 0.0f;
+    if (fog.Density > 0.0f)
+    {
+        float baseExp = exp(-max(height, -8.0f) * max(fog.HeightFalloff, 1e-4f));
+        density += fog.Density * baseExp;
+    }
 
     if (fog.FillDensity > 0.0f && fog.FillDistance > 0.0f)
     {
@@ -561,7 +565,7 @@ void EvalHeightFogMedium(
         return;
     }
 
-    float extScale = max(fog.ExtinctionScale, 1e-3f);
+    float extScale = max(fog.ExtinctionScale, 1e-3f) * (fog.Extinction > 0.0f ? fog.Extinction : 1.0f);
     float scatter = density;
     float extinct = density * extScale;
     float cosTheta = dot(viewDir, sunDir);

@@ -466,14 +466,16 @@ public sealed unsafe class VolumetricPass : IDisposable
         currScatter.Transition(commandList, ResourceStates.NonPixelShaderResource);
         froxelIntegrated!.Transition(commandList, ResourceStates.UnorderedAccess);
         commandList.SetPipelineState(froxelIntegratePso!);
-        var rcInt = new FourUints
+        var rcInt = new IntegrateRootConstants
         {
-            A = froxelScatterSrvs[currScatterIdx].Index,
-            B = froxelIntegratedUav.Index,
-            C = (FroxelDimX & 0xFFFFu) | ((FroxelDimY & 0xFFFFu) << 16),
-            D = FroxelDimZ,
+            FroxelScatterSrv = froxelScatterSrvs[currScatterIdx].Index,
+            FroxelIntegratedUav = froxelIntegratedUav.Index,
+            DimXY = (FroxelDimX & 0xFFFFu) | ((FroxelDimY & 0xFFFFu) << 16),
+            DimZ = FroxelDimZ,
+            ZNear = DefaultZNear,
+            ZFar = DefaultZFar,
         };
-        commandList.SetComputeRoot32BitConstants(0, 4, &rcInt, 0);
+        commandList.SetComputeRoot32BitConstants(0, 6, &rcInt, 0);
         commandList.Dispatch((FroxelDimX + 7u) / 8u, (FroxelDimY + 7u) / 8u, 1);
 
         // Restore all cross-queue resources to Common.
@@ -713,5 +715,16 @@ public sealed unsafe class VolumetricPass : IDisposable
         public uint B;
         public uint C;
         public uint D;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IntegrateRootConstants
+    {
+        public uint FroxelScatterSrv;
+        public uint FroxelIntegratedUav;
+        public uint DimXY;
+        public uint DimZ;
+        public float ZNear;
+        public float ZFar;
     }
 }

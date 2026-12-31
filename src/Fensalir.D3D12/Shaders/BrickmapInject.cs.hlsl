@@ -75,14 +75,20 @@ float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)
 bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
 {
     float3 center = (boxMin + boxMax) * 0.5f;
-    float3 halfExt = (boxMax - boxMin) * 0.5f;
-    float maxR = max(e.RadiusA, e.RadiusB) + length(halfExt);
+    float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
+    float3 p0 = lerp(e.PosA, e.PosB, tCenter);
+    float r0 = lerp(e.RadiusA, e.RadiusB, tCenter);
+    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 + 0.15f)
+    {
+        return true;
+    }
 
-    float t = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
-    float3 segPt = lerp(e.PosA, e.PosB, t);
-    float segR = lerp(e.RadiusA, e.RadiusB, t);
-    return DistanceToAabb(segPt, boxMin, boxMax) <= segR * 1.15f ||
-        length(segPt - center) <= maxR;
+    // Refine with the closest point on the segment to the AABB-clamped point.
+    float3 boxPt = clamp(p0, boxMin, boxMax);
+    float tBox = ClosestPointOnSegmentT(boxPt, e.PosA, e.PosB);
+    float3 p1 = lerp(e.PosA, e.PosB, tBox);
+    float r1 = lerp(e.RadiusA, e.RadiusB, tBox);
+    return DistanceToAabb(p1, boxMin, boxMax) <= r1 + 0.15f;
 }
 
 [numthreads(4, 4, 4)]
@@ -124,16 +130,9 @@ void InjectEmitters(
         gHasOverlap = 0u;
         gBrickIdx = INVALID_VOL_SRV;
 
-        float3 center = (boxMin + boxMax) * 0.5f;
-        float halfDiag = length(boxMax - boxMin) * 0.5f;
         for (uint i = 0u; i < gRoot.EmitterCount; i++)
         {
-            VolumetricEmitter e = emitters[i];
-            float t = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
-            float3 segPt = lerp(e.PosA, e.PosB, t);
-            float segR = lerp(e.RadiusA, e.RadiusB, t);
-            if (DistanceToAabb(segPt, boxMin, boxMax) <= segR + 0.15f &&
-                length(segPt - center) <= segR + halfDiag + 0.15f)
+            if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax))
             {
                 gHasOverlap = 1u;
                 break;

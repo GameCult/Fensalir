@@ -52,10 +52,28 @@ struct PunctualLightGpu
     uint Pad1;
 };
 
-float IgnJitter(float2 pixelCoord, uint frameIndex)
+float Hash3D01(uint3 p, uint frameIndex)
 {
-    float2 p = pixelCoord + float(frameIndex & 63u) * 5.588238f;
-    return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+    uint h = p.x * 374761393u + p.y * 668265263u + p.z * 2147483647u + frameIndex * 1274126177u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+bool IsInsideNonEmptyBrick(float3 worldPos, VolumetricFrameParams params)
+{
+    if (params.BrickEnabled == 0u || params.IndirectionSrv == INVALID_VOL_SRV)
+    {
+        return false;
+    }
+    float3 rel = (worldPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+    if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    {
+        return false;
+    }
+    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
+    uint brickIdx = indirection.Load(int4(uint3(floor(rel)), 0));
+    return brickIdx != INVALID_VOL_SRV && brickIdx < BRICK_MAX_COUNT;
 }
 
 float SliceToViewZ(float slice, float zNear, float zFar, float dimZ)
@@ -63,7 +81,7 @@ float SliceToViewZ(float slice, float zNear, float zFar, float dimZ)
     return zNear * pow(zFar / max(zNear, 1e-4f), slice / max(dimZ, 1.0f));
 }
 
-float ViewZToSlice(float viewZ, float zNear, float zFar, float dimZ)
+float ViewZToSliceUv(float viewZ, float zNear, float zFar)
 {
     float z = max(viewZ, zNear);
     return log(z / max(zNear, 1e-4f)) / max(log(zFar / max(zNear, 1e-4f)), 1e-5f);
@@ -112,7 +130,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 uv = (float2(dtid.xy) + 0.5f) / float2(params.FroxelDimX, params.FroxelDimY);
     float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
 
-    float jitter = IgnJitter(float2(dtid.xy), params.FrameIndex);
+    // 3D-decorrelated slice jitter so adjacent Z-slices never shift in lockstep.
+    float jitter = Hash3D01(dtid, params.FrameIndex);
     float viewZ = SliceToViewZ(float(dtid.z) + jitter, params.ZNear, params.ZFar, float(params.FroxelDimZ));
 
     // Reconstruct world ray from unjittered inverse ViewProj.
@@ -126,18 +145,31 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float4 cNearH = mul(float4(0.0f, 0.0f, 1.0f, 1.0f), cam.InvViewProjUnjittered);
     float4 cFarH = mul(float4(0.0f, 0.0f, 0.0f, 1.0f), cam.InvViewProjUnjittered);
     float3 camFwd = normalize((cFarH.xyz / max(cFarH.w, 1e-6f)) - (cNearH.xyz / max(cNearH.w, 1e-6f)));
-    float rayLen = viewZ / max(dot(rayDir, camFwd), 1e-4f);
+    float invCos = 1.0f / max(dot(rayDir, camFwd), 1e-4f);
+    float rayLen = viewZ * invCos;
     float3 worldPos = cam.CameraPos + rayDir * rayLen;
 
     // Local media ONLY: no clouds, no atmosphere (prevents clear-sky double-counting).
-    MediumSample m = EvaluateUnifiedMedium(
-        worldPos,
-        rayDir,
-        true,
-        false,
-        true,
-        false,
-        params);
+    bool includeFog = params.HeightFog.MaxDistance <= 0.0f || rayLen <= params.HeightFog.MaxDistance;
+    MediumSample m;
+    if (IsInsideNonEmptyBrick(worldPos, params))
+    {
+        // 2-tap stratified Z sub-sampling inside active brickmap voxels to eliminate slice aliasing.
+        float z0 = SliceToViewZ(float(dtid.z) + jitter * 0.5f, params.ZNear, params.ZFar, float(params.FroxelDimZ));
+        float z1 = SliceToViewZ(float(dtid.z) + 0.5f + jitter * 0.5f, params.ZNear, params.ZFar, float(params.FroxelDimZ));
+        float3 wp0 = cam.CameraPos + rayDir * (z0 * invCos);
+        float3 wp1 = cam.CameraPos + rayDir * (z1 * invCos);
+        MediumSample m0 = EvaluateUnifiedMedium(wp0, rayDir, true, false, includeFog, false, params);
+        MediumSample m1 = EvaluateUnifiedMedium(wp1, rayDir, true, false, includeFog, false, params);
+        m.SigmaS = 0.5f * (m0.SigmaS + m1.SigmaS);
+        m.SigmaT = 0.5f * (m0.SigmaT + m1.SigmaT);
+        m.InScatter = 0.5f * (m0.InScatter + m1.InScatter);
+        m.Emission = 0.5f * (m0.Emission + m1.Emission);
+    }
+    else
+    {
+        m = EvaluateUnifiedMedium(worldPos, rayDir, true, false, includeFog, false, params);
+    }
 
     // Apply PSSM directional godrays to height fog/brickmap scattering.
     if (gRoot.ShadowDataSrv != INVALID_VOL_SRV && any(m.SigmaS > 0.0f))
@@ -185,19 +217,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 outL = m.InScatter + m.Emission;
     float outSigmaT = (m.SigmaT.x + m.SigmaT.y + m.SigmaT.z) * (1.0f / 3.0f);
 
-    // Temporal reprojection using PrevViewProjUnjittered.
+    // Temporal reprojection using PrevViewProjUnjittered (prevClip.w = RH Reverse-Z linear eye depth).
     float alpha = 1.0f;
     float4 curr = float4(outL, outSigmaT);
     if (params.HasHistory != 0u && params.FroxelPrevSrv != INVALID_VOL_SRV)
     {
-        float3 prevWorldPos = worldPos;
-        float4 prevClip = mul(float4(prevWorldPos, 1.0f), cam.PrevViewProjUnjittered);
-        if (prevClip.w > 1e-4f)
+        float4 prevClip = mul(float4(worldPos, 1.0f), cam.PrevViewProjUnjittered);
+        float prevZ = prevClip.w;
+        if (prevZ >= params.ZNear && prevZ <= params.ZFar)
         {
-            float2 prevNdc = prevClip.xy / prevClip.w;
+            float2 prevNdc = prevClip.xy / prevZ;
             float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
-            float prevZ = SliceToViewZ(float(dtid.z) + 0.5f, params.ZNear, params.ZFar, float(params.FroxelDimZ));
-            float prevSlice = ViewZToSlice(prevZ, params.ZNear, params.ZFar, float(params.FroxelDimZ));
+            float prevSlice = ViewZToSliceUv(prevZ, params.ZNear, params.ZFar);
             float3 prevUvw = float3(prevUv, prevSlice);
             if (all(prevUvw >= 0.0f) && all(prevUvw <= 1.0f))
             {

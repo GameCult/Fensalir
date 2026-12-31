@@ -123,10 +123,49 @@ public sealed class Cut6UnifiedVolumetricsTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
+        // Verify FromNebula does not double-count base exponential Density with FillDensity.
+        var nebula = HeightFogParamsGpu.FromNebula(
+            fillDensity: 0.025f, fillDistance: 120f, fillExponent: 1.5f, fillOffset: 0f,
+            patchDensity: 0.04f, floorOffset: 0f, floorBlend: 2f, patchBlend: 4f,
+            luminance: 1.0f, extinction: 1.2f, tintLodExponent: 1.0f, safetyDistance: 0.5f);
+        Assert.Equal(0.0f, nebula.Density);
+        Assert.Equal(0.025f, nebula.FillDensity);
+
+        // 3. Moving-camera temporal Z reprojection check (prevClip.w): shifted camera must stay finite with 0 GBV errors.
+        var movedCamPos = camPos + new Vector3(1.5f, 0.25f, -1.2f);
+        var movedView = Matrix4x4.CreateLookAt(movedCamPos, target, Vector3.UnitY);
+        var movedViewProj = movedView * proj;
+        using var hdrMoved = CreateReadback(device.Device, hdrSize);
+        {
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, movedViewProj, movedViewProj, viewProj, movedCamPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.35f, 0.45f, 0.58f, 1f));
+
+            volumetricPass.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, atmospherePass,
+                HeightFogParamsGpu.FromValleyFog(density: 0.015f, maxDistance: 150f),
+                CloudParamsGpu.None, emitters,
+                sunDir, sunIntensity: 18f, frameIndex: 2u, timeSeconds: 0.52f);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, atmospherePass);
+            CopyTex2D(cmd, pbrPass.HdrColor, hdrMoved, hdrFootprint);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
         device.WaitForIdle();
 
         var errors = device.DrainValidationErrors();
         Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+        // Read back moved-camera HDR frame (asserts finite, non-NaN).
+        _ = ReadRgba16f(hdrMoved, hdrFootprint, w, h);
 
         // Verify clear-sky zero double-counting.
         var skyOnlyPx = ReadRgba16f(hdrSkyOnly, hdrFootprint, w, h);
@@ -215,7 +254,8 @@ public sealed class Cut6UnifiedVolumetricsTests
         }
 
         var repoRoot = FindRepoRoot();
-        var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "DejaVuSans.ttf");
+        var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
+        Assert.True(File.Exists(fontPath), $"Missing font asset: {fontPath}");
         var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
         var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
 
@@ -258,7 +298,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         using var volumetricPass = new VolumetricPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
         using var taaPass = new TaaPass(device, bindless, ProofWidth, ProofHeight);
         using var postPass = new PostPass(device, bindless, ProofWidth, ProofHeight);
-        using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut6", fontPath, (uint)frameRing.FrameCount);
+        using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut6", fontPath, frameCount: frameRing.FrameCount);
         using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, SponzaGltfPath);
 
         ConfigureHud(thingPass, "fensalir.cut6", "FENSALIR v2 // SPONZA CUT 6b", "HEIGHT FOG | PSSM GODRAYS | NUBIS CLOUDS | BRICKMAP");
@@ -334,9 +374,6 @@ public sealed class Cut6UnifiedVolumetricsTests
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
-            device.WaitForIdle();
-            var passAErrors = device.DrainValidationErrors();
-            Assert.True(passAErrors.Count == 0, $"Pass A errors: {string.Join("\n", passAErrors)}");
         }
 
         // Pass B: 8 Halton-jittered frames with FULL Cut 4+5+6 pipeline.
@@ -430,12 +467,6 @@ public sealed class Cut6UnifiedVolumetricsTests
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
             prevJitterNdc = jitterNdc;
-            if (frameIndex == 0)
-            {
-                device.WaitForIdle();
-                var f0Errors = device.DrainValidationErrors();
-                Assert.True(f0Errors.Count == 0, $"Pass B frame 0 errors ({device.Device.DeviceRemovedReason}):\n{string.Join("\n", f0Errors)}");
-            }
         }
 
         device.WaitForIdle();
@@ -445,6 +476,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var bgra = device.ReadHeadlessBgraPixels();
         PngImageWriter.WriteBgra(outputPath, (int)ProofWidth, (int)ProofHeight, bgra);
+        AssertHudTextPresent(bgra, (int)ProofWidth, (int)ProofHeight);
 
         var onPx = ReadRgba16f(hdrOnReadback, hdrFootprint, ProofWidth, ProofHeight);
         var offPx = ReadRgba16f(hdrOffReadback, hdrFootprint, ProofWidth, ProofHeight);
@@ -473,7 +505,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         using var volumetricPass = new VolumetricPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
         using var taaPass = new TaaPass(device, bindless, ProofWidth, ProofHeight);
         using var postPass = new PostPass(device, bindless, ProofWidth, ProofHeight);
-        using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut6.outdoor", fontPath, (uint)frameRing.FrameCount);
+        using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut6.outdoor", fontPath, frameCount: frameRing.FrameCount);
 
         ConfigureHud(thingPass, "fensalir.cut6.outdoor", "FENSALIR v2 // SUNSET CUT 6b", "HILLAIRE SKY | NUBIS CLOUDS | BASIN FOG | BRICKMAP PLUMES");
 
@@ -563,12 +595,6 @@ public sealed class Cut6UnifiedVolumetricsTests
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
             prevJitterNdc = jitterNdc;
-            if (frameIndex == 0)
-            {
-                device.WaitForIdle();
-                var f0Errors = device.DrainValidationErrors();
-                Assert.True(f0Errors.Count == 0, $"Pass B frame 0 errors ({device.Device.DeviceRemovedReason}):\n{string.Join("\n", f0Errors)}");
-            }
         }
 
         device.WaitForIdle();
@@ -578,6 +604,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var bgra = device.ReadHeadlessBgraPixels();
         PngImageWriter.WriteBgra(outputPath, (int)ProofWidth, (int)ProofHeight, bgra);
+        AssertHudTextPresent(bgra, (int)ProofWidth, (int)ProofHeight);
 
         var px = ReadRgba16f(hdrReadback, hdrFootprint, ProofWidth, ProofHeight);
         double lumaSum = 0.0;
@@ -769,6 +796,26 @@ public sealed class Cut6UnifiedVolumetricsTests
     }
 
     private static float Luma(Vector4 c) => 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
+
+    private static void AssertHudTextPresent(byte[] bgra, int width, int height)
+    {
+        var brightTextPixels = 0;
+        for (var y = 26; y < Math.Min(height, 84); y++)
+        {
+            for (var x = 28; x < Math.Min(width, 520); x++)
+            {
+                var idx = (y * width + x) * 4;
+                var b = bgra[idx + 0];
+                var g = bgra[idx + 1];
+                var r = bgra[idx + 2];
+                if (r > 180 && g > 170 && b > 150)
+                {
+                    brightTextPixels++;
+                }
+            }
+        }
+        Assert.True(brightTextPixels > 80, $"Expected visible Thing 2.1 HUD text glyphs inside HUD card, found only {brightTextPixels} bright pixels.");
+    }
 
     private static void CopyTex2D(
         ID3D12GraphicsCommandList cmd,

@@ -26,6 +26,19 @@ struct PbrFrameCameraGpu
     float2 PrevJitterNdc;
 };
 
+float2 Hash22Pixel(uint2 p, uint frameIndex)
+{
+    uint h0 = p.x * 374761393u + p.y * 668265263u + frameIndex * 1274126177u;
+    h0 = (h0 ^ (h0 >> 13)) * 1274126177u;
+    h0 ^= h0 >> 16;
+
+    uint h1 = p.x * 2246822519u + p.y * 3266489917u + (frameIndex + 17u) * 668265263u;
+    h1 = (h1 ^ (h1 >> 13)) * 3266489917u;
+    h1 ^= h1 >> 16;
+
+    return float2(h0 & 0x00FFFFFFu, h1 & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
 float ReconstructViewZ(float2 ndc, float rawDepth, PbrFrameCameraGpu cam, float3 camFwd)
 {
     float4 worldH = mul(float4(ndc, rawDepth, 1.0f), cam.InvViewProjUnjittered);
@@ -71,7 +84,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     Texture3D<float4> froxelInt = ResourceDescriptorHeap[params.FroxelIntegratedSrv];
     SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
-    float4 localFroxel = froxelInt.SampleLevel(clampSamp, float3(uv, sliceW), 0.0f);
+    float2 froxelDither = (Hash22Pixel(dtid.xy, params.FrameIndex) - 0.5f)
+        / float2(max(params.FroxelDimX, 1u), max(params.FroxelDimY, 1u)) * 0.75f;
+    float2 froxelUv = saturate(uv + froxelDither);
+    float4 localFroxel = froxelInt.SampleLevel(clampSamp, float3(froxelUv, sliceW), 0.0f);
 
     float3 L_froxel = max(localFroxel.rgb, 0.0f);
     float T_froxel = saturate(localFroxel.a);
@@ -101,20 +117,33 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float2 hitBot = RaySphereIntersectDistances(originP, rayDir, rBot);
         float2 hitTop = RaySphereIntersectDistances(originP, rayDir, rTop);
 
-        float tStart = max(params.ZFar, hitBot.y > 0.0f ? max(hitBot.x, hitBot.y) : 0.0f);
-        if (hitBot.x > 0.0f)
+        float obsR = length(originP);
+        float tStart;
+        float tEnd;
+        if (obsR > rTop)
         {
-            tStart = max(params.ZFar, hitBot.x);
+            tStart = hitTop.x > 0.0f ? max(params.ZFar, hitTop.x) : params.ZFar;
+            tEnd = hitBot.x > 0.0f ? hitBot.x : (hitTop.y > 0.0f ? hitTop.y : tStart);
         }
-        float tEnd = hitTop.y > 0.0f ? hitTop.y : tStart;
+        else if (obsR >= rBot)
+        {
+            tStart = params.ZFar;
+            tEnd = hitBot.x > 0.0f ? hitBot.x : (hitTop.y > 0.0f ? hitTop.y : tStart);
+        }
+        else
+        {
+            tStart = hitBot.y > 0.0f ? max(params.ZFar, hitBot.y) : params.ZFar;
+            tEnd = hitTop.y > 0.0f ? hitTop.y : tStart;
+        }
         tEnd = min(tEnd, isSky ? 45000.0f : viewZ);
 
         if (tEnd > tStart)
         {
-            // Cheap aerial perspective sample up to cloud entry.
-            float3 entryMid = cam.CameraPos + rayDir * min(tStart, 12000.0f);
+            // Midpoint aerial perspective integral up to cloud entry.
+            float entryDist = min(tStart, 12000.0f);
+            float3 entryMid = cam.CameraPos + rayDir * (0.5f * entryDist);
             MediumSample atmoM = EvaluateUnifiedMedium(entryMid, rayDir, false, false, false, true, params);
-            IntegrateStep(atmoM, min(tStart, 12000.0f) * 0.5f, L_atmo_to_cloud, T_atmo_to_cloud);
+            IntegrateStep(atmoM, entryDist, L_atmo_to_cloud, T_atmo_to_cloud);
 
             const int steps = 20;
             float ds = (tEnd - tStart) / float(steps);
@@ -173,11 +202,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float3 L_far = 0.0f;
         float3 T_far = 1.0f;
         float farDist = max(viewZ - params.ZFar, 0.0f);
-        if (params.HeightFog.Enabled != 0u && farDist > 0.0f)
+        if (params.HeightFog.Enabled != 0u && farDist > 0.0f &&
+            (params.HeightFog.MaxDistance <= 0.0f || params.ZFar < params.HeightFog.MaxDistance))
         {
-            float3 farMid = cam.CameraPos + rayDir * (params.ZFar + min(farDist, 2000.0f) * 0.5f);
+            float clampedFarDist = params.HeightFog.MaxDistance > 0.0f
+                ? min(farDist, params.HeightFog.MaxDistance - params.ZFar)
+                : farDist;
+            float marchDist = min(clampedFarDist, 2000.0f);
+            float3 farMid = cam.CameraPos + rayDir * (params.ZFar + marchDist * 0.5f);
             MediumSample fm = EvaluateUnifiedMedium(farMid, rayDir, false, false, true, false, params);
-            IntegrateStep(fm, min(farDist, 2000.0f), L_far, T_far);
+            IntegrateStep(fm, marchDist, L_far, T_far);
         }
         float farT = (T_far.x + T_far.y + T_far.z) * (1.0f / 3.0f);
         hdr.rgb = hdr.rgb * (T_froxel * farT) + L_froxel + L_far * T_froxel;

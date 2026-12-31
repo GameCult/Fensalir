@@ -151,13 +151,13 @@ public struct HeightFogParamsGpu
         uint? patchHeightSrv = null,
         uint? tintSrv = null) => new()
     {
-        Density = fillDensity,
+        Density = 0.0f,
         BaseY = baseY,
         HeightFalloff = heightFalloff,
         MaxDistance = maxDistance,
         Albedo = albedo ?? new Vector3(0.75f, 0.80f, 0.92f),
         PhaseG = phaseG,
-        ExtinctionScale = extinction,
+        ExtinctionScale = 1.0f,
         FillDensity = fillDensity,
         FillDistance = fillDistance,
         FillExponent = fillExponent,

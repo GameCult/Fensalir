@@ -21,11 +21,27 @@ public sealed record SponzaShowcaseOptions(
     string? CapturePath = null,
     bool EnableGbv = false,
     uint Width = 1280,
-    uint Height = 720);
+    uint Height = 720,
+    string? MotionProofDir = null);
 
 public static class SponzaShowcaseRunner
 {
     public const string DefaultSponzaPath = @"F:\Temp\sponza\Models\Sponza\glTF\Sponza.gltf";
+    public const string ScreenshotDirectory = @"F:\Temp\fensalir-screenshots";
+
+    /// <summary>
+    /// Exact hanging courtyard vase/bowl centers derived from Sponza.gltf
+    /// (mesh[0] prim[74] &amp; prim[80], node scale 0.008; bowl Y range 0.7894..1.0975).
+    /// Y=0.98 places the flame base (Y+0.04 = 1.02) squarely inside the bowl cavity below the 1.0975 rim.
+    /// </summary>
+    public static readonly Vector3[] DefaultDistantCourtyardBowls =
+    [
+        new Vector3(3.901f, 0.98f, -1.765f),
+        new Vector3(3.901f, 0.98f,  1.154f),
+    ];
+
+    public static bool ShouldIgnoreMovementInput(bool lWinDown, bool rWinDown, bool altDown, bool ctrlDown) =>
+        lWinDown || rWinDown || altDown || ctrlDown;
 
     private const float FieldOfViewRadians = 55f * (MathF.PI / 180f);
     private const float ZNear = 0.1f;
@@ -39,7 +55,6 @@ public static class SponzaShowcaseRunner
     private const long HudUpdateIntervalMs = 100;
 
     // Virtual-key codes for focus-gated interactive controls.
-    private const int VkEscape = 0x1B;
     private const int VkSpace = 0x20;
     private const int VkLeft = 0x25;
     private const int VkUp = 0x26;
@@ -47,17 +62,22 @@ public static class SponzaShowcaseRunner
     private const int VkDown = 0x28;
     private const int VkShift = 0x10;
     private const int VkControl = 0x11;
+    private const int VkMenu = 0x12;
     private const int Vk1 = 0x31;
     private const int Vk2 = 0x32;
     private const int VkA = 0x41;
     private const int VkD = 0x44;
     private const int VkE = 0x45;
     private const int VkH = 0x48;
+    private const int VkP = 0x50;
     private const int VkQ = 0x51;
     private const int VkR = 0x52;
     private const int VkS = 0x53;
     private const int VkV = 0x56;
     private const int VkW = 0x57;
+    private const int VkLWin = 0x5B;
+    private const int VkRWin = 0x5C;
+    private const int VkF12 = 0x7B;
 
     private enum LightingMode
     {
@@ -143,9 +163,16 @@ public static class SponzaShowcaseRunner
             return 1;
         }
 
-        var width = Math.Max(64u, options.Width);
-        var height = Math.Max(64u, options.Height);
-        var frameTotal = Math.Max(1u, options.Frames);
+        var motionProofMode = !string.IsNullOrWhiteSpace(options.MotionProofDir);
+        var isHeadless = options.Headless || motionProofMode;
+        var width = motionProofMode ? 1280u : Math.Max(64u, options.Width);
+        var height = motionProofMode ? 720u : Math.Max(64u, options.Height);
+        var frameTotal = motionProofMode ? 24u : Math.Max(1u, options.Frames);
+
+        if (motionProofMode)
+        {
+            Directory.CreateDirectory(options.MotionProofDir!);
+        }
 
         var fontPath = ResolveAssetPath(Path.Combine("Assets", "Fonts", "UbuntuSans[wdth,wght].ttf"));
         var irrPath = ResolveAssetPath(Path.Combine("Assets", "Textures", "studio3_irradiance.dds"));
@@ -169,7 +196,7 @@ public static class SponzaShowcaseRunner
             WriteBrazierBasketGlb(brazierGlb);
 
             var input = new InputState();
-            using Win32Window? window = options.Headless
+            using Win32Window? window = isHeadless
                 ? null
                 : Win32Window.Create(
                     "Fensalir v2 // Sponza Live",
@@ -186,12 +213,14 @@ public static class SponzaShowcaseRunner
                 height = (uint)Math.Max(64, window.ClientHeight);
             }
 
-            using var device = options.Headless
+            using var device = isHeadless
                 ? FensalirDevice.CreateHeadless(width, height, enableDebugLayer: options.EnableGbv, enableGpuBasedValidation: options.EnableGbv)
                 : FensalirDevice.CreateWindowed(window!.Handle, width, height, enableDebugLayer: options.EnableGbv, enableGpuBasedValidation: options.EnableGbv);
 
             using var bindless = new BindlessHeap(device.Device);
             using var frameRing = new FrameRing(device.Device);
+            using var directProfiler = new GpuTimestampProfiler(device.Device, device.DirectQueue, maxScopes: 16, frameCount: frameRing.FrameCount, name: "Fensalir.DirectProfiler");
+            using var computeProfiler = new GpuTimestampProfiler(device.Device, device.ComputeQueue, maxScopes: 8, frameCount: frameRing.FrameCount, name: "Fensalir.ComputeProfiler");
             using var asyncCompute = new AsyncComputeQueue(
                 device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
             using var blueNoise = new BlueNoiseResource(device, bindless);
@@ -205,7 +234,53 @@ public static class SponzaShowcaseRunner
             var lightingMode = LightingMode.Twilight;
             var restirEnabled = true;
             var volEnabled = true;
+            var paused = false;
             var marchScale = VolumetricMarchScale.Half;
+            string? toastMessage = null;
+            long toastUntilMs = 0;
+
+            var smoothedTimings = new Dictionary<string, double>(StringComparer.Ordinal);
+            var timingSums = new Dictionary<string, double>(StringComparer.Ordinal);
+            var timingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var slotHasTiming = new bool[frameRing.FrameCount];
+
+            void RecordProfilerResults(IReadOnlyDictionary<string, double> results)
+            {
+                foreach (var kv in results)
+                {
+                    if (smoothedTimings.TryGetValue(kv.Key, out var prev))
+                    {
+                        smoothedTimings[kv.Key] = prev * 0.85 + kv.Value * 0.15;
+                    }
+                    else
+                    {
+                        smoothedTimings[kv.Key] = kv.Value;
+                    }
+
+                    timingSums[kv.Key] = timingSums.GetValueOrDefault(kv.Key) + kv.Value;
+                    timingCounts[kv.Key] = timingCounts.GetValueOrDefault(kv.Key) + 1;
+                }
+            }
+
+            void ReadSlotTimings(int slotIdx)
+            {
+                if (!slotHasTiming[slotIdx])
+                {
+                    return;
+                }
+
+                if (directProfiler.TryReadResults(slotIdx, out var dMs))
+                {
+                    RecordProfilerResults(dMs);
+                }
+
+                if (computeProfiler.TryReadResults(slotIdx, out var cMs))
+                {
+                    RecordProfilerResults(cMs);
+                }
+
+                slotHasTiming[slotIdx] = false;
+            }
 
             var preset = BuildPreset(lightingMode, elapsedTime: 2.0f);
             using var atmospherePass = new AtmospherePass(device, bindless, preset.Atmosphere, frameCount: frameRing.FrameCount);
@@ -233,7 +308,7 @@ public static class SponzaShowcaseRunner
                 : null;
 
             long hudVersion = 0;
-            void UpdateHudText(float fps, float frameMs)
+            void UpdateHudText(float fps, float frameMs, long nowMs)
             {
                 if (thingPass is null)
                 {
@@ -241,10 +316,25 @@ public static class SponzaShowcaseRunner
                 }
 
                 hudVersion++;
-                var restirText = restirEnabled ? "ON (64 VPLs)" : "OFF";
-                var volText = volEnabled ? (marchScale == VolumetricMarchScale.Half ? "HALF" : "FULL") : "OFF";
-                var title = $"FENSALIR v2 // SPONZA LIVE   |   FPS: {fps:0.0} ({frameMs:0.0} ms)";
-                var subtitle = $"MODE: {preset.Label} | RESTIR: {restirText} | VOL: {volText} | WASD/QE FLY | RMB/ARROWS LOOK | 1/2 TIME | R RESTIR | V VOL | H HALF/FULL | ESC QUIT";
+                var volMs = smoothedTimings.GetValueOrDefault("Volumetrics") + smoothedTimings.GetValueOrDefault("VolResolve");
+                var restirMs = smoothedTimings.GetValueOrDefault("ReSTIR+Denoise");
+                var pbrMs = smoothedTimings.GetValueOrDefault("PBR+Sky");
+                var pauseTag = paused ? " | PAUSED" : string.Empty;
+                var title = $"FENSALIR v2 // SPONZA LIVE | FPS: {fps:0.0} ({frameMs:0.0}ms) | VOL: {volMs:0.0}ms | RESTIR: {restirMs:0.0}ms | PBR: {pbrMs:0.0}ms{pauseTag}";
+
+                string subtitle;
+                if (toastMessage is not null && nowMs < toastUntilMs)
+                {
+                    subtitle = toastMessage;
+                }
+                else
+                {
+                    toastMessage = null;
+                    var restirText = restirEnabled ? "ON (64 VPLs)" : "OFF";
+                    var volText = volEnabled ? (marchScale == VolumetricMarchScale.Half ? "HALF" : "FULL") : "OFF";
+                    subtitle = $"MODE: {preset.Label} | RESTIR: {restirText} | VOL: {volText} | WASD/QE FLY | RMB/ARROWS LOOK | 1/2 TIME | R/V/H | P PAUSE | F12 SHOT | CTRL+Q QUIT";
+                }
+
                 ConfigureHud(thingPass, "fensalir.sponza", hudVersion, title, subtitle, width);
             }
 
@@ -295,12 +385,8 @@ public static class SponzaShowcaseRunner
                     new Vector3(0.85f, 0.0f,  2.95f),
                 };
 
-                // 2 distant rear courtyard hanging bowls for corridor depth.
-                var distantCourtyardBowls = new[]
-                {
-                    new Vector3(3.90f, 1.55f, -1.76f),
-                    new Vector3(3.90f, 1.55f,  1.15f),
-                };
+                // 2 distant rear courtyard hanging bowls for corridor depth (exact Sponza.gltf bounds).
+                var distantCourtyardBowls = DefaultDistantCourtyardBowls;
 
                 var sponzaBrickCfg = VolumetricBrickmapConfig.Default;
                 var emitters = BuildEmitters(freestandingBrazierBases, distantCourtyardBowls);
@@ -322,6 +408,8 @@ public static class SponzaShowcaseRunner
                 long lastHudUpdateMs = -HudUpdateIntervalMs;
                 float smoothedFps = 60.0f;
                 float smoothedMs = 16.67f;
+                float pausedAnimTime = 2.0f;
+                float animTimeOffset = 2.0f;
 
                 var prevJitterNdc = Vector2.Zero;
                 var prevViewProj = Matrix4x4.Identity;
@@ -335,16 +423,17 @@ public static class SponzaShowcaseRunner
                 var prevR = false;
                 var prevV = false;
                 var prevH = false;
-                var prevEsc = false;
+                var prevP = false;
+                var prevF12 = false;
                 var wasRightDown = false;
                 var lastMousePos = Vector2.Zero;
                 var hudDirty = false;
 
-                UpdateHudText(smoothedFps, smoothedMs);
+                UpdateHudText(smoothedFps, smoothedMs, clock.ElapsedMilliseconds);
 
                 while (true)
                 {
-                    if (options.Headless)
+                    if (isHeadless)
                     {
                         if (frameIndex >= frameTotal)
                         {
@@ -383,12 +472,12 @@ public static class SponzaShowcaseRunner
                     }
 
                     var nowSeconds = clock.Elapsed.TotalSeconds;
-                    var dt = options.Headless
+                    var dt = isHeadless
                         ? 0.04f
                         : (float)Math.Clamp(nowSeconds - lastSeconds, 0.0001, 0.1);
                     lastSeconds = nowSeconds;
 
-                    if (!options.Headless && frameIndex > 0)
+                    if (!isHeadless && frameIndex > 0)
                     {
                         var instMs = dt * 1000.0f;
                         var instFps = 1.0f / dt;
@@ -399,60 +488,125 @@ public static class SponzaShowcaseRunner
                     // Focus-gated interactive controls.
                     var modeChanged = false;
                     var volScaleToggleRequested = false;
-                    if (!options.Headless && GetForegroundWindow() == window!.Handle)
+                    var screenshotRequested = false;
+                    if (!isHeadless && GetForegroundWindow() == window!.Handle)
                     {
-                        var escDown = IsKeyDown(VkEscape);
-                        if (escDown && !prevEsc)
+                        var ctrlDown = IsKeyDown(VkControl);
+                        var altDown = IsKeyDown(VkMenu);
+                        var lWinDown = IsKeyDown(VkLWin);
+                        var rWinDown = IsKeyDown(VkRWin);
+                        var ignoreMovement = ShouldIgnoreMovementInput(lWinDown, rWinDown, altDown, ctrlDown);
+
+                        // Quit ONLY on window close (X), Alt+F4 (WM_CLOSE), or Ctrl+Q. Never bare Esc.
+                        if (ctrlDown && IsKeyDown(VkQ))
                         {
                             break;
                         }
-                        prevEsc = escDown;
 
-                        var k1 = IsKeyDown(Vk1);
-                        if (k1 && !prev1 && lightingMode != LightingMode.Twilight)
+                        var f12Down = IsKeyDown(VkF12);
+                        if (f12Down && !prevF12)
                         {
-                            lightingMode = LightingMode.Twilight;
-                            modeChanged = true;
+                            screenshotRequested = true;
                         }
-                        prev1 = k1;
+                        prevF12 = f12Down;
 
-                        var k2 = IsKeyDown(Vk2);
-                        if (k2 && !prev2 && lightingMode != LightingMode.Noon)
+                        if (!ignoreMovement)
                         {
-                            lightingMode = LightingMode.Noon;
-                            modeChanged = true;
-                        }
-                        prev2 = k2;
-
-                        var kR = IsKeyDown(VkR);
-                        if (kR && !prevR)
-                        {
-                            restirEnabled = !restirEnabled;
-                            if (restirEnabled)
+                            var k1 = IsKeyDown(Vk1);
+                            if (k1 && !prev1 && lightingMode != LightingMode.Twilight)
                             {
-                                restirPass.ResetHistory();
-                                restirDenoiser.ResetHistory();
+                                lightingMode = LightingMode.Twilight;
+                                modeChanged = true;
                             }
-                            hudDirty = true;
-                        }
-                        prevR = kR;
+                            prev1 = k1;
 
-                        var kV = IsKeyDown(VkV);
-                        if (kV && !prevV)
+                            var k2 = IsKeyDown(Vk2);
+                            if (k2 && !prev2 && lightingMode != LightingMode.Noon)
+                            {
+                                lightingMode = LightingMode.Noon;
+                                modeChanged = true;
+                            }
+                            prev2 = k2;
+
+                            var kR = IsKeyDown(VkR);
+                            if (kR && !prevR)
+                            {
+                                restirEnabled = !restirEnabled;
+                                if (restirEnabled)
+                                {
+                                    restirPass.ResetHistory();
+                                    restirDenoiser.ResetHistory();
+                                }
+                                hudDirty = true;
+                            }
+                            prevR = kR;
+
+                            var kV = IsKeyDown(VkV);
+                            if (kV && !prevV)
+                            {
+                                volEnabled = !volEnabled;
+                                hudDirty = true;
+                            }
+                            prevV = kV;
+
+                            var kH = IsKeyDown(VkH);
+                            if (kH && !prevH)
+                            {
+                                volScaleToggleRequested = true;
+                            }
+                            prevH = kH;
+
+                            var kP = IsKeyDown(VkP);
+                            if (kP && !prevP)
+                            {
+                                if (!paused)
+                                {
+                                    pausedAnimTime = (float)nowSeconds + animTimeOffset;
+                                    paused = true;
+                                }
+                                else
+                                {
+                                    animTimeOffset = pausedAnimTime - (float)nowSeconds;
+                                    paused = false;
+                                }
+                                hudDirty = true;
+                            }
+                            prevP = kP;
+
+                            // Look: Arrow keys.
+                            if (IsKeyDown(VkLeft)) yaw -= ArrowLookSpeed * dt;
+                            if (IsKeyDown(VkRight)) yaw += ArrowLookSpeed * dt;
+                            if (IsKeyDown(VkUp)) pitch = Math.Clamp(pitch + ArrowLookSpeed * dt, -MaxPitchRadians, MaxPitchRadians);
+                            if (IsKeyDown(VkDown)) pitch = Math.Clamp(pitch - ArrowLookSpeed * dt, -MaxPitchRadians, MaxPitchRadians);
+
+                            // Move: WASD + Space/E (up) + Q (down) + Shift (3x sprint). Ctrl NEVER moves camera.
+                            var forward = GetForwardVector(yaw, pitch);
+                            var right = Vector3.Normalize(Vector3.Cross(forward, Vector3.UnitY));
+                            var move = Vector3.Zero;
+                            if (IsKeyDown(VkW)) move += forward;
+                            if (IsKeyDown(VkS)) move -= forward;
+                            if (IsKeyDown(VkD)) move += right;
+                            if (IsKeyDown(VkA)) move -= right;
+                            if (IsKeyDown(VkSpace) || IsKeyDown(VkE)) move += Vector3.UnitY;
+                            if (IsKeyDown(VkQ)) move -= Vector3.UnitY;
+
+                            if (move.LengthSquared() > 1e-6f)
+                            {
+                                var speed = BaseMoveSpeed * (IsKeyDown(VkShift) ? SprintMultiplier : 1.0f);
+                                camPos += Vector3.Normalize(move) * (speed * dt);
+                            }
+                        }
+                        else
                         {
-                            volEnabled = !volEnabled;
-                            hudDirty = true;
+                            prev1 = false;
+                            prev2 = false;
+                            prevR = false;
+                            prevV = false;
+                            prevH = false;
+                            prevP = false;
                         }
-                        prevV = kV;
 
-                        var kH = IsKeyDown(VkH);
-                        if (kH && !prevH)
-                        {
-                            volScaleToggleRequested = true;
-                        }
-                        prevH = kH;
-
-                        // Look: RMB drag.
+                        // Look: RMB drag (always allowed even while paused).
                         var rightDown = input.IsMouseDown(MouseButton.Right);
                         if (rightDown)
                         {
@@ -465,42 +619,20 @@ public static class SponzaShowcaseRunner
                             lastMousePos = input.MousePosition;
                         }
                         wasRightDown = rightDown;
-
-                        // Look: Arrow keys.
-                        if (IsKeyDown(VkLeft)) yaw -= ArrowLookSpeed * dt;
-                        if (IsKeyDown(VkRight)) yaw += ArrowLookSpeed * dt;
-                        if (IsKeyDown(VkUp)) pitch = Math.Clamp(pitch + ArrowLookSpeed * dt, -MaxPitchRadians, MaxPitchRadians);
-                        if (IsKeyDown(VkDown)) pitch = Math.Clamp(pitch - ArrowLookSpeed * dt, -MaxPitchRadians, MaxPitchRadians);
-
-                        // Move: WASD + Space/E (up) + Ctrl/Q (down) + Shift (3x sprint).
-                        var forward = GetForwardVector(yaw, pitch);
-                        var right = Vector3.Normalize(Vector3.Cross(forward, Vector3.UnitY));
-                        var move = Vector3.Zero;
-                        if (IsKeyDown(VkW)) move += forward;
-                        if (IsKeyDown(VkS)) move -= forward;
-                        if (IsKeyDown(VkD)) move += right;
-                        if (IsKeyDown(VkA)) move -= right;
-                        if (IsKeyDown(VkSpace) || IsKeyDown(VkE)) move += Vector3.UnitY;
-                        if (IsKeyDown(VkControl) || IsKeyDown(VkQ)) move -= Vector3.UnitY;
-
-                        if (move.LengthSquared() > 1e-6f)
-                        {
-                            var speed = BaseMoveSpeed * (IsKeyDown(VkShift) ? SprintMultiplier : 1.0f);
-                            camPos += Vector3.Normalize(move) * (speed * dt);
-                        }
                     }
                     else
                     {
-                        prevEsc = false;
                         prev1 = false;
                         prev2 = false;
                         prevR = false;
                         prevV = false;
                         prevH = false;
+                        prevP = false;
+                        prevF12 = false;
                         wasRightDown = false;
                     }
 
-                    if (!options.Headless)
+                    if (!isHeadless)
                     {
                         input.BeginFrame();
                     }
@@ -520,9 +652,9 @@ public static class SponzaShowcaseRunner
                         hudDirty = true;
                     }
 
-                    var elapsedAnimTime = options.Headless
+                    var elapsedAnimTime = isHeadless
                         ? frameIndex * 0.04f + 2.0f
-                        : (float)nowSeconds + 2.0f;
+                        : (paused ? pausedAnimTime : (float)nowSeconds + animTimeOffset);
 
                     preset = BuildPreset(lightingMode, elapsedAnimTime);
                     if (modeChanged)
@@ -539,13 +671,41 @@ public static class SponzaShowcaseRunner
                     var nowMs = clock.ElapsedMilliseconds;
                     if (hudDirty || nowMs - lastHudUpdateMs >= HudUpdateIntervalMs)
                     {
-                        UpdateHudText(smoothedFps, smoothedMs);
+                        UpdateHudText(smoothedFps, smoothedMs, nowMs);
                         lastHudUpdateMs = nowMs;
                         hudDirty = false;
                     }
 
-                    var forwardDir = GetForwardVector(yaw, pitch);
-                    var target = camPos + forwardDir * 10.0f;
+                    Vector3 target;
+                    if (motionProofMode)
+                    {
+                        var brazierCenter = new Vector3(0.45f, 1.05f, -3.35f);
+                        if (frameIndex <= 7)
+                        {
+                            // Close-up static/flickering brazier (~1.7m away).
+                            camPos = new Vector3(0.45f, 1.35f, -1.65f);
+                            target = brazierCenter;
+                        }
+                        else if (frameIndex <= 15)
+                        {
+                            // Smooth lateral strafe (~0.18m/frame) + yaw tracking around the brazier.
+                            var strafeStep = frameIndex - 7;
+                            camPos = new Vector3(0.45f + strafeStep * 0.18f, 1.35f, -1.65f);
+                            target = brazierCenter;
+                        }
+                        else
+                        {
+                            // Pull back to ~6.5m away looking across both freestanding brazier and hanging bowl.
+                            camPos = new Vector3(-4.0f, 2.05f, -0.65f);
+                            target = new Vector3(2.18f, 1.10f, -2.56f);
+                        }
+                    }
+                    else
+                    {
+                        var forwardDir = GetForwardVector(yaw, pitch);
+                        target = camPos + forwardDir * 10.0f;
+                    }
+
                     var aspect = (float)width / Math.Max(1u, height);
                     var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
                     var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(FieldOfViewRadians, aspect, ZNear, ZFar);
@@ -577,9 +737,27 @@ public static class SponzaShowcaseRunner
                         completedFrameId = frameRing.CompletedFrameId;
                     }
 
+                    // Safe to read GPU timestamps now that FrameRing waited for this slot's Direct & Compute fences.
+                    ReadSlotTimings(slot.Index);
+
+                    string? motionProofFile = null;
+                    if (motionProofMode)
+                    {
+                        motionProofFile = frameIndex switch
+                        {
+                            7 => "closeup_2m.png",
+                            11 => "motion_f12.png",
+                            15 => "motion_f16.png",
+                            23 => "mid_6m.png",
+                            _ => null,
+                        };
+                    }
+
                     // 1. Direct prepass: 4-split PSSM shadow map + Reverse-Z depth prepass.
+                    directProfiler.BeginFrame(slot.Index);
                     using (var cmdPre = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
                     {
+                        directProfiler.BeginScope(cmdPre, "Shadow+Prepass");
                         var shadowSrv = shadowPass.Record(
                             cmdPre, slot.Index, camPos, target, Vector3.UnitY,
                             FieldOfViewRadians, aspect, ZNear, ShadowMaxDistance,
@@ -587,13 +765,16 @@ public static class SponzaShowcaseRunner
                             drawItems);
                         pbrPass.RecordDepthPrepass(cmdPre, slot.Index, viewProjJittered, drawItems, transitionForComputeRead: true);
                         var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjUnjittered, prevViewProj, viewProjJittered, camPos, jitterNdc, prevJitterNdc);
+                        directProfiler.EndScope(cmdPre, "Shadow+Prepass");
                         cmdPre.Close();
                         device.DirectQueue.ExecuteCommandList(cmdPre);
 
                         // 2. Async Compute: GTAO, screen-space contact shadows, atmosphere LUT, unified volumetrics.
                         var preToken = asyncCompute.SignalFromDirectQueue();
+                        computeProfiler.BeginFrame(slot.Index);
                         var computeToken = asyncCompute.SubmitAfterDirect(slot, bindless, preToken, computeCmd =>
                         {
+                            computeProfiler.BeginScope(computeCmd, "GTAO+CS");
                             gtaoPass.RecordCompute(
                                 computeCmd, pbrPass.DepthSrv, invProjJittered,
                                 radius: 1.35f, intensity: 1.0f, power: 1.55f, falloffRange: 2.8f, depthSigma: 0.006f);
@@ -602,8 +783,10 @@ public static class SponzaShowcaseRunner
                                 view, projJittered, invProjJittered,
                                 preset.SunDir, blueNoiseSrv: blueNoise.Srv, frameIndex: frameIndex);
                             atmospherePass.RecordComputeIfDirty(computeCmd, slot.Index);
+                            computeProfiler.EndScope(computeCmd, "GTAO+CS");
                             if (volEnabled)
                             {
+                                computeProfiler.BeginScope(computeCmd, "Volumetrics");
                                 volumetricPass.RecordAsyncCompute(
                                     computeCmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                                     preset.HeightFog, preset.Clouds, emitters,
@@ -613,7 +796,9 @@ public static class SponzaShowcaseRunner
                                     frameIndex: frameIndex,
                                     timeSeconds: elapsedAnimTime,
                                     cameraPos: camPos);
+                                computeProfiler.EndScope(computeCmd, "Volumetrics");
                             }
+                            computeProfiler.Resolve(computeCmd, slot.Index);
                         });
                         asyncCompute.WaitOnDirectQueue(computeToken);
 
@@ -622,6 +807,7 @@ public static class SponzaShowcaseRunner
                         gtaoPass.AoFinal.Transition(cmd, ResourceStates.PixelShaderResource);
                         contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.PixelShaderResource);
 
+                        directProfiler.BeginScope(cmd, "PBR+Sky");
                         pbrPass.Record(
                             cmd, slot.Index, viewProjUnjittered, camPos, drawItems,
                             new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
@@ -634,9 +820,11 @@ public static class SponzaShowcaseRunner
                             prevJitterNdc: prevJitterNdc);
 
                         skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, preset.SunDir, preset.SunIntensity, 0.85f, preset.SunColor);
+                        directProfiler.EndScope(cmd, "PBR+Sky");
 
                         if (restirEnabled)
                         {
+                            directProfiler.BeginScope(cmd, "ReSTIR+Denoise");
                             var vpls = BuildBrazierVpls(freestandingBrazierBases, distantCourtyardBowls, elapsedAnimTime);
                             restirDenoiser.PrepareRawTarget(cmd);
                             restirPass.Record(
@@ -645,13 +833,17 @@ public static class SponzaShowcaseRunner
                                 outputRadianceUav: restirDenoiser.RawUav,
                                 demodulateAlbedo: true);
                             restirDenoiser.Record(cmd, slot.Index, pbrPass, zNear: ZNear, zFar: ZFar, demodulateAlbedo: true);
+                            directProfiler.EndScope(cmd, "ReSTIR+Denoise");
                         }
 
                         if (volEnabled)
                         {
+                            directProfiler.BeginScope(cmd, "VolResolve");
                             volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+                            directProfiler.EndScope(cmd, "VolResolve");
                         }
 
+                        directProfiler.BeginScope(cmd, "TAA+Post");
                         taaPass.Record(
                             cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
                             pbrPass.DepthTarget, pbrPass.DepthSrv, pbrPass.VelocityTarget, pbrPass.VelocitySrv,
@@ -662,7 +854,7 @@ public static class SponzaShowcaseRunner
 
                         // Windowed D3D12 hygiene: swapchain backbuffer must transition Present -> RenderTarget -> Present.
                         ID3D12Resource? backBuffer = null;
-                        if (!options.Headless)
+                        if (!isHeadless)
                         {
                             backBuffer = device.GetCurrentRenderTargetResource();
                             cmd.ResourceBarrierTransition(backBuffer, ResourceStates.Present, ResourceStates.RenderTarget);
@@ -681,14 +873,22 @@ public static class SponzaShowcaseRunner
                                 dstRtv: rtv,
                                 scale: 1.0f);
                         }
+                        directProfiler.EndScope(cmd, "TAA+Post");
+                        directProfiler.Resolve(cmd, slot.Index);
+                        slotHasTiming[slot.Index] = true;
 
-                        if (options.Headless && frameIndex == frameTotal - 1 && !string.IsNullOrWhiteSpace(options.CapturePath))
+                        if (isHeadless && (motionProofFile is not null || (frameIndex == frameTotal - 1 && !string.IsNullOrWhiteSpace(options.CapturePath))))
                         {
                             device.RecordCopyHeadlessToReadback(cmd);
                         }
 
-                        if (!options.Headless && backBuffer is not null)
+                        if (!isHeadless && backBuffer is not null)
                         {
+                            if (screenshotRequested)
+                            {
+                                device.RecordCopyRenderTargetToReadback(cmd, backBuffer, ResourceStates.RenderTarget);
+                            }
+
                             cmd.ResourceBarrierTransition(backBuffer, ResourceStates.RenderTarget, ResourceStates.Present);
                         }
 
@@ -696,18 +896,60 @@ public static class SponzaShowcaseRunner
                         device.DirectQueue.ExecuteCommandList(cmd);
                     }
 
-                    if (!options.Headless)
+                    if (!isHeadless)
                     {
                         device.Present(1);
+                        if (screenshotRequested)
+                        {
+                            device.WaitForIdle();
+                            Directory.CreateDirectory(ScreenshotDirectory);
+                            var fileName = $"sponza_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+                            var fullPath = Path.Combine(ScreenshotDirectory, fileName);
+                            var bgra = device.ReadCaptureBgraPixels();
+                            PngImageWriter.WriteBgra(fullPath, (int)width, (int)height, bgra);
+                            toastMessage = $"SAVED: {fileName}";
+                            toastUntilMs = clock.ElapsedMilliseconds + 3000;
+                            hudDirty = true;
+                            Console.WriteLine($"Saved screenshot: {fullPath}");
+                        }
                     }
 
                     frameRing.EndFrame(device.DirectQueue);
+
+                    if (motionProofFile is not null)
+                    {
+                        device.WaitForIdle();
+                        var outPath = Path.Combine(options.MotionProofDir!, motionProofFile);
+                        var bgra = device.ReadHeadlessBgraPixels();
+                        PngImageWriter.WriteBgra(outPath, (int)width, (int)height, bgra);
+                        Console.WriteLine($"Captured motion-proof frame {frameIndex}: {Path.GetFullPath(outPath)}");
+                    }
+
                     prevViewProj = viewProjUnjittered;
                     prevJitterNdc = jitterNdc;
                     frameIndex++;
                 }
 
                 device.WaitForIdle();
+
+                // Drain remaining unread profiler slots.
+                for (var s = 0; s < frameRing.FrameCount; s++)
+                {
+                    ReadSlotTimings(s);
+                }
+
+                if (motionProofMode && timingCounts.Count > 0)
+                {
+                    Console.WriteLine("=== Motion-Proof Mean GPU Pass Timings ===");
+                    double totalMean = 0.0;
+                    foreach (var kv in timingSums.OrderBy(k => k.Key, StringComparer.Ordinal))
+                    {
+                        var mean = kv.Value / Math.Max(1, timingCounts[kv.Key]);
+                        totalMean += mean;
+                        Console.WriteLine($"  {kv.Key,-18}: {mean,6:0.000} ms ({timingCounts[kv.Key]} samples)");
+                    }
+                    Console.WriteLine($"  {"TOTAL (sum)",-18}: {totalMean,6:0.000} ms");
+                }
 
                 var errors = device.DrainValidationErrors();
                 if (errors.Count > 0)
@@ -719,7 +961,7 @@ public static class SponzaShowcaseRunner
                     return 2;
                 }
 
-                if (options.Headless && !string.IsNullOrWhiteSpace(options.CapturePath))
+                if (isHeadless && !motionProofMode && !string.IsNullOrWhiteSpace(options.CapturePath))
                 {
                     var captureDir = Path.GetDirectoryName(Path.GetFullPath(options.CapturePath));
                     if (!string.IsNullOrEmpty(captureDir))

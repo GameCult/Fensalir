@@ -21,6 +21,7 @@ public static class FensalirHost
         uint width = 1280;
         uint height = 720;
         string? capturePath = null;
+        string? motionProofDir = null;
         string? clientAssembly = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_ASSEMBLY");
         string? reloadPointer = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_RELOAD_POINTER");
 
@@ -55,6 +56,12 @@ public static class FensalirHost
                 case "--capture" when i + 1 < args.Length:
                     capturePath = args[++i];
                     break;
+                case "--motion-proof" when i + 1 < args.Length:
+                    motionProofDir = args[++i];
+                    sponza = true;
+                    headless = true;
+                    frames = 24;
+                    break;
                 case "--client-assembly" when i + 1 < args.Length:
                     clientAssembly = args[++i];
                     break;
@@ -73,7 +80,8 @@ public static class FensalirHost
                 CapturePath: capturePath,
                 EnableGbv: enableGbv,
                 Width: width,
-                Height: height));
+                Height: height,
+                MotionProofDir: motionProofDir));
         }
 
         if (headless && !string.IsNullOrWhiteSpace(capturePath))

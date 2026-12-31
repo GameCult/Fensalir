@@ -33,6 +33,11 @@ public sealed unsafe class FensalirDevice : IDisposable
     private ulong readbackRowPitch;
     private ulong readbackSizeBytes;
 
+    private ID3D12Resource? captureReadbackBuffer;
+    private ulong captureRowPitch;
+    private uint captureWidth;
+    private uint captureHeight;
+
     private FensalirDevice(
         ID3D12Device device,
         ID3D12CommandQueue directQueue,
@@ -356,6 +361,91 @@ public sealed unsafe class FensalirDevice : IDisposable
         return pixels;
     }
 
+    /// <summary>
+    /// Copies the given render target (e.g. windowed swapchain backbuffer or headless target)
+    /// into a reusable CPU-readable readback buffer, restoring its original resource state.
+    /// </summary>
+    public void RecordCopyRenderTargetToReadback(
+        ID3D12GraphicsCommandList commandList,
+        ID3D12Resource renderTarget,
+        ResourceStates currentState = ResourceStates.RenderTarget)
+    {
+        ArgumentNullException.ThrowIfNull(commandList);
+        ArgumentNullException.ThrowIfNull(renderTarget);
+
+        EnsureCaptureReadbackBuffer();
+
+        if (currentState != ResourceStates.CopySource)
+        {
+            commandList.ResourceBarrierTransition(renderTarget, currentState, ResourceStates.CopySource);
+        }
+
+        var srcLocation = new TextureCopyLocation(renderTarget, 0);
+        var footprint = new PlacedSubresourceFootPrint
+        {
+            Offset = 0,
+            Footprint = new SubresourceFootPrint(BackBufferFormat, Width, Height, 1, (uint)captureRowPitch),
+        };
+        var dstLocation = new TextureCopyLocation(captureReadbackBuffer!, footprint);
+        commandList.CopyTextureRegion(dstLocation, 0, 0, 0, srcLocation, null);
+
+        if (currentState != ResourceStates.CopySource)
+        {
+            commandList.ResourceBarrierTransition(renderTarget, ResourceStates.CopySource, currentState);
+        }
+    }
+
+    /// <summary>
+    /// Reads back tightly packed BGRA pixels from the reusable capture readback buffer.
+    /// Caller must ensure the GPU copy command has completed (via <see cref="WaitForIdle"/>).
+    /// </summary>
+    public byte[] ReadCaptureBgraPixels()
+    {
+        if (captureReadbackBuffer is null)
+        {
+            throw new InvalidOperationException("Capture readback buffer has not been recorded yet.");
+        }
+
+        var rowBytes = (int)(captureWidth * 4);
+        var pixels = new byte[rowBytes * captureHeight];
+        var mapped = (byte*)captureReadbackBuffer.Map<byte>(0);
+        try
+        {
+            for (var y = 0; y < captureHeight; y++)
+            {
+                new ReadOnlySpan<byte>(mapped + y * (int)captureRowPitch, rowBytes)
+                    .CopyTo(pixels.AsSpan(y * rowBytes, rowBytes));
+            }
+        }
+        finally
+        {
+            captureReadbackBuffer.Unmap(0, null);
+        }
+
+        return pixels;
+    }
+
+    private void EnsureCaptureReadbackBuffer()
+    {
+        if (captureReadbackBuffer is not null && captureWidth == Width && captureHeight == Height)
+        {
+            return;
+        }
+
+        captureReadbackBuffer?.Dispose();
+        captureWidth = Width;
+        captureHeight = Height;
+        var unalignedRowPitch = (ulong)Width * 4UL;
+        captureRowPitch = (unalignedRowPitch + 255UL) & ~255UL;
+        var sizeBytes = captureRowPitch * Height;
+        captureReadbackBuffer = Device.CreateCommittedResource(
+            HeapType.Readback,
+            ResourceDescription.Buffer(sizeBytes),
+            ResourceStates.CopyDest,
+            null);
+        captureReadbackBuffer.Name = "Fensalir.CaptureReadback";
+    }
+
     public void Present(uint syncInterval = 1)
     {
         swapChain?.Present(syncInterval, PresentFlags.None);
@@ -373,6 +463,11 @@ public sealed unsafe class FensalirDevice : IDisposable
         WaitForIdle();
         Width = width;
         Height = height;
+
+        captureReadbackBuffer?.Dispose();
+        captureReadbackBuffer = null;
+        captureWidth = 0;
+        captureHeight = 0;
 
         if (IsHeadless)
         {
@@ -496,6 +591,7 @@ public sealed unsafe class FensalirDevice : IDisposable
 
         headlessTarget?.Dispose();
         readbackBuffer?.Dispose();
+        captureReadbackBuffer?.Dispose();
         for (var i = 0; i < swapChainBuffers.Length; i++)
         {
             swapChainBuffers[i]?.Dispose();

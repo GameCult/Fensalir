@@ -313,7 +313,7 @@ public sealed class Cut7RestirAndSssTests
             return;
         }
 
-        var repoRoot = @"F:\aeth-wt\fensalir-cut7b";
+        var repoRoot = FindRepoRoot();
         var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
         var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
         var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
@@ -321,7 +321,7 @@ public sealed class Cut7RestirAndSssTests
         Assert.True(File.Exists(fontPath), $"No font found at {fontPath}");
         Assert.True(File.Exists(irrPath) && File.Exists(pmremPath), $"IBL DDS files not found at {irrPath} / {pmremPath}");
 
-        var outPath = @"F:\aeth-wt\fensalir-cut7b\artifacts\fensalir-cut7b\sponza_c7b.png";
+        var outPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut7b", "sponza_c7b.png");
 
         using var device = FensalirDevice.CreateHeadless(ProofWidth, ProofHeight, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
@@ -569,7 +569,7 @@ public sealed class Cut7RestirAndSssTests
     [Fact]
     public void Cut7bHeroFireball_VerbatimRtdShadingProof()
     {
-        var repoRoot = @"F:\aeth-wt\fensalir-cut7b";
+        var repoRoot = FindRepoRoot();
         var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
         var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
         var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
@@ -577,7 +577,7 @@ public sealed class Cut7RestirAndSssTests
         Assert.True(File.Exists(fontPath), $"No font found at {fontPath}");
         Assert.True(File.Exists(irrPath) && File.Exists(pmremPath), $"IBL DDS files not found at {irrPath} / {pmremPath}");
 
-        var outPath = @"F:\aeth-wt\fensalir-cut7b\artifacts\fensalir-cut7b\fireball_c7b.png";
+        var outPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut7b", "fireball_c7b.png");
         var tempGlb = Path.Combine(Path.GetTempPath(), $"fensalir-cut7b-ground-{Guid.NewGuid():N}.glb");
 
         try
@@ -1327,5 +1327,19 @@ public sealed class Cut7RestirAndSssTests
         private void WriteU32(uint v) { Span<byte> t = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(t, v); buf.AddRange(t); }
         private void WriteI64(long v) { Span<byte> t = stackalloc byte[8]; BinaryPrimitives.WriteInt64BigEndian(t, v); buf.AddRange(t); }
         public byte[] ToArray() => buf.ToArray();
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "Fensalir.sln")))
+            {
+                return dir.FullName;
+            }
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate Fensalir.sln above " + AppContext.BaseDirectory);
     }
 }

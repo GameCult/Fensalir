@@ -375,6 +375,25 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public CpuDescriptorHandle DepthDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle DepthReadOnlyDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize;
     public BindlessSrv GetFrameCameraSrv(int frameSlotIndex) => frameCameraSrvs[frameSlotIndex];
+    public BindlessSrv GetFrameLightingSrv(int frameSlotIndex) => frameLightingSrvs[frameSlotIndex];
+
+    public BindlessSrv UpdateFrameLighting(int frameSlotIndex, in FrameLightingDataGpu lighting)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var buf = frameLightingBuffers[frameSlotIndex]!;
+        var mapped = (byte*)buf.Map<byte>(0);
+        try
+        {
+            *(FrameLightingDataGpu*)mapped = lighting;
+        }
+        finally
+        {
+            buf.Unmap(0, null);
+        }
+        return frameLightingSrvs[frameSlotIndex];
+    }
 
     public readonly record struct DrawItem(GltfGpuMesh Mesh, Matrix4x4 WorldTransform, Matrix4x4? PrevWorldTransform = null)
     {

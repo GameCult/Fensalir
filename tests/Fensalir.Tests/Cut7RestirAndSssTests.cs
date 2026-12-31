@@ -374,14 +374,21 @@ public sealed class Cut7RestirAndSssTests
         var clouds = CloudParamsGpu.Cumulus(cover: 0.55f, lowCover: 0.62f, highCover: 0.25f, elapsedTime: 2.0f);
 
         // 4 courtyard brazier fire emitters + rising smoke wisps placed directly inside Sponza's actual braziers.
+        // Tapered flame cones fit cleanly inside the iron bowls without white starburst blowup.
         var emitters = new List<VolumetricEmitterGpu>(8);
         foreach (var center in SponzaBrazierCenters)
         {
-            emitters.Add(VolumetricEmitterGpu.CreateFireball(
-                center + new Vector3(0f, 0.18f, 0f), radius: 0.55f, tempK: 2800f, density: 2.6f, emissiveBoost: 9.0f));
+            emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
+                center + new Vector3(0f, 0.05f, 0f),
+                center + new Vector3(0f, 0.90f, 0f),
+                nozzleRadius: 0.45f,
+                endRadius: 0.25f,
+                tempK: 2800f,
+                density: 2.3f,
+                emissiveBoost: 6.5f));
             emitters.Add(VolumetricEmitterGpu.CreateSmoke(
-                center + new Vector3(0f, 0.55f, 0f), center + new Vector3(0.18f, 2.85f, 0.08f),
-                radiusA: 0.38f, radiusB: 0.95f, density: 0.85f));
+                center + new Vector3(0f, 0.70f, 0f), center + new Vector3(0.14f, 2.75f, 0.06f),
+                radiusA: 0.32f, radiusB: 0.75f, density: 0.75f));
         }
 
         // Helper to generate 64 flickering flame-voxel VPLs clustered across the 4 braziers.
@@ -468,7 +475,7 @@ public sealed class Cut7RestirAndSssTests
             using var cmdPre = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var shadowSrv = shadowPass.Record(cmdPre, slot.Index, camPos, target, Vector3.UnitY, 55f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, 45f, sunDir, sunColor, 18f, 0.85f, drawItems);
             pbrPass.RecordDepthPrepass(cmdPre, slot.Index, viewProjJittered, drawItems, transitionForComputeRead: true);
-            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjJittered, viewProjUnjittered, viewProjUnjittered, camPos, jitterNdc, prevJitterNdc);
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjUnjittered, viewProjUnjittered, viewProjJittered, camPos, jitterNdc, prevJitterNdc);
             cmdPre.Close();
             device.DirectQueue.ExecuteCommandList(cmdPre);
 

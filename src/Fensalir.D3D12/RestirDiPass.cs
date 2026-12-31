@@ -129,18 +129,18 @@ public sealed unsafe class RestirDiPass : IDisposable
         Array.Fill(paramsSrvs, BindlessSrv.Invalid);
         Array.Fill(lightSrvs, BindlessSrv.Invalid);
 
-        if (sharedBlueNoise is not null)
-        {
-            blueNoise = sharedBlueNoise;
-        }
-        else
-        {
-            ownedBlueNoise = new BlueNoiseResource(fensalirDevice, bindless);
-            blueNoise = ownedBlueNoise;
-        }
-
         try
         {
+            if (sharedBlueNoise is not null)
+            {
+                blueNoise = sharedBlueNoise;
+            }
+            else
+            {
+                ownedBlueNoise = new BlueNoiseResource(fensalirDevice, bindless);
+                blueNoise = ownedBlueNoise;
+            }
+
             var device = fensalirDevice.Device;
             var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
             var compiler = new DxcShaderCompiler();

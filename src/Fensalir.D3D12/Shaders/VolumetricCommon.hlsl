@@ -442,7 +442,7 @@ float3 BlackbodyRgb(float tempK)
     float3 lin = pow(max(float3(r, g, b), 0.0f), 2.2f);
     float tNorm = saturate((tempK - 650.0f) / 2750.0f);
     float t2 = tNorm * tNorm;
-    float intensity = t2 * t2 * 2.2f; // T^4 curve: 3400K white-hot core, 2200K golden licks, 1300K deep orange-red tips
+    float intensity = t2 * t2 * 1.45f; // T^4 curve: warm cohesive golden-orange flame tongues without white blowout
     return lin * intensity;
 }
 
@@ -687,22 +687,22 @@ void SampleBrickmapMedium(
     sigmaT = float3(density, density, density);
     if (emissiveBoost > 0.0f && tempK > 650.0f)
     {
-        // Upward-stretched turbulent curl for sharp flickering flame tongues.
-        float3 tongueP = float3(displacedPos.x * 2.25f, displacedPos.y * 0.95f - params.TimeSeconds * 2.6f, displacedPos.z * 2.25f);
-        float tongueNoise = Tri3D(tongueP, 0.55f, params.TimeSeconds * 0.85f);
-        float fuelSignal = baseDensity * lerp(0.55f, 1.55f, saturate(tongueNoise * 2.1f));
-        float flameMask = smoothstep(0.42f, 0.98f, fuelSignal);
-        float coreMask = smoothstep(0.85f, 1.65f, fuelSignal);
+        // Upward-stretched turbulent curl for cohesive flickering flame tongues (no granular spark noise).
+        float3 tongueP = float3(displacedPos.x * 1.35f, displacedPos.y * 0.65f - params.TimeSeconds * 1.9f, displacedPos.z * 1.35f);
+        float tongueNoise = Tri3D(tongueP, 0.38f, params.TimeSeconds * 0.65f);
+        float fuelSignal = baseDensity * lerp(0.72f, 1.32f, saturate(tongueNoise * 1.85f));
+        float flameMask = smoothstep(0.18f, 0.72f, fuelSignal);
+        float coreMask = smoothstep(0.65f, 1.45f, fuelSignal);
 
-        // Temperature stratification: white-hot core (3400K) -> golden-yellow mid-licks (2200K) -> orange-red tips (1300K).
-        float coreTemp = lerp(1300.0f, max(tempK, 2200.0f), flameMask);
-        coreTemp = lerp(coreTemp, max(tempK * 1.28f, 3400.0f), coreMask);
+        // Temperature stratification: golden-yellow core (~2600K) -> rich amber mid-licks (~2000K) -> deep orange-red tips (1300K).
+        float coreTemp = lerp(1300.0f, min(max(tempK, 1950.0f), 2450.0f), flameMask);
+        coreTemp = lerp(coreTemp, min(max(tempK * 1.12f, 2550.0f), 2950.0f), coreMask);
 
         float soot = 1.0f / (1.0f + 1.15f * density);
         sigmaS = albedo * (density * omega0 * soot);
         float smokeFade = 1.0f - flameMask;
         sigmaT = float3(density, density, density) * lerp(0.65f, 1.15f, smokeFade);
-        emission = BlackbodyRgb(coreTemp) * emissiveBoost * density * flameMask * lerp(0.85f, 1.85f, coreMask);
+        emission = BlackbodyRgb(coreTemp) * emissiveBoost * density * flameMask * lerp(0.75f, 1.35f, coreMask);
     }
     else
     {

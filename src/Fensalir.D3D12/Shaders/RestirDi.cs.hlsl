@@ -265,7 +265,8 @@ float TraceScreenSpaceVisibility(
     }
 
     // Stop slightly before the light itself so light geometry doesn't self-occlude.
-    float3 endPos = startPos + rayDir * max(remaining - 0.10f, 0.02f);
+    float3 stepDir = (lightPos - startPos) / remaining;
+    float3 endPos = startPos + stepDir * max(remaining - 0.10f, 0.02f);
     float2 size = float2(float(width), float(height));
     float invSteps = 1.0f / float(VIS_STEPS);
 
@@ -427,7 +428,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (p.LightCount >= mInit)
         {
             uint strataStart = uint(float(k) * stride);
-            uint strataEnd = min(uint(float(k + 1u) * stride), p.LightCount);
+            uint strataEnd = (k + 1u == mInit) ? p.LightCount : min(uint(float(k + 1u) * stride), p.LightCount);
             uint strataSpan = max(strataEnd - strataStart, 1u);
             candIdx = (baseOffset + strataStart + (PcgHash(rng) % strataSpan)) % p.LightCount;
         }
@@ -489,13 +490,19 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                     RestirReservoirGpu prevR = prevBuf[uint(prevPx.y) * p.Width + uint(prevPx.x)];
                     prevR.M = min(prevR.M, MAX_TEMPORAL_M);
 
-                    if (prevR.M > 0u && prevR.LightIdx < p.LightCount && IsFinitePositive(prevR.W))
+                    if (prevR.M > 0u)
                     {
                         float mc = float(cur.M);
                         float mt = float(prevR.M);
                         float p_c_yc = cur.TargetPdf;
-                        float p_c_yt = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, lights[prevR.LightIdx]);
-                        float p_t_yt = max(prevR.TargetPdf, 0.0f);
+                        bool prevValid = prevR.LightIdx < p.LightCount;
+                        float p_c_yt = prevValid
+                            ? EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, lights[prevR.LightIdx])
+                            : 0.0f;
+                        // Re-evaluate p_t_yt in the same current light/frame domain as p_t_yc (under flickering VPLs).
+                        float p_t_yt = prevValid
+                            ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, lights[prevR.LightIdx])
+                            : 0.0f;
                         float p_t_yc = (cur.M > 0u && cur.LightIdx < p.LightCount)
                             ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, lights[cur.LightIdx])
                             : 0.0f;
@@ -508,8 +515,14 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                         float m_c = 0.5f * (1.0f + ((denomC > 1e-8f) ? ((p_c_yc * mc) / denomC) : 1.0f));
 
                         RestirReservoirGpu combined = EmptyReservoir();
-                        UpdateReservoir(combined, cur.LightIdx, m_c * p_c_yc * cur.W, p_c_yc, rng);
-                        UpdateReservoir(combined, prevR.LightIdx, m_t * p_c_yt * prevR.W, p_c_yt, rng);
+                        if (IsFinitePositive(cur.W) && p_c_yc > 0.0f && cur.LightIdx < p.LightCount)
+                        {
+                            UpdateReservoir(combined, cur.LightIdx, m_c * p_c_yc * cur.W, p_c_yc, rng);
+                        }
+                        if (prevValid && IsFinitePositive(prevR.W) && p_c_yt > 0.0f)
+                        {
+                            UpdateReservoir(combined, prevR.LightIdx, m_t * p_c_yt * prevR.W, p_c_yt, rng);
+                        }
                         combined.M = min(cur.M + prevR.M, MAX_COMBINED_M);
                         combined.W = IsFinitePositive(combined.TargetPdf)
                             ? (combined.WeightSum / combined.TargetPdf)
@@ -723,10 +736,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         finalR.WeightSum = 0.0f;
     }
 
-    // Store updated reservoir for next frame's temporal history.
-    currOut[pixelIdx] = finalR;
-
-    // 3. Final screen-space visibility check & additive shading directly into HdrUav.
+    // 3. Final screen-space visibility check BEFORE persisting to temporal history
+    //    so occluded spatial-borrowed lights never poison subsequent frames.
     if (finalR.W > 0.0f && finalR.LightIdx < p.LightCount)
     {
         RestirLightGpu winLight = lights[finalR.LightIdx];
@@ -734,7 +745,12 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         float vis = TraceScreenSpaceVisibility(
             worldPos, N, winLight.Position, linearZ,
             depthTex, cam, p.ZNear, p.ZFar, p.Width, p.Height, bnVis);
-        if (vis > 0.0f)
+        if (vis <= 0.0f)
+        {
+            finalR.W = 0.0f;
+            finalR.WeightSum = 0.0f;
+        }
+        else
         {
             float3 contrib = EvalBrdfLight(worldPos, N, V, albedo, roughness, metallic, winLight) * finalR.W;
             if (all(isfinite(contrib)))
@@ -745,4 +761,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
         }
     }
+
+    // Store updated (visibility-checked) reservoir for next frame's temporal history.
+    currOut[pixelIdx] = finalR;
 }

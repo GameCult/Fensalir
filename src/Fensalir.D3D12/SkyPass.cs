@@ -92,6 +92,7 @@ public sealed unsafe class SkyPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(pso!);
 
+        var atmoParams = atmospherePass.Params;
         var rc = new SkyRootConstants
         {
             InvViewProj = invViewProj,
@@ -100,11 +101,15 @@ public sealed unsafe class SkyPass : IDisposable
             SkyViewSrv = atmospherePass.SkyViewSrv.Index,
             TransmittanceSrv = atmospherePass.TransmittanceSrv.Index,
             ClampSamplerIdx = atmospherePass.ClampSamplerIdx,
+            SkyViewSamplerIdx = atmospherePass.SkyViewSamplerIdx,
             HorizonElevRad = atmospherePass.HorizonElevRad,
             SkyExposure = skyExposure,
             SunColor = sunColor ?? new Vector3(1.0f, 0.98f, 0.94f),
+            PlanetRadiusM = atmoParams.PlanetRadiusM,
+            AtmosphereRadiusM = atmoParams.AtmosphereRadiusM,
+            ObserverAltM = atmoParams.ObserverAltM,
         };
-        commandList.SetGraphicsRoot32BitConstants(0, 28, &rc, 0);
+        commandList.SetGraphicsRoot32BitConstants(0, 32, &rc, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
 
         // Restore LUTs to Common so AsyncComputeQueue can re-bake cleanly on any future frame.
@@ -132,8 +137,12 @@ public sealed unsafe class SkyPass : IDisposable
         public uint SkyViewSrv;          // 1  (21)
         public uint TransmittanceSrv;    // 1  (22)
         public uint ClampSamplerIdx;     // 1  (23)
-        public float HorizonElevRad;     // 1  (24)
-        public float SkyExposure;        // 1  (25)
-        public Vector3 SunColor;         // 3  (28)
+        public uint SkyViewSamplerIdx;   // 1  (24)
+        public float HorizonElevRad;     // 1  (25)
+        public float SkyExposure;        // 1  (26)
+        public Vector3 SunColor;         // 3  (29)
+        public float PlanetRadiusM;      // 1  (30)
+        public float AtmosphereRadiusM;  // 1  (31)
+        public float ObserverAltM;       // 1  (32)
     }
 }

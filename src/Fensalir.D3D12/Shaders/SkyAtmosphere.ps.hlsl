@@ -1,5 +1,5 @@
 // SM 6.6 Bindless Hillaire 2020 Sky Atmosphere Pixel Shader
-// Samples prebaked SkyView LUT + analytic sun disc attenuated by Transmittance LUT.
+// Samples prebaked SkyView LUT (WrapU/ClampV) + analytic sun disc attenuated by Transmittance LUT.
 
 #include "VolumetricCommon.hlsl"
 
@@ -11,9 +11,13 @@ struct SkyRootConstants
     uint SkyViewSrv;                // 1  (21)
     uint TransmittanceSrv;          // 1  (22)
     uint ClampSamplerIdx;           // 1  (23)
-    float HorizonElevRad;           // 1  (24)
-    float SkyExposure;              // 1  (25)
-    float3 SunColor;                // 3  (28)
+    uint SkyViewSamplerIdx;         // 1  (24)
+    float HorizonElevRad;           // 1  (25)
+    float SkyExposure;              // 1  (26)
+    float3 SunColor;                // 3  (29)
+    float PlanetRadiusM;            // 1  (30)
+    float AtmosphereRadiusM;        // 1  (31)
+    float ObserverAltM;             // 1  (32)
 };
 
 ConstantBuffer<SkyRootConstants> gRoot : register(b0);
@@ -32,20 +36,20 @@ float4 main(PsIn input) : SV_Target0
     float3 dir = normalize((pFar.xyz / max(pFar.w, 1e-6f)) - (pNear.xyz / max(pNear.w, 1e-6f)));
 
     float3 sunDir = normalize(gRoot.SunDir);
-    float3 sky = SampleSkyViewLut(gRoot.SkyViewSrv, gRoot.ClampSamplerIdx, dir, gRoot.HorizonElevRad);
+    float3 sky = SampleSkyViewLut(gRoot.SkyViewSrv, gRoot.SkyViewSamplerIdx, dir, gRoot.HorizonElevRad);
 
     // Analytic solar disc attenuated by atmospheric transmittance LUT.
     float sunDot = dot(dir, sunDir);
     float sunDisc = smoothstep(0.99985f, 0.99997f, sunDot);
-    if (sunDisc > 0.0f && dir.y > -gRoot.HorizonElevRad)
+    if (sunDisc > 0.0f && dir.y > -sin(gRoot.HorizonElevRad))
     {
         float3 sunTrans = SampleTransmittanceLut(
             gRoot.TransmittanceSrv,
             gRoot.ClampSamplerIdx,
-            ATMO_DEFAULT_PLANET_RADIUS_M + ATMO_DEFAULT_OBSERVER_ALT_M,
+            gRoot.PlanetRadiusM + max(gRoot.ObserverAltM, 1.0f),
             sunDir.y,
-            ATMO_DEFAULT_PLANET_RADIUS_M,
-            ATMO_DEFAULT_ATMO_RADIUS_M);
+            gRoot.PlanetRadiusM,
+            gRoot.AtmosphereRadiusM);
         sky += gRoot.SunColor * sunTrans * (sunDisc * gRoot.SunIntensity);
     }
 

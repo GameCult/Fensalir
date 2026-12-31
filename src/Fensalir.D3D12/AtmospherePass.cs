@@ -107,6 +107,7 @@ public sealed unsafe class AtmospherePass : IDisposable
     private BindlessSrv skyViewSrv = BindlessSrv.Invalid;
     private BindlessUav skyViewUav = BindlessUav.Invalid;
     private BindlessSampler clampSampler = BindlessSampler.Invalid;
+    private BindlessSampler skyViewSampler = BindlessSampler.Invalid;
 
     private readonly ID3D12Resource?[] paramsBuffers;
     private readonly BindlessSrv[] paramsSrvs;
@@ -167,6 +168,15 @@ public sealed unsafe class AtmospherePass : IDisposable
             skyViewPso.Name = "Fensalir.AtmosphereSkyViewPso";
 
             clampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
+            skyViewSampler = bindless.AllocateSampler(new SamplerDescription
+            {
+                Filter = Filter.MinMagMipLinear,
+                AddressU = TextureAddressMode.Wrap,
+                AddressV = TextureAddressMode.Clamp,
+                AddressW = TextureAddressMode.Clamp,
+                MinLOD = 0,
+                MaxLOD = float.MaxValue,
+            });
 
             (transmittanceTex, transmittanceSrv, transmittanceUav) = CreateLut(
                 fensalirDevice.Device, TransmittanceWidth, TransmittanceHeight, "Fensalir.AtmosphereTransmittance");
@@ -213,6 +223,8 @@ public sealed unsafe class AtmospherePass : IDisposable
     public BindlessSrv SkyViewSrv => skyViewSrv;
     public BindlessSampler ClampSampler => clampSampler;
     public uint ClampSamplerIdx => clampSampler.Index;
+    public BindlessSampler SkyViewSampler => skyViewSampler;
+    public uint SkyViewSamplerIdx => skyViewSampler.Index;
     public AtmospherePreset Preset => preset;
     public bool IsDirty => isDirty;
 
@@ -443,6 +455,11 @@ public sealed unsafe class AtmospherePass : IDisposable
         }
         transmittanceTex?.Dispose();
 
+        if (skyViewSampler.IsValid)
+        {
+            bindless.Free(skyViewSampler);
+            skyViewSampler = BindlessSampler.Invalid;
+        }
         if (clampSampler.IsValid)
         {
             bindless.Free(clampSampler);

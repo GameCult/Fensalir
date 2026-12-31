@@ -157,14 +157,16 @@ void BakeMultiScattering(uint3 dtid : SV_DispatchThreadID)
         fmsTotal += fmsDir;
     }
 
-    // Factor (4*PI / kDirs) averages over sphere and cancels isotropic phase scaling per Hillaire 2020 §5.2.
+    // lumTotal already includes kIsotropicPhase = 1/(4*PI) at ray-march hits and GroundAlbedo/PI at ground hits.
+    // Dividing by kDirs yields the hemisphere/sphere average (== lumTotal * sphereWeight * kIsotropicPhase)
+    // per Hillaire 2020 §5.2 without double-multiplying by 4*PI.
     float sphereWeight = (4.0f * ATMO_PI) / (float)kDirs;
-    float3 l2nd = lumTotal * sphereWeight;
+    float3 l2nd = lumTotal / (float)kDirs;
     float3 fms = clamp(fmsTotal * sphereWeight, 0.0f, 0.99f);
     float3 lFms = l2nd / max(1.0f - fms, 1e-3f);
 
     // Guard against FP16 non-finite values.
-    lFms = max(lFms, 0.0f);
+    lFms = (any(isnan(lFms)) || any(isinf(lFms))) ? float3(0.0f, 0.0f, 0.0f) : clamp(lFms, 0.0f, 65504.0f);
     RWTexture2D<float4> outTex = ResourceDescriptorHeap[gRoot.OutUav];
     outTex[dtid.xy] = float4(lFms, 1.0f);
 }
@@ -254,7 +256,8 @@ void BakeSkyView(uint3 dtid : SV_DispatchThreadID)
         luminance += throughput * ((p.GroundAlbedo / ATMO_PI) * sunT * ndl + ambientGround);
     }
 
-    luminance = max(luminance * p.SunIlluminance, 0.0f);
+    luminance = luminance * p.SunIlluminance;
+    luminance = (any(isnan(luminance)) || any(isinf(luminance))) ? float3(0.0f, 0.0f, 0.0f) : clamp(luminance, 0.0f, 65504.0f);
     RWTexture2D<float4> outTex = ResourceDescriptorHeap[gRoot.OutUav];
     outTex[dtid.xy] = float4(luminance, 1.0f);
 }

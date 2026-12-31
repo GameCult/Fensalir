@@ -6,9 +6,6 @@
 #define FENSALIR_VOLUMETRIC_COMMON_HLSL
 
 static const float ATMO_PI = 3.14159265359f;
-static const float ATMO_DEFAULT_PLANET_RADIUS_M = 6360000.0f;
-static const float ATMO_DEFAULT_ATMO_RADIUS_M = 6460000.0f;
-static const float ATMO_DEFAULT_OBSERVER_ALT_M = 490.0f;
 
 struct AtmosphereParams
 {

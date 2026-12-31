@@ -24,6 +24,11 @@ public sealed class Cut6AtmosphereTests
             enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
+        using var asyncCompute = new AsyncComputeQueue(
+            device.Device,
+            device.ComputeQueue,
+            device.DirectQueue,
+            frameRing.CurrentSlot.ComputeAllocator);
         using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
         using var skyPass = new SkyPass(device, bindless);
 
@@ -76,7 +81,7 @@ public sealed class Cut6AtmosphereTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // 2. Switch to Sunset (~4° sun elevation) on the SAME AtmospherePass (tests dirty re-bake!).
+        // 2. Switch to Sunset (~4° sun elevation) on the SAME AtmospherePass and re-bake on AsyncComputeQueue!
         var sunsetPreset = AtmospherePreset.Sunset();
         atmospherePass.SetPreset(sunsetPreset);
         Assert.True(atmospherePass.IsDirty);
@@ -88,11 +93,16 @@ public sealed class Cut6AtmosphereTests
 
         {
             var slot = frameRing.BeginFrame();
+            var directDone = asyncCompute.SignalFromDirectQueue();
+            var bakeToken = asyncCompute.SubmitAfterDirect(slot, bindless, directDone, cmdCompute =>
+            {
+                Assert.True(atmospherePass.RecordComputeIfDirty(cmdCompute, slot.Index));
+                Assert.False(atmospherePass.IsDirty);
+            });
+            asyncCompute.WaitOnDirectQueue(bakeToken);
+
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
                 CommandListType.Direct, slot.DirectAllocator);
-
-            Assert.True(atmospherePass.RecordComputeIfDirty(cmd, slot.Index));
-            Assert.False(atmospherePass.IsDirty);
 
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
@@ -121,6 +131,16 @@ public sealed class Cut6AtmosphereTests
         var sSunsetPixels = ReadRgba16f(sSunsetReadback, sFootprint, AtmospherePass.SkyViewWidth, AtmospherePass.SkyViewHeight, "SkyViewSunset");
 
         Assert.True(tPixels.Length > 0 && mPixels.Length > 0 && sNoonPixels.Length > 0 && sSunsetPixels.Length > 0);
+
+        // Energy conservation check on MultiScattering LUT (catches 4*PI double-multiplication bug):
+        var maxMs = 0f;
+        foreach (var p in mPixels)
+        {
+            maxMs = MathF.Max(maxMs, MathF.Max(p.X, MathF.Max(p.Y, p.Z)));
+        }
+        Assert.True(
+            maxMs > 0f && maxMs < 0.15f,
+            $"Expected physically bounded MultiScattering lFms in (0, 0.15), got max={maxMs:F4}");
 
         // Transmittance at observer ground row (y = 0) per Bruneton/Hillaire 2020 parameterization:
         // u = 0 is shortest path dMin = atmoR - r (zenith), u = 1 is longest path dMax = rho + H (horizon).

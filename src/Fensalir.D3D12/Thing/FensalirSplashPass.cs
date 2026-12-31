@@ -31,6 +31,16 @@ public sealed unsafe class FensalirSplashPass : IDisposable
     private CpuDescriptorHandle cathedralRtv;
     private BindlessSrv cathedralSrv;
 
+    private const uint BloomMipLevels = 6;
+    private readonly uint bloomBaseWidth;
+    private readonly uint bloomBaseHeight;
+    private ID3D12Resource? cathedralBloomTex;
+    private BindlessSrv cathedralBloomSrv;
+    private readonly BindlessSrv[] cathedralBloomMipSrvs = new BindlessSrv[BloomMipLevels];
+    private readonly BindlessUav[] cathedralBloomMipUavs = new BindlessUav[BloomMipLevels];
+    private readonly ResourceStates[] cathedralBloomMipStates = new ResourceStates[BloomMipLevels];
+    private ID3D12PipelineState? bloomMipPso;
+
     private const uint EnvWidth = 64;
     private const uint EnvHeight = 32;
     private ID3D12Resource? envMapTex;
@@ -64,6 +74,8 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         this.width = Math.Max(64u, width);
         this.height = Math.Max(64u, height);
         this.frameCount = Math.Max(1, frameCount);
+        bloomBaseWidth = Math.Max(1u, this.width / 2u);
+        bloomBaseHeight = Math.Max(1u, this.height / 2u);
 
         try
         {
@@ -125,9 +137,12 @@ public sealed unsafe class FensalirSplashPass : IDisposable
 
             linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
 
-            // Dedicated SM 6.6 atmosphere + animated marsh water shader
+            // 6-level R16G16B16A16_Float linear HDR pyramid for cinema-grade bloom & zero-aliasing reflections
             var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
             var compiler = new DxcShaderCompiler();
+            CreateCathedralBloomPyramid(shaderDir, compiler);
+
+            // Dedicated SM 6.6 atmosphere + animated marsh water shader
             var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ProofPresent.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
             var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "SplashWater.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
 
@@ -220,12 +235,14 @@ public sealed unsafe class FensalirSplashPass : IDisposable
                 cathedralCompletedFrameId,
                 cathedralRtv,
                 scale: 1.0f);
-            cathedralTracked.Transition(commandList, ResourceStates.PixelShaderResource);
+            cathedralTracked.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
+            BuildCathedralBloomPyramid(commandList);
             cathedralDirty = false;
         }
         else
         {
-            cathedralTracked!.Transition(commandList, ResourceStates.PixelShaderResource);
+            cathedralTracked!.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
+            EnsureBloomPyramidPixelReadable(commandList);
         }
 
         // 2. Fullscreen SM 6.6 atmosphere bloom + animated marsh water reflection onto dstRtv
@@ -247,8 +264,10 @@ public sealed unsafe class FensalirSplashPass : IDisposable
             HorizonY = FensalirSplashScreen.HorizonYFraction,
             BloomStrength = BloomStrength,
             EnvMapSrv = envMapSrv.Index,
+            CathedralBloomSrv = cathedralBloomSrv.Index,
+            BloomMaxMip = BloomMipLevels - 1u,
         };
-        commandList.SetGraphicsRoot32BitConstants(0, 8, &root, 0);
+        commandList.SetGraphicsRoot32BitConstants(0, 10, &root, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
 
         // 3. Render Thing 2.1 foreground overlay (organic marsh reeds + HarfBuzz typography) on top
@@ -276,6 +295,151 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         LastDiagnostics.Clear();
         LastDiagnostics.AddRange(cathedralThingPass.LastDiagnostics);
         LastDiagnostics.AddRange(foregroundThingPass.LastDiagnostics);
+    }
+
+    private void CreateCathedralBloomPyramid(string shaderDir, DxcShaderCompiler compiler)
+    {
+        var bloomCs = compiler.LoadOrCompile(
+            Path.Combine(shaderDir, "SplashBloomMip.cs.hlsl"),
+            "main",
+            DxcShaderCompiler.DefaultComputeProfile);
+
+        bloomMipPso = fensalirDevice.Device.CreateComputePipelineState(new ComputePipelineStateDescription
+        {
+            RootSignature = bindless.RootSignature,
+            ComputeShader = bloomCs.ToArray(),
+        });
+        bloomMipPso.Name = "Fensalir.SplashBloomMipPso";
+
+        var desc = ResourceDescription.Texture2D(
+            Format.R16G16B16A16_Float,
+            bloomBaseWidth,
+            bloomBaseHeight,
+            arraySize: 1,
+            mipLevels: (ushort)BloomMipLevels,
+            flags: ResourceFlags.AllowUnorderedAccess);
+        cathedralBloomTex = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Default,
+            desc,
+            ResourceStates.Common);
+        cathedralBloomTex.Name = "Fensalir.SplashCathedralBloomPyramid";
+
+        cathedralBloomSrv = bindless.AllocateSrv(cathedralBloomTex, new ShaderResourceViewDescription
+        {
+            Format = Format.R16G16B16A16_Float,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView
+            {
+                MostDetailedMip = 0,
+                MipLevels = BloomMipLevels,
+            },
+        });
+
+        for (uint mip = 0; mip < BloomMipLevels; mip++)
+        {
+            cathedralBloomMipStates[mip] = ResourceStates.Common;
+            cathedralBloomMipSrvs[mip] = bindless.AllocateSrv(cathedralBloomTex, new ShaderResourceViewDescription
+            {
+                Format = Format.R16G16B16A16_Float,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView
+                {
+                    MostDetailedMip = mip,
+                    MipLevels = 1,
+                },
+            });
+            cathedralBloomMipUavs[mip] = bindless.AllocateUav(cathedralBloomTex, null, new UnorderedAccessViewDescription
+            {
+                Format = Format.R16G16B16A16_Float,
+                ViewDimension = UnorderedAccessViewDimension.Texture2D,
+                Texture2D = new Texture2DUnorderedAccessView { MipSlice = mip },
+            });
+        }
+    }
+
+    private void TransitionBloomMip(ID3D12GraphicsCommandList commandList, uint mip, ResourceStates nextState)
+    {
+        var current = cathedralBloomMipStates[mip];
+        if (current == nextState)
+        {
+            return;
+        }
+
+        commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(cathedralBloomTex!, current, nextState, mip));
+        cathedralBloomMipStates[mip] = nextState;
+    }
+
+    private void EnsureBloomPyramidPixelReadable(ID3D12GraphicsCommandList commandList)
+    {
+        if (cathedralBloomTex is null)
+        {
+            return;
+        }
+
+        for (uint mip = 0; mip < BloomMipLevels; mip++)
+        {
+            TransitionBloomMip(commandList, mip, ResourceStates.PixelShaderResource);
+        }
+    }
+
+    private void BuildCathedralBloomPyramid(ID3D12GraphicsCommandList commandList)
+    {
+        if (cathedralBloomTex is null || bloomMipPso is null)
+        {
+            return;
+        }
+
+        bindless.Bind(commandList);
+        commandList.SetComputeRootSignature(bindless.RootSignature);
+        commandList.SetPipelineState(bloomMipPso);
+
+        for (uint mip = 0; mip < BloomMipLevels; mip++)
+        {
+            var dstW = Math.Max(1u, bloomBaseWidth >> (int)mip);
+            var dstH = Math.Max(1u, bloomBaseHeight >> (int)mip);
+            uint srcW;
+            uint srcH;
+            uint srcSrv;
+            uint isLevelZero;
+
+            if (mip == 0)
+            {
+                srcW = width;
+                srcH = height;
+                srcSrv = cathedralSrv.Index;
+                isLevelZero = 1u;
+            }
+            else
+            {
+                var prevMip = mip - 1u;
+                TransitionBloomMip(commandList, prevMip, ResourceStates.NonPixelShaderResource);
+                srcW = Math.Max(1u, bloomBaseWidth >> (int)prevMip);
+                srcH = Math.Max(1u, bloomBaseHeight >> (int)prevMip);
+                srcSrv = cathedralBloomMipSrvs[prevMip].Index;
+                isLevelZero = 0u;
+            }
+
+            TransitionBloomMip(commandList, mip, ResourceStates.UnorderedAccess);
+
+            var c = new SplashBloomMipConstants
+            {
+                SrcSrv = srcSrv,
+                DstUav = cathedralBloomMipUavs[mip].Index,
+                SamplerIdx = linearClampSampler.Index,
+                DstWidth = dstW,
+                DstHeight = dstH,
+                SrcWidth = srcW,
+                SrcHeight = srcH,
+                IsLevelZero = isLevelZero,
+                SrcMip = 0.0f,
+            };
+            commandList.SetComputeRoot32BitConstants(0, 9, &c, 0);
+            commandList.Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+        }
+
+        EnsureBloomPyramidPixelReadable(commandList);
     }
 
     private void CreateBakedEnvironmentMap()
@@ -383,6 +547,33 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         waterPso?.Dispose();
         waterPso = null;
 
+        bloomMipPso?.Dispose();
+        bloomMipPso = null;
+
+        if (cathedralBloomSrv.IsValid)
+        {
+            bindless.Free(cathedralBloomSrv);
+            cathedralBloomSrv = default;
+        }
+
+        for (var mip = 0; mip < BloomMipLevels; mip++)
+        {
+            if (cathedralBloomMipSrvs[mip].IsValid)
+            {
+                bindless.Free(cathedralBloomMipSrvs[mip]);
+                cathedralBloomMipSrvs[mip] = default;
+            }
+
+            if (cathedralBloomMipUavs[mip].IsValid)
+            {
+                bindless.Free(cathedralBloomMipUavs[mip]);
+                cathedralBloomMipUavs[mip] = default;
+            }
+        }
+
+        cathedralBloomTex?.Dispose();
+        cathedralBloomTex = null;
+
         if (linearClampSampler.IsValid)
         {
             bindless.Free(linearClampSampler);
@@ -430,5 +621,21 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         public float HorizonY;
         public float BloomStrength;
         public uint EnvMapSrv;
+        public uint CathedralBloomSrv;
+        public uint BloomMaxMip;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SplashBloomMipConstants
+    {
+        public uint SrcSrv;
+        public uint DstUav;
+        public uint SamplerIdx;
+        public uint DstWidth;
+        public uint DstHeight;
+        public uint SrcWidth;
+        public uint SrcHeight;
+        public uint IsLevelZero;
+        public float SrcMip;
     }
 }

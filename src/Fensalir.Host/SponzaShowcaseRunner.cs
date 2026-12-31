@@ -465,6 +465,7 @@ public static class SponzaShowcaseRunner
                             RecreateSizeDependentPasses(width, height);
                             taaPass.ResetHistory();
                             restirPass.ResetHistory();
+                            restirDenoiser.ResetHistory();
                             hasPrevViewProj = false;
                             prevJitterNdc = Vector2.Zero;
                             hudDirty = true;

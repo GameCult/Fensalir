@@ -325,7 +325,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Entry Point 2: ATrousFilter (3x3 B3-spline wavelet, called with StepSize = 1, 2, 4, 8)
+// Entry Point 2: ATrousFilter (3x3 binomial/tent wavelet, called with StepSize = 1, 2, 4, 8)
 //   gRoot.SrcSrv   = pingPongTex[src] SRV
 //   gRoot.DstUav   = pingPongTex[dst] UAV
 //   gRoot.StepSize = wavelet step stride (1, 2, 4, 8)
@@ -369,12 +369,44 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
     int step = int(max(gRoot.StepSize, 1u));
 
     // Standard SVGF 2017 min-slope screen-space depth gradient (0 mat4x4 multiplies in loop).
-    float zL = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2(-1, 0), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
-    float zR = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2( 1, 0), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
-    float zU = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2( 0,-1), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
-    float zD = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2( 0, 1), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
-    float dzDx = (abs(zR - zCenter) < abs(zCenter - zL)) ? (zR - zCenter) : (zCenter - zL);
-    float dzDy = (abs(zD - zCenter) < abs(zCenter - zU)) ? (zD - zCenter) : (zCenter - zU);
+    // Guard against sky neighbors and clamp slope so 1px thin bars never bleed across depth silhouettes.
+    float rawL = depthTex.Load(int3(clamp(int2(px) + int2(-1, 0), int2(0, 0), maxPx), 0));
+    float rawR = depthTex.Load(int3(clamp(int2(px) + int2( 1, 0), int2(0, 0), maxPx), 0));
+    float rawU = depthTex.Load(int3(clamp(int2(px) + int2( 0,-1), int2(0, 0), maxPx), 0));
+    float rawD = depthTex.Load(int3(clamp(int2(px) + int2( 0, 1), int2(0, 0), maxPx), 0));
+    float dzDx = 0.0f;
+    if (rawL > 1e-6f && rawR > 1e-6f)
+    {
+        float zL = LinearizeReverseZ(rawL, p.ZNear, p.ZFar);
+        float zR = LinearizeReverseZ(rawR, p.ZNear, p.ZFar);
+        dzDx = (abs(zR - zCenter) < abs(zCenter - zL)) ? (zR - zCenter) : (zCenter - zL);
+    }
+    else if (rawR > 1e-6f)
+    {
+        dzDx = LinearizeReverseZ(rawR, p.ZNear, p.ZFar) - zCenter;
+    }
+    else if (rawL > 1e-6f)
+    {
+        dzDx = zCenter - LinearizeReverseZ(rawL, p.ZNear, p.ZFar);
+    }
+    float dzDy = 0.0f;
+    if (rawU > 1e-6f && rawD > 1e-6f)
+    {
+        float zU = LinearizeReverseZ(rawU, p.ZNear, p.ZFar);
+        float zD = LinearizeReverseZ(rawD, p.ZNear, p.ZFar);
+        dzDy = (abs(zD - zCenter) < abs(zCenter - zU)) ? (zD - zCenter) : (zCenter - zU);
+    }
+    else if (rawD > 1e-6f)
+    {
+        dzDy = LinearizeReverseZ(rawD, p.ZNear, p.ZFar) - zCenter;
+    }
+    else if (rawU > 1e-6f)
+    {
+        dzDy = zCenter - LinearizeReverseZ(rawU, p.ZNear, p.ZFar);
+    }
+    float maxSlope = max(zCenter * 0.05f, 0.05f);
+    dzDx = clamp(dzDx, -maxSlope, maxSlope);
+    dzDy = clamp(dzDy, -maxSlope, maxSlope);
 
     // 3x3 Gaussian pre-filter of variance only on pass 0 (step == 1);
     // passes 2, 4, 8 already carry spatially filtered variance in centerVal.a.

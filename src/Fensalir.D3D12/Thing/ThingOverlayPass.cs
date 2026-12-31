@@ -44,9 +44,9 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     private readonly PerFrameBuffers?[] frameBuffers;
     private readonly Dictionary<int, List<ID3D12Resource>> slotAtlasUploads = [];
 
-    private const int InitialInstanceCapacity = 2048;
-    private const int InitialClipCapacity = 256;
-    private const int InitialStopCapacity = 1024;
+    private const int InitialInstanceCapacity = 4096;
+    private const int InitialClipCapacity = 512;
+    private const int InitialStopCapacity = 4096;
 
     public ThingOverlayPass(
         FensalirDevice fensalirDevice,

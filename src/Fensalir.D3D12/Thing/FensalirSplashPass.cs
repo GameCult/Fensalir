@@ -1,0 +1,291 @@
+using System.Runtime.InteropServices;
+using Fensalir.Contracts;
+using Vortice.Direct3D;
+using Vortice.Direct3D12;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+
+namespace Fensalir.D3D12.Thing;
+
+/// <summary>
+/// Full Fensalir startup splash pipeline combining:
+/// 1. Offscreen Thing 2.1 vector cathedral render (<c>cathedralTex</c>, B8G8R8A8_UNorm).
+/// 2. Dedicated D3D12 SM 6.6 <c>SplashWater.ps.hlsl</c> fullscreen pass (linear bloom + volumetric
+///    cyan/magenta horizon radiance + perspective-foreshortened animated marsh water reflections).
+/// 3. Thing 2.1 foreground overlay (dense cubic-Bézier silhouetted marsh reeds + HarfBuzz 15.2.0 typography).
+/// </summary>
+public sealed unsafe class FensalirSplashPass : IDisposable
+{
+    private readonly FensalirDevice fensalirDevice;
+    private readonly BindlessHeap bindless;
+    private readonly uint width;
+    private readonly uint height;
+    private readonly int frameCount;
+
+    private ThingOverlayPass? cathedralThingPass;
+    private ThingOverlayPass? foregroundThingPass;
+
+    private ID3D12Resource? cathedralTex;
+    private D3D12TrackedResource? cathedralTracked;
+    private ID3D12DescriptorHeap? cathedralRtvHeap;
+    private CpuDescriptorHandle cathedralRtv;
+    private BindlessSrv cathedralSrv;
+    private BindlessSampler linearClampSampler;
+    private ID3D12PipelineState? waterPso;
+
+    private bool cathedralDirty = true;
+    private long cathedralVersion;
+    private ulong cathedralFrameId;
+    private ulong cathedralCompletedFrameId;
+
+    private string lastStatusText = string.Empty;
+    private string lastTitleText = string.Empty;
+    private long foregroundVersion;
+
+    public FensalirSplashPass(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless,
+        uint width,
+        uint height,
+        string? fontPath,
+        int frameCount = FrameRing.DefaultFrameCount)
+    {
+        this.fensalirDevice = fensalirDevice ?? throw new ArgumentNullException(nameof(fensalirDevice));
+        this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
+        this.width = Math.Max(64u, width);
+        this.height = Math.Max(64u, height);
+        this.frameCount = Math.Max(1, frameCount);
+
+        try
+        {
+            // Thing 2.1 cathedral pass (pure vector art, no font atlas needed)
+            cathedralThingPass = new ThingOverlayPass(
+                fensalirDevice,
+                bindless,
+                this.width,
+                this.height,
+                clientName: FensalirSplashScreen.ProviderId + ".cathedral",
+                fontPath: null,
+                frameCount: this.frameCount);
+
+            // Thing 2.1 foreground overlay pass (reeds + HarfBuzz typography)
+            foregroundThingPass = new ThingOverlayPass(
+                fensalirDevice,
+                bindless,
+                this.width,
+                this.height,
+                clientName: FensalirSplashScreen.ProviderId + ".foreground",
+                fontPath: fontPath,
+                frameCount: this.frameCount);
+            FensalirSplashScreen.ConfigureForegroundTheme(foregroundThingPass);
+
+            // Offscreen cathedral render target (B8G8R8A8_UNorm matching Thing output)
+            var texDesc = ResourceDescription.Texture2D(
+                FensalirDevice.BackBufferFormat,
+                this.width,
+                this.height,
+                mipLevels: 1,
+                flags: ResourceFlags.AllowRenderTarget);
+            var clearVal = new ClearValue(FensalirDevice.BackBufferFormat, new Color4(0f, 0f, 0f, 1.0f));
+            cathedralTex = fensalirDevice.Device.CreateCommittedResource(
+                HeapType.Default,
+                texDesc,
+                ResourceStates.Common,
+                clearVal);
+            cathedralTex.Name = "Fensalir.SplashCathedralRT";
+            cathedralTracked = new D3D12TrackedResource(cathedralTex, ResourceStates.Common, "Fensalir.SplashCathedralRT", ownsResource: false);
+
+            cathedralRtvHeap = fensalirDevice.Device.CreateDescriptorHeap(new DescriptorHeapDescription(
+                DescriptorHeapType.RenderTargetView,
+                1,
+                DescriptorHeapFlags.None));
+            cathedralRtvHeap.Name = "Fensalir.SplashCathedralRtvHeap";
+            cathedralRtv = cathedralRtvHeap.GetCPUDescriptorHandleForHeapStart();
+            fensalirDevice.Device.CreateRenderTargetView(cathedralTex, null, cathedralRtv);
+
+            cathedralSrv = bindless.AllocateSrv(cathedralTex, new ShaderResourceViewDescription
+            {
+                Format = FensalirDevice.BackBufferFormat,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
+            });
+
+            linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
+
+            // Dedicated SM 6.6 atmosphere + animated marsh water shader
+            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var compiler = new DxcShaderCompiler();
+            var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ProofPresent.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+            var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "SplashWater.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
+
+            waterPso = fensalirDevice.Device.CreateGraphicsPipelineState(new GraphicsPipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                VertexShader = vs.ToArray(),
+                PixelShader = ps.ToArray(),
+                BlendState = BlendDescription.Opaque,
+                SampleMask = uint.MaxValue,
+                RasterizerState = RasterizerDescription.CullNone,
+                DepthStencilState = DepthStencilDescription.None,
+                InputLayout = new InputLayoutDescription([]),
+                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+                RenderTargetFormats = [FensalirDevice.BackBufferFormat],
+                SampleDescription = new SampleDescription(1, 0),
+            });
+            waterPso.Name = "Fensalir.SplashWaterPso";
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public uint Width => width;
+    public uint Height => height;
+    public uint LastBatchCount => (cathedralThingPass?.LastBatchCount ?? 0u) + (foregroundThingPass?.LastBatchCount ?? 0u);
+    public uint LastInstanceCount => (cathedralThingPass?.LastInstanceCount ?? 0u) + (foregroundThingPass?.LastInstanceCount ?? 0u);
+    public List<string> LastDiagnostics { get; } = [];
+
+    public float BloomStrength { get; set; } = 0.44f;
+
+    public void Record(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        long nowMs,
+        ulong frameId,
+        ulong completedFrameId,
+        CpuDescriptorHandle dstRtv,
+        float timeSeconds,
+        string statusText,
+        string title = "F E N S A L I R")
+    {
+        ObjectDisposedException.ThrowIf(cathedralThingPass is null || foregroundThingPass is null || waterPso is null, this);
+
+        // 1. Render Thing 2.1 vector cathedral into offscreen cathedralTex when dirty (first frame / resize)
+        if (cathedralDirty)
+        {
+            cathedralVersion++;
+            cathedralFrameId++;
+            if (completedFrameId > cathedralCompletedFrameId && completedFrameId < cathedralFrameId)
+            {
+                cathedralCompletedFrameId = completedFrameId;
+            }
+
+            var catPayload = FensalirSplashScreen.BuildCathedralSurface(width, height, cathedralVersion);
+            cathedralThingPass.AdmitAndShowSurface(
+                FensalirSplashScreen.ProviderId,
+                FensalirSplashScreen.CathedralSurfaceKey,
+                catPayload);
+
+            cathedralTracked!.Transition(commandList, ResourceStates.RenderTarget);
+            commandList.ClearRenderTargetView(cathedralRtv, new Color4(0f, 0f, 0f, 1.0f));
+            cathedralThingPass.StepCompileAndRecord(
+                commandList,
+                frameSlotIndex,
+                nowMs,
+                cathedralFrameId,
+                cathedralCompletedFrameId,
+                cathedralRtv,
+                scale: 1.0f);
+            cathedralTracked.Transition(commandList, ResourceStates.PixelShaderResource);
+            cathedralDirty = false;
+        }
+        else
+        {
+            cathedralTracked!.Transition(commandList, ResourceStates.PixelShaderResource);
+        }
+
+        // 2. Fullscreen SM 6.6 atmosphere bloom + animated marsh water reflection onto dstRtv
+        commandList.OMSetRenderTargets(dstRtv);
+        commandList.RSSetViewport(new Viewport(0, 0, width, height, 0f, 1f));
+        commandList.RSSetScissorRect(new RectI(0, 0, (int)width, (int)height));
+        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        bindless.Bind(commandList);
+        commandList.SetGraphicsRootSignature(bindless.RootSignature);
+        commandList.SetPipelineState(waterPso);
+
+        var root = new SplashWaterConstants
+        {
+            CathedralSrv = cathedralSrv.Index,
+            SamplerIdx = linearClampSampler.Index,
+            Width = width,
+            Height = height,
+            TimeSeconds = timeSeconds,
+            HorizonY = FensalirSplashScreen.HorizonYFraction,
+            BloomStrength = BloomStrength,
+            Pad0 = 0f,
+        };
+        commandList.SetGraphicsRoot32BitConstants(0, 8, &root, 0);
+        commandList.DrawInstanced(3, 1, 0, 0);
+
+        // 3. Render Thing 2.1 foreground overlay (organic marsh reeds + HarfBuzz typography) on top
+        if (foregroundVersion == 0 || !string.Equals(statusText, lastStatusText, StringComparison.Ordinal) || !string.Equals(title, lastTitleText, StringComparison.Ordinal))
+        {
+            foregroundVersion++;
+            lastStatusText = statusText;
+            lastTitleText = title;
+            var fgPayload = FensalirSplashScreen.BuildForegroundSurface(width, height, foregroundVersion, title, statusText);
+            foregroundThingPass.AdmitAndShowSurface(
+                FensalirSplashScreen.ProviderId,
+                FensalirSplashScreen.ForegroundSurfaceKey,
+                fgPayload);
+        }
+
+        foregroundThingPass.StepCompileAndRecord(
+            commandList,
+            frameSlotIndex,
+            nowMs,
+            frameId,
+            completedFrameId,
+            dstRtv,
+            scale: 1.0f);
+
+        LastDiagnostics.Clear();
+        LastDiagnostics.AddRange(cathedralThingPass.LastDiagnostics);
+        LastDiagnostics.AddRange(foregroundThingPass.LastDiagnostics);
+    }
+
+    public void Dispose()
+    {
+        waterPso?.Dispose();
+        waterPso = null;
+
+        if (linearClampSampler.IsValid)
+        {
+            bindless.Free(linearClampSampler);
+            linearClampSampler = default;
+        }
+
+        if (cathedralSrv.IsValid)
+        {
+            bindless.Free(cathedralSrv);
+            cathedralSrv = default;
+        }
+
+        cathedralRtvHeap?.Dispose();
+        cathedralRtvHeap = null;
+        cathedralTex?.Dispose();
+        cathedralTex = null;
+        cathedralTracked = null;
+
+        foregroundThingPass?.Dispose();
+        foregroundThingPass = null;
+        cathedralThingPass?.Dispose();
+        cathedralThingPass = null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SplashWaterConstants
+    {
+        public uint CathedralSrv;
+        public uint SamplerIdx;
+        public float Width;
+        public float Height;
+        public float TimeSeconds;
+        public float HorizonY;
+        public float BloomStrength;
+        public float Pad0;
+    }
+}

@@ -156,7 +156,7 @@ public static class SponzaShowcaseRunner
             Clouds: CloudParamsGpu.Cumulus(cover: 0.38f, lowCover: 0.42f, highCover: 0.25f, elapsedTime: elapsedTime));
     }
 
-    public static int RunSplashPreview(string outputPath, uint width = 1280, uint height = 720, bool enableGbv = true)
+    public static int RunSplashPreview(string outputPath, uint width = 1280, uint height = 720, bool enableGbv = true, float timeSeconds = 1.25f)
     {
         width = Math.Max(64u, width);
         height = Math.Max(64u, height);
@@ -173,22 +173,21 @@ public static class SponzaShowcaseRunner
             using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: enableGbv, enableGpuBasedValidation: enableGbv);
             using var bindless = new BindlessHeap(device.Device);
             using var frameRing = new FrameRing(device.Device);
-            using var thingPass = new ThingOverlayPass(device, bindless, width, height, FensalirSplashScreen.ProviderId, fontPath, frameCount: frameRing.FrameCount);
-
-            FensalirSplashScreen.ApplyTo(thingPass, version: 1, statusText: "Initializing D3D12 Bindless Pipeline...");
+            using var splashPass = new FensalirSplashPass(device, bindless, width, height, fontPath, frameCount: frameRing.FrameCount);
 
             var slot = frameRing.BeginFrame();
             using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
             {
                 var rtv = device.GetCurrentRtv();
-                cmd.ClearRenderTargetView(rtv, new Color4(0.008f, 0.012f, 0.032f, 1.0f));
-                thingPass.StepCompileAndRecord(
+                cmd.ClearRenderTargetView(rtv, new Color4(1f / 255f, 3f / 255f, 6f / 255f, 1.0f));
+                splashPass.Record(
                     cmd, slot.Index,
                     nowMs: 16,
                     frameId: 1,
                     completedFrameId: 0,
                     dstRtv: rtv,
-                    scale: 1.0f);
+                    timeSeconds: timeSeconds,
+                    statusText: "Initializing D3D12 Bindless Pipeline...");
                 device.RecordCopyHeadlessToReadback(cmd);
                 cmd.Close();
                 device.DirectQueue.ExecuteCommandList(cmd);
@@ -207,9 +206,9 @@ public static class SponzaShowcaseRunner
                 return 2;
             }
 
-            if (thingPass.LastDiagnostics.Count > 0)
+            if (splashPass.LastDiagnostics.Count > 0)
             {
-                Console.Error.WriteLine($"Thing diagnostics: {string.Join(" | ", thingPass.LastDiagnostics)}");
+                Console.Error.WriteLine($"Thing diagnostics: {string.Join(" | ", splashPass.LastDiagnostics)}");
                 return 3;
             }
 
@@ -221,7 +220,7 @@ public static class SponzaShowcaseRunner
 
             var bgra = device.ReadHeadlessBgraPixels();
             PngImageWriter.WriteBgra(outputPath, (int)width, (int)height, bgra);
-            Console.WriteLine($"Captured Thing 2.1 vector splash ({width}x{height}, {thingPass.LastBatchCount} batches, {thingPass.LastInstanceCount} instances): {Path.GetFullPath(outputPath)}");
+            Console.WriteLine($"Captured Thing 2.1 + D3D12 water splash ({width}x{height}, {splashPass.LastBatchCount} batches, {splashPass.LastInstanceCount} instances): {Path.GetFullPath(outputPath)}");
             return 0;
         }
         catch (Exception ex)
@@ -297,6 +296,7 @@ public static class SponzaShowcaseRunner
             using var bindless = new BindlessHeap(device.Device);
             using var frameRing = new FrameRing(device.Device);
             ThingOverlayPass? thingPass = null;
+            FensalirSplashPass? splashPass = null;
             PbrMeshPass? pbrPass = null;
             GtaoPass? gtaoPass = null;
             ContactShadowPass? contactShadowPass = null;
@@ -308,6 +308,8 @@ public static class SponzaShowcaseRunner
 
             void DisposeSizeDependentPasses()
             {
+                splashPass?.Dispose();
+                splashPass = null;
                 thingPass?.Dispose();
                 thingPass = null;
                 postPass?.Dispose();
@@ -330,11 +332,11 @@ public static class SponzaShowcaseRunner
 
             try
             {
-                thingPass = thingAvailable
-                    ? TryCreateThingPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
+                splashPass = (!isHeadless && thingAvailable)
+                    ? TryCreateSplashPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
                     : null;
 
-                long splashVersion = 0;
+                var splashClock = System.Diagnostics.Stopwatch.StartNew();
                 ulong nextFrameId = 1;
                 ulong completedFrameId = 0;
                 bool PresentSplash(string statusText)
@@ -349,13 +351,29 @@ public static class SponzaShowcaseRunner
                         return false;
                     }
 
-                    if (thingPass is null)
+                    if (splashPass is null)
                     {
                         return true;
                     }
 
-                    splashVersion++;
-                    FensalirSplashScreen.ApplyTo(thingPass, splashVersion, statusText);
+                    if (window is not null)
+                    {
+                        var curW = (uint)Math.Max(64, window.ClientWidth);
+                        var curH = (uint)Math.Max(64, window.ClientHeight);
+                        if (curW != splashPass.Width || curH != splashPass.Height)
+                        {
+                            device.WaitForIdle();
+                            splashPass.Dispose();
+                            device.Resize(curW, curH);
+                            width = curW;
+                            height = curH;
+                            splashPass = TryCreateSplashPass(device, bindless, width, height, fontPath, frameRing.FrameCount);
+                            if (splashPass is null)
+                            {
+                                return true;
+                            }
+                        }
+                    }
 
                     var slot = frameRing.BeginFrame();
                     var fid = nextFrameId++;
@@ -369,14 +387,15 @@ public static class SponzaShowcaseRunner
                         var bb = device.GetCurrentRenderTargetResource();
                         cmd.ResourceBarrierTransition(bb, ResourceStates.Present, ResourceStates.RenderTarget);
                         var rtv = device.GetCurrentRtv();
-                        cmd.ClearRenderTargetView(rtv, new Color4(0.008f, 0.012f, 0.032f, 1.0f));
-                        thingPass.StepCompileAndRecord(
+                        cmd.ClearRenderTargetView(rtv, new Color4(1f / 255f, 3f / 255f, 6f / 255f, 1.0f));
+                        splashPass.Record(
                             cmd, slot.Index,
-                            nowMs: (long)(fid * 16),
+                            nowMs: Math.Max(16L, splashClock.ElapsedMilliseconds),
                             frameId: fid,
                             completedFrameId: completedFrameId,
                             dstRtv: rtv,
-                            scale: 1.0f);
+                            timeSeconds: (float)splashClock.Elapsed.TotalSeconds,
+                            statusText: statusText);
                         cmd.ResourceBarrierTransition(bb, ResourceStates.RenderTarget, ResourceStates.Present);
                         cmd.Close();
                         device.DirectQueue.ExecuteCommandList(cmd);
@@ -470,6 +489,17 @@ public static class SponzaShowcaseRunner
                 {
                     return 0;
                 }
+
+                if (splashPass is not null)
+                {
+                    device.WaitForIdle();
+                    splashPass.Dispose();
+                    splashPass = null;
+                }
+
+                thingPass = thingAvailable
+                    ? TryCreateThingPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
+                    : null;
 
                 var preset = BuildPreset(lightingMode, elapsedTime: 2.0f);
                 using var atmospherePass = new AtmospherePass(device, bindless, preset.Atmosphere, frameCount: frameRing.FrameCount);
@@ -1283,6 +1313,29 @@ public static class SponzaShowcaseRunner
         }
 
         return vpls;
+    }
+
+    private static FensalirSplashPass? TryCreateSplashPass(
+        FensalirDevice device,
+        BindlessHeap bindless,
+        uint width,
+        uint height,
+        string fontPath,
+        int frameCount)
+    {
+        try
+        {
+            return new FensalirSplashPass(device, bindless, width, height, fontPath, frameCount);
+        }
+        catch (DllNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Splash pass disabled: {ex.Message}");
+            return null;
+        }
     }
 
     private static ThingOverlayPass? TryCreateThingPass(

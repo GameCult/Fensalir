@@ -30,6 +30,15 @@ public sealed unsafe class FensalirSplashPass : IDisposable
     private ID3D12DescriptorHeap? cathedralRtvHeap;
     private CpuDescriptorHandle cathedralRtv;
     private BindlessSrv cathedralSrv;
+
+    private const uint EnvWidth = 64;
+    private const uint EnvHeight = 32;
+    private ID3D12Resource? envMapTex;
+    private ID3D12Resource? envMapUpload;
+    private D3D12TrackedResource? envMapTracked;
+    private BindlessSrv envMapSrv;
+    private bool envMapDirty = true;
+
     private BindlessSampler linearClampSampler;
     private ID3D12PipelineState? waterPso;
 
@@ -111,6 +120,9 @@ public sealed unsafe class FensalirSplashPass : IDisposable
                 Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
             });
 
+            // Tiny 64x32 R16G16B16A16_Float baked equirectangular environment map for metallic black ferrofluid PBR
+            CreateBakedEnvironmentMap();
+
             linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
 
             // Dedicated SM 6.6 atmosphere + animated marsh water shader
@@ -162,6 +174,25 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         string title = "F E N S A L I R")
     {
         ObjectDisposedException.ThrowIf(cathedralThingPass is null || foregroundThingPass is null || waterPso is null, this);
+
+        // 0. Upload tiny 64x32 baked equirectangular environment map once on first frame
+        if (envMapDirty && envMapTex is not null && envMapUpload is not null)
+        {
+            envMapTracked!.Transition(commandList, ResourceStates.CopyDest);
+            var srcLoc = new TextureCopyLocation(envMapUpload, new PlacedSubresourceFootPrint
+            {
+                Offset = 0,
+                Footprint = new SubresourceFootPrint(Format.R16G16B16A16_Float, EnvWidth, EnvHeight, 1, EnvWidth * 8u),
+            });
+            var dstLoc = new TextureCopyLocation(envMapTex, 0);
+            commandList.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+            envMapTracked.Transition(commandList, ResourceStates.PixelShaderResource);
+            envMapDirty = false;
+        }
+        else if (envMapTracked is not null)
+        {
+            envMapTracked.Transition(commandList, ResourceStates.PixelShaderResource);
+        }
 
         // 1. Render Thing 2.1 vector cathedral into offscreen cathedralTex when dirty (first frame / resize)
         if (cathedralDirty)
@@ -215,7 +246,7 @@ public sealed unsafe class FensalirSplashPass : IDisposable
             TimeSeconds = timeSeconds,
             HorizonY = FensalirSplashScreen.HorizonYFraction,
             BloomStrength = BloomStrength,
-            Pad0 = 0f,
+            EnvMapSrv = envMapSrv.Index,
         };
         commandList.SetGraphicsRoot32BitConstants(0, 8, &root, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
@@ -247,6 +278,106 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         LastDiagnostics.AddRange(foregroundThingPass.LastDiagnostics);
     }
 
+    private void CreateBakedEnvironmentMap()
+    {
+        // Row pitch = 64 * 8 bytes = 512 bytes (exact multiple of D3D12 256-byte pitch alignment)
+        const uint rowPitch = EnvWidth * 8u;
+        const ulong totalBytes = rowPitch * EnvHeight;
+
+        var desc = ResourceDescription.Texture2D(Format.R16G16B16A16_Float, EnvWidth, EnvHeight, mipLevels: 1);
+        envMapTex = fensalirDevice.Device.CreateCommittedResource(HeapType.Default, desc, ResourceStates.Common);
+        envMapTex.Name = "Fensalir.SplashEnvMap64x32";
+        envMapTracked = new D3D12TrackedResource(envMapTex, ResourceStates.Common, "Fensalir.SplashEnvMap64x32", ownsResource: false);
+
+        envMapUpload = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(totalBytes),
+            ResourceStates.GenericRead);
+        envMapUpload.Name = "Fensalir.SplashEnvMapUpload";
+
+        var mapped = (Half*)envMapUpload.Map<byte>(0);
+        try
+        {
+            for (var y = 0; y < (int)EnvHeight; y++)
+            {
+                var v = (y + 0.5f) / EnvHeight;
+                var theta = (0.5f - v) * MathF.PI; // +pi/2 zenith -> -pi/2 nadir
+                var cosTheta = MathF.Cos(theta);
+                var dirY = MathF.Sin(theta);
+
+                for (var x = 0; x < (int)EnvWidth; x++)
+                {
+                    var u = (x + 0.5f) / EnvWidth;
+                    var phi = (u - 0.5f) * 2.0f * MathF.PI; // 0 = +Z forward toward cathedral
+                    var dirX = cosTheta * MathF.Sin(phi);
+                    var dirZ = cosTheta * MathF.Cos(phi);
+
+                    var (r, g, b) = EvalSplashEnvRadiance(dirX, dirY, dirZ);
+                    var idx = (y * (int)EnvWidth + x) * 4;
+                    mapped[idx + 0] = (Half)r;
+                    mapped[idx + 1] = (Half)g;
+                    mapped[idx + 2] = (Half)b;
+                    mapped[idx + 3] = (Half)1.0f;
+                }
+            }
+        }
+        finally
+        {
+            envMapUpload.Unmap(0, null);
+        }
+
+        envMapSrv = bindless.AllocateSrv(envMapTex, new ShaderResourceViewDescription
+        {
+            Format = Format.R16G16B16A16_Float,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
+        });
+    }
+
+    private static (float R, float G, float B) EvalSplashEnvRadiance(float dx, float dy, float dz)
+    {
+        // Upper hemisphere sky dome: dark obsidian-indigo zenith + cyan cathedral spire + magenta horizon pools
+        var absX = MathF.Abs(dx);
+        var forward = Math.Clamp(dz * 0.5f + 0.5f, 0.0f, 1.0f);
+        var up = Math.Clamp(dy, 0.0f, 1.0f);
+        var horizonBand = MathF.Exp(-(dy * dy) / 0.032f);
+
+        // Obsidian-indigo zenith gradient
+        var r = 0.004f + 0.020f * horizonBand + 0.004f * (1.0f - up);
+        var g = 0.008f + 0.040f * horizonBand + 0.008f * (1.0f - up);
+        var b = 0.020f + 0.088f * horizonBand + 0.018f * (1.0f - up);
+
+        // Forward cyan cathedral sanctuary dome glow
+        var cyanCore = MathF.Exp(-(absX * absX) / 0.035f) * MathF.Exp(-MathF.Pow((dy - 0.14f) / 0.28f, 2.0f)) * forward;
+        r += 0.08f * cyanCore;
+        g += 0.85f * cyanCore;
+        b += 1.25f * cyanCore;
+
+        // Sharp upper vertical spine reflection
+        var spine = MathF.Exp(-(absX * absX) / 0.0045f) * Math.Clamp(1.0f - MathF.Max(0.0f, dy) * 0.9f, 0.0f, 1.0f) * Math.Max(0.0f, dz);
+        r += 0.25f * spine;
+        g += 1.05f * spine;
+        b += 1.35f * spine;
+
+        // Vibrant magenta-rose flanking horizon pools in the +Z hemisphere
+        var magLobe = MathF.Exp(-MathF.Pow((absX - 0.34f) / 0.18f, 2.0f)) * horizonBand * Math.Max(0.0f, dz);
+        r += 1.10f * magLobe;
+        g += 0.14f * magLobe;
+        b += 0.56f * magLobe;
+
+        // Darken lower hemisphere slightly for glossy metallic black trough grounding
+        if (dy < 0.0f)
+        {
+            var nadirFade = MathF.Exp(dy * 5.0f);
+            r *= nadirFade;
+            g *= nadirFade;
+            b *= nadirFade;
+        }
+
+        return (r, g, b);
+    }
+
     public void Dispose()
     {
         waterPso?.Dispose();
@@ -257,6 +388,18 @@ public sealed unsafe class FensalirSplashPass : IDisposable
             bindless.Free(linearClampSampler);
             linearClampSampler = default;
         }
+
+        if (envMapSrv.IsValid)
+        {
+            bindless.Free(envMapSrv);
+            envMapSrv = default;
+        }
+
+        envMapUpload?.Dispose();
+        envMapUpload = null;
+        envMapTex?.Dispose();
+        envMapTex = null;
+        envMapTracked = null;
 
         if (cathedralSrv.IsValid)
         {
@@ -286,6 +429,6 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         public float TimeSeconds;
         public float HorizonY;
         public float BloomStrength;
-        public float Pad0;
+        public uint EnvMapSrv;
     }
 }

@@ -358,12 +358,18 @@ public static class SponzaShowcaseRunner
 
                     if (window is not null)
                     {
+                        if (IsIconic(window.Handle))
+                        {
+                            return true;
+                        }
+
                         var curW = (uint)Math.Max(64, window.ClientWidth);
                         var curH = (uint)Math.Max(64, window.ClientHeight);
                         if (curW != splashPass.Width || curH != splashPass.Height)
                         {
                             device.WaitForIdle();
                             splashPass.Dispose();
+                            splashPass = null;
                             device.Resize(curW, curH);
                             width = curW;
                             height = curH;

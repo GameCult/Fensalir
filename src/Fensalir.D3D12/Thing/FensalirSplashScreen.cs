@@ -27,24 +27,24 @@ public static class FensalirSplashScreen
         thingPass.SetTheme(
             colors:
             [
-                ("splash.title", new ThingRgba(226, 244, 255, 195)),
-                ("splash.status", new ThingRgba(142, 188, 210, 158)),
+                ("splash.title", new ThingRgba(236, 248, 255, 224)),
+                ("splash.status", new ThingRgba(196, 228, 244, 218)),
             ],
             styles:
             [
                 new ThingOverlayPass.ThingThemeStyleSpec(
                     Name: "splash.title",
-                    Color: new ThingRgba(226, 244, 255, 198),
+                    Color: new ThingRgba(236, 248, 255, 228),
                     Size: 18.0f,
                     FontId: fontId,
                     Bold: true,
-                    Shadow: new ThingDropShadow { offset_x = 0f, offset_y = 1f, blur_px = 6f, color = new ThingRgba(14, 128, 186, 140) }),
+                    Shadow: new ThingDropShadow { offset_x = 0f, offset_y = 1f, blur_px = 6f, color = new ThingRgba(8, 26, 42, 225) }),
                 new ThingOverlayPass.ThingThemeStyleSpec(
                     Name: "splash.status",
-                    Color: new ThingRgba(142, 188, 210, 158),
-                    Size: 10.5f,
+                    Color: new ThingRgba(198, 230, 246, 222),
+                    Size: 11.0f,
                     FontId: fontId,
-                    Shadow: new ThingDropShadow { offset_x = 0f, offset_y = 1f, blur_px = 4f, color = new ThingRgba(1, 3, 6, 235) }),
+                    Shadow: new ThingDropShadow { offset_x = 0f, offset_y = 1f, blur_px = 5f, color = new ThingRgba(1, 3, 6, 250) }),
             ]);
     }
 
@@ -633,9 +633,9 @@ public static class FensalirSplashScreen
         var cx = w * 0.5;
         root.Children.Add(PlaceAbsolute(
             "fg-text-scrim", 0.0, 0.0, w, h,
-            BuildRadialGlow(cx, h * 0.945, 115.0 * unit,
-                new GradientStop(0.0, Rgba(0, 1, 3, 140)),
-                new GradientStop(0.65, Rgba(0, 1, 3, 44)),
+            BuildRadialGlow(cx, h * 0.945, 128.0 * unit,
+                new GradientStop(0.0, Rgba(0, 1, 3, 190)),
+                new GradientStop(0.65, Rgba(0, 1, 3, 76)),
                 new GradientStop(1.0, Rgba(0, 1, 3, 0)))));
 
         var titleW = 360.0 * unit;

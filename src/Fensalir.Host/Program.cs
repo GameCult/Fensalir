@@ -14,6 +14,12 @@ public static class FensalirHost
     public static int Run(string[] args)
     {
         var headless = false;
+        var sponza = false;
+        var enableGbv = false;
+        var sponzaPath = SponzaShowcaseRunner.DefaultSponzaPath;
+        uint frames = 8;
+        uint width = 1280;
+        uint height = 720;
         string? capturePath = null;
         string? clientAssembly = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_ASSEMBLY");
         string? reloadPointer = Environment.GetEnvironmentVariable("FENSALIR_CLIENT_RELOAD_POINTER");
@@ -22,8 +28,29 @@ public static class FensalirHost
         {
             switch (args[i])
             {
+                case "--sponza":
+                    sponza = true;
+                    break;
+                case "--sponza-path" when i + 1 < args.Length:
+                    sponzaPath = args[++i];
+                    break;
                 case "--headless":
                     headless = true;
+                    break;
+                case "--gbv":
+                    enableGbv = true;
+                    break;
+                case "--frames" when i + 1 < args.Length && uint.TryParse(args[i + 1], out var parsedFrames):
+                    frames = parsedFrames;
+                    i++;
+                    break;
+                case "--width" when i + 1 < args.Length && uint.TryParse(args[i + 1], out var parsedWidth):
+                    width = parsedWidth;
+                    i++;
+                    break;
+                case "--height" when i + 1 < args.Length && uint.TryParse(args[i + 1], out var parsedHeight):
+                    height = parsedHeight;
+                    i++;
                     break;
                 case "--capture" when i + 1 < args.Length:
                     capturePath = args[++i];
@@ -35,6 +62,18 @@ public static class FensalirHost
                     reloadPointer = args[++i];
                     break;
             }
+        }
+
+        if (sponza)
+        {
+            return SponzaShowcaseRunner.Run(new SponzaShowcaseOptions(
+                SponzaPath: sponzaPath,
+                Headless: headless,
+                Frames: frames,
+                CapturePath: capturePath,
+                EnableGbv: enableGbv,
+                Width: width,
+                Height: height));
         }
 
         if (headless && !string.IsNullOrWhiteSpace(capturePath))

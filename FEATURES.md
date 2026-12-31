@@ -46,6 +46,9 @@ GameCult's zero-ceiling native **Direct3D 12 (SM 6.6 Bindless + Async Compute)**
   - `GroundCoverCull.cs.hlsl`: 3-ring GPU `ExecuteIndirect` culling (Ring 1 grass/tussocks, Ring 2+3 shrubs, Ring 1 scree rocks; up to `139,264` instances), Reverse-Z 6-plane frustum culling, automatic crater/scorch exclusion, and `ecoPatch` clustering.
   - `GroundCover.{vs,ps}.hlsl`: Native **previous-frame two-sine wind-sway motion vectors** in `VelocityTarget`, `ALPHA_MODE_MASK` depth prepass + cutout, XZ-only `SV_IsFrontFace` double-sided normal flip (`n.y >= 0.14`), backlit chlorophyll SSS, 4-split PSSM, and 4-RT G-Buffer MRT.
 
-## Interactive Showcase & In Queue
+## Environmental & GPU-Driven Particles (Verbatim Aetheria + Rust to Dust Port)
+- **Stateless Environmental Particles (`AmbientParticlePass`):** Camera-snapped scrolling 3D grid using Aetheria's verbatim Wang hash + Xorshift32, `parabola(lifetime, 2)` sizing, and `Tri3D` flow advection + RtD's velocity-aligned rain streaks, fluttering snow billboards, ash/dust modes, and **top-down roof heightmap occlusion gating** (keeps interiors & arches dry). Zero persistent state, zero popping at any speed.
+- **Stateful GPU Sparks & Microdebris (`GpuParticlePass`):** Verbatim RtD `VelocitySpark`, `BuoyantEmber`, `DustMote`, and `MuzzleStarburst` simulated in SM 6.6 compute (`aetheriaCurl`, drag, gravity/buoyancy, floor bounce), ring-buffered spawns, GPU atomic alive-compaction, and `ExecuteIndirect` 45° kite velocity-stretched molten streaks.
+
+## Interactive Showcase
 - **Live Interactive Sponza Showcase (`Fensalir.Host --sponza`):** Full-pipeline windowed viewer (WASD/QE + RMB/Arrow fly-cam, Twilight/Noon toggle, ReSTIR DI / Volumetrics / Half-Full toggles, live Thing 2.1 FPS HUD, `IsIconic` minimize guard, live resize).
-- **Cut 9 (Next) — Stateless Environmental Particles & Stateful GPU Sparks/Microdebris:** `AmbientParticlePass` (camera-grid hashed rain, snow, ash, dust, and Aetheria stardust with optional roof/sky-visibility mask) + `GpuParticlePass` (burst sparks & Ymir fracture microdebris with depth/heightfield bounce).

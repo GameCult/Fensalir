@@ -876,25 +876,28 @@ void SampleBrickmapMedium(
     float3 evalPos;
     float heightFrac = 0.0f;
 
+    float3 flameCurl = float3(0.0f, 0.0f, 0.0f);
+
     [branch]
     if (isWoodFlame)
     {
         heightFrac = saturate(cProbe.r);
 
-        float swayPhase = elapsed * 5.2f - worldPos.y * 3.1f;
+        // Calm, natural buoyant sway (~1.1 m/s rise, no blowtorch roar).
+        float swayPhase = elapsed * 2.1f - worldPos.y * 2.2f;
         float2 bulkSway = float2(
-            sin(swayPhase) * 0.55f + sin(swayPhase * 1.73f + 1.9f) * 0.45f,
-            cos(swayPhase * 1.18f + 0.7f) * 0.55f + sin(swayPhase * 2.11f) * 0.45f);
+            sin(swayPhase) * 0.55f + sin(swayPhase * 1.618f + 1.4f) * 0.45f,
+            cos(swayPhase * 1.13f + 0.7f) * 0.55f + sin(swayPhase * 1.91f) * 0.45f);
 
-        float3 flameCoord = worldPos * float3(1.85f, 0.92f, 1.85f);
-        float3 advectCoord = flameCoord - float3(0.0f, elapsed * 3.6f, 0.0f);
-        float3 curl1 = Tri3D(advectCoord * 1.25f, advectCoord * 2.02f + float3(3.1f, -elapsed * 2.2f, 1.7f));
-        float3 curl2 = Tri3D(advectCoord * 2.55f + float3(5.3f, 2.1f, -3.7f), advectCoord * 4.12f - float3(1.2f, elapsed * 3.1f, 4.4f));
+        // Single smooth low-frequency Tri3D curl displacing the SDF into broad liquid licks.
+        float3 flameCoord = worldPos * float3(1.15f, 0.55f, 1.15f);
+        float3 advectCoord = flameCoord - float3(0.0f, elapsed * 1.15f, 0.0f);
+        flameCurl = Tri3D(advectCoord, advectCoord * 1.61803398875f + float3(2.3f, -elapsed * 0.71f, 1.7f));
 
-        float whipCurve = pow(max(heightFrac, 1e-5f), 1.15f);
-        float3 lateralWarp = (curl1 * 0.65f + curl2 * 0.35f) * lerp(0.03f, 0.46f, whipCurve);
-        lateralWarp.xz += bulkSway * lerp(0.01f, 0.18f, whipCurve);
-        lateralWarp.y = 0.0f;
+        float whipCurve = pow(max(heightFrac, 1e-5f), 1.25f);
+        float3 lateralWarp = flameCurl * lerp(0.04f, 0.36f, whipCurve);
+        lateralWarp.xz += bulkSway * lerp(0.01f, 0.11f, whipCurve);
+        lateralWarp.y *= 0.25f;
         evalPos = worldPos - lateralWarp;
     }
     else
@@ -929,27 +932,22 @@ void SampleBrickmapMedium(
         heightFrac = saturate(cSample.r);
         float flameBoost = max(cSample.g * 12.0f, 0.5f);
 
-        float3 nCoord = (evalPos * float3(2.35f, 0.96f, 2.35f)) - float3(0.0f, elapsed * 4.5f, 0.0f);
-        float3 rVecA = Tri3D(nCoord * 1.10f, nCoord * 1.78f + float3(0.0f, -elapsed * 2.1f, 2.4f));
-        float3 rVecB = Tri3D(nCoord * 1.85f + rVecA * 0.65f, nCoord * 2.98f - float3(1.7f, elapsed * 2.9f, 0.9f));
-        float ribbonSignal = (rVecA.x * 0.56f + rVecA.z * 0.28f + rVecB.y * 0.38f);
+        // Pure low-frequency SDF displacement (zero high-frequency Swiss-cheese carving).
+        float lickOffset = flameCurl.y * lerp(0.06f, 0.24f, heightFrac);
+        float taperBias = lerp(0.02f, 0.36f, heightFrac * heightFrac);
+        float warpedDist = clamp(smoothDist + taperBias - lickOffset, 0.0f, 1.5f);
 
-        // Stronger taper & carving near the top so upper plume breaks into sharp smooth licking tongues.
-        float carveAmp = lerp(0.42f, 1.12f, heightFrac);
-        float taperBias = lerp(0.04f, 0.44f, heightFrac * heightFrac);
-        float warpedDist = clamp(smoothDist + taperBias - ribbonSignal * carveAmp, 0.0f, 1.5f);
-
-        // Liquid-smooth razor-crisp photographic flame silhouette (no fuzzy cotton halo, no sandy grain).
-        float flameMask = smoothstep(0.75f, 0.66f, warpedDist);
+        // Smooth, liquid flame silhouette formed by SDF displacement.
+        float flameMask = smoothstep(0.86f, 0.56f, warpedDist);
         if (flameMask <= 0.005f)
         {
             return;
         }
 
-        // Temperature: hot white-yellow ONLY inside the core at the logs; vivid blazing gold body; fiery orange tips.
-        float coreDist = saturate(1.0f - warpedDist * 1.30f);
-        float baseBias = lerp(1.0f, 0.22f, heightFrac);
-        float heat = saturate(coreDist * (0.42f + 0.74f * baseBias) + rVecA.y * 0.14f);
+        // Temperature: white-yellow core at the logs -> vivid golden-amber body -> saturated orange-red tips.
+        float coreDist = saturate(1.0f - warpedDist * 1.25f);
+        float baseBias = lerp(1.0f, 0.20f, heightFrac);
+        float heat = saturate(coreDist * (0.45f + 0.72f * baseBias) + flameCurl.x * 0.10f);
 
         // Saturated luminous wood-fire ramp calibrated for ACES 2.0 (exposure ~1.35):
         // High R/G golden ratio + near-zero B prevents peach washout even at blazing HDR radiance.

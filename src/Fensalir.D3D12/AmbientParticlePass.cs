@@ -217,7 +217,7 @@ public sealed unsafe class AmbientParticlePass : IDisposable
         p.Layers = layers;
         p.MaxParticles = maxParticles;
 
-        var total = Math.Min(maxParticles, (uint)((ulong)span * span * layers));
+        var total = (uint)Math.Min((ulong)maxParticles, (ulong)span * span * layers);
         lastParticleCount = total;
 
         var mapped = paramBuffers[frameSlotIndex]!.Map<AmbientParticleParamsGpu>(0, 1);
@@ -283,6 +283,7 @@ public sealed unsafe class AmbientParticlePass : IDisposable
         commandList.SetGraphicsRoot32BitConstant(0, pointClampSampler.Index, 4);
 
         commandList.DrawInstanced(6, lastParticleCount, 0, 0);
+        particleBuffer.Transition(commandList, ResourceStates.Common);
     }
 
     public void Dispose()

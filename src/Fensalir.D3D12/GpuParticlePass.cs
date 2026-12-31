@@ -441,6 +441,9 @@ public sealed unsafe class GpuParticlePass : IDisposable
         commandList.SetGraphicsRoot32BitConstant(0, aliveIndicesSrv.Index, 2);
 
         commandList.ExecuteIndirect(commandSignature!, 1, indirectArgsBuffer.Resource, 0, null, 0);
+        stateBuffer.Transition(commandList, ResourceStates.Common);
+        aliveIndicesBuffer.Transition(commandList, ResourceStates.Common);
+        indirectArgsBuffer.Transition(commandList, ResourceStates.Common);
     }
 
     public void Dispose()

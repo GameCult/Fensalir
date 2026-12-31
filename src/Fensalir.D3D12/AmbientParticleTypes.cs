@@ -30,7 +30,7 @@ public struct AmbientParticleGpu
 }
 
 /// <summary>
-/// 128-byte, 16-byte-aligned parameter block for <see cref="AmbientParticlePass"/>.
+/// 112-byte, 16-byte-aligned parameter block for <see cref="AmbientParticlePass"/>.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct AmbientParticleParamsGpu

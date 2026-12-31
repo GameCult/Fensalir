@@ -147,6 +147,72 @@ public sealed class Cut9ParticlesTests
         device.WaitForIdle();
         bindless.Free(roofSrv);
 
+        // 3. Negative-coordinate & cell-crossing continuity check + Snow/Ash mode smoke
+        var negCount = 16u * 16u;
+        var negBytes = (ulong)Unsafe.SizeOf<AmbientParticleGpu>() * negCount;
+        using var negRb0 = CreateReadback(device.Device, negBytes);
+        using var negRb1 = CreateReadback(device.Device, negBytes);
+        using var snowRb = CreateReadback(device.Device, negBytes);
+        using var ashRb = CreateReadback(device.Device, negBytes);
+
+        var negParams0 = AmbientParticleParamsGpu.CreateStardust(new Vector3(-15.3f, 0f, -22.7f), timeSeconds: 1.0f, intensity: 0.9f, span: 16, layers: 1, spacing: 1.0f);
+        var negParams1 = AmbientParticleParamsGpu.CreateStardust(new Vector3(-14.7f, 0f, -22.7f), timeSeconds: 1.0f, intensity: 0.9f, span: 16, layers: 1, spacing: 1.0f);
+        var snowParams = AmbientParticleParamsGpu.CreateSnow(new Vector3(-15.3f, 0f, -22.7f), timeSeconds: 0.5f, intensity: 0.8f, span: 16, layers: 1, spacing: 1.0f);
+        var ashParams = snowParams;
+        ashParams.Mode = (uint)AmbientParticleMode.Ash;
+
+        void RunAmbientComputeCopy(in AmbientParticleParamsGpu p, ID3D12Resource rb)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            ambientPass.RecordCompute(cmd, slot.Index, p);
+            ambientPass.ParticleBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(rb, 0, ambientPass.ParticleBuffer.Resource, 0, negBytes);
+            ambientPass.ParticleBuffer.Transition(cmd, ResourceStates.Common);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        RunAmbientComputeCopy(negParams0, negRb0);
+        RunAmbientComputeCopy(negParams1, negRb1);
+        RunAmbientComputeCopy(snowParams, snowRb);
+        RunAmbientComputeCopy(ashParams, ashRb);
+        device.WaitForIdle();
+
+        var n0 = negRb0.Map<AmbientParticleGpu>(0, (int)negCount);
+        var n1 = negRb1.Map<AmbientParticleGpu>(0, (int)negCount);
+        var sn = snowRb.Map<AmbientParticleGpu>(0, (int)negCount);
+        var ash = ashRb.Map<AmbientParticleGpu>(0, (int)negCount);
+        try
+        {
+            // Crossing +1 cell in X: (ix + 1, iz) in negParams0 must equal (ix, iz) in negParams1
+            var maxShiftDelta = 0f;
+            for (var iz = 0; iz < 16; iz++)
+            {
+                for (var ix = 0; ix < 15; ix++)
+                {
+                    var a = n0[iz * 16 + (ix + 1)].Position;
+                    var b = n1[iz * 16 + ix].Position;
+                    maxShiftDelta = MathF.Max(maxShiftDelta, Vector3.Distance(a, b));
+                }
+            }
+            Assert.True(maxShiftDelta == 0f, $"Expected exact cell-crossing continuity at negative coords, got maxShiftDelta={maxShiftDelta:F6}");
+
+            for (var i = 0; i < (int)negCount; i++)
+            {
+                Assert.True(float.IsFinite(sn[i].Position.X) && float.IsFinite(sn[i].Position.Y) && float.IsFinite(sn[i].Position.Z));
+                Assert.True(float.IsFinite(ash[i].Position.X) && float.IsFinite(ash[i].Position.Y) && float.IsFinite(ash[i].Position.Z));
+            }
+        }
+        finally
+        {
+            negRb0.Unmap(0, null);
+            negRb1.Unmap(0, null);
+            snowRb.Unmap(0, null);
+            ashRb.Unmap(0, null);
+        }
+
         var errors = device.DrainValidationErrors();
         Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
 
@@ -255,7 +321,62 @@ public sealed class Cut9ParticlesTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
+        // Ring-buffer wraparound (maxParticles = 64, spawn 200) & floor-bounce assertions
+        const uint wrapCap = 64;
+        using var wrapParticles = new GpuParticlePass(device, bindless, frameCount: frameRing.FrameCount, maxParticles: wrapCap, maxSpawnsPerFrame: 256);
+        var wrapSpawns = new GpuParticleSpawnGpu[200];
+        for (var i = 0; i < wrapSpawns.Length; i++)
+        {
+            wrapSpawns[i] = GpuParticleSpawnGpu.CreateSpark(
+                new Vector3(0f, 0.15f, 0f),
+                new Vector3(0f, -12.0f, 0f),
+                maxLife: 2.0f,
+                widthM: 0.03f,
+                drag: 0.0f,
+                seed: (uint)(i + 500));
+        }
+
+        var wrapStateBytes = (ulong)Unsafe.SizeOf<GpuParticleStateGpu>() * wrapCap;
+        using var wrapArgsRb = CreateReadback(device.Device, argsSize);
+        using var wrapStateRb = CreateReadback(device.Device, wrapStateBytes);
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            wrapParticles.RecordStep(cmd, slot.Index, wrapSpawns, deltaTime: 0.06f, timeSeconds: 0.06f, groundY: 0.0f, restitution: 0.45f);
+            wrapParticles.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(wrapArgsRb, 0, wrapParticles.IndirectArgsBuffer.Resource, 0, argsSize);
+            wrapParticles.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);
+            wrapParticles.StateBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(wrapStateRb, 0, wrapParticles.StateBuffer.Resource, 0, wrapStateBytes);
+            wrapParticles.StateBuffer.Transition(cmd, ResourceStates.Common);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
         device.WaitForIdle();
+        var wrapArgs = ReadIndirectArgs(wrapArgsRb);
+        Assert.Equal(wrapCap, wrapArgs.InstanceCount);
+
+        var wrapStates = wrapStateRb.Map<GpuParticleStateGpu>(0, (int)wrapCap);
+        try
+        {
+            var bouncedUp = 0;
+            for (var i = 0; i < (int)wrapCap; i++)
+            {
+                Assert.True(wrapStates[i].Position.Y >= 0.0f, $"Particle {i} tunneled below floor: y={wrapStates[i].Position.Y:F4}");
+                if (wrapStates[i].Velocity.Y > 0.0f)
+                {
+                    bouncedUp++;
+                }
+            }
+            Assert.True(bouncedUp >= 32, $"Expected floor-bounced sparks (vy > 0, >= 32/{wrapCap}), got {bouncedUp}");
+        }
+        finally
+        {
+            wrapStateRb.Unmap(0, null);
+        }
+
         var errors = device.DrainValidationErrors();
         Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
 

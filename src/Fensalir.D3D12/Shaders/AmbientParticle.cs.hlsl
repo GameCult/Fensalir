@@ -153,7 +153,11 @@ void main(uint3 id : SV_DispatchThreadID)
     uint span = max(1u, p.Span);
     uint layers = max(1u, p.Layers);
     uint perLayer = span * span;
-    uint total = min(perLayer * layers, p.MaxParticles);
+    if (perLayer == 0u || p.MaxParticles == 0u)
+    {
+        return;
+    }
+    uint total = (layers > p.MaxParticles / perLayer) ? p.MaxParticles : (perLayer * layers);
     if (id.x >= total)
     {
         return;

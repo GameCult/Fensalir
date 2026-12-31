@@ -36,7 +36,10 @@ public sealed unsafe class BlueNoiseResource : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(size), $"BlueNoiseResource requires size == {DefaultSize}.");
         }
-        ArgumentOutOfRangeException.ThrowIfLessThan(sliceCount, 1);
+        if (sliceCount != DefaultSliceCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sliceCount), $"BlueNoiseResource requires sliceCount == {DefaultSliceCount}.");
+        }
 
         Size = size;
         SliceCount = sliceCount;

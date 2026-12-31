@@ -509,6 +509,7 @@ void EvalHeightFogMedium(
     float3 sunDir,
     float3 sunColor,
     float sunIntensity,
+    float sunVisibility,
     out float3 sigmaS,
     out float3 sigmaT,
     out float3 inScatter,
@@ -591,7 +592,7 @@ void EvalHeightFogMedium(
     sigmaT = float3(extinct, extinct, extinct);
 
     float3 ambient = float3(0.08f, 0.10f, 0.14f) * max(fog.Luminance, 0.0f);
-    inScatter = sigmaS * (sunColor * sunIntensity * phase * 0.25f + ambient);
+    inScatter = sigmaS * (sunColor * sunIntensity * sunVisibility * phase * 0.25f + ambient);
 }
 
 // ============================================================================
@@ -620,7 +621,17 @@ void SampleBrickmapMedium(
         return;
     }
 
-    float3 rel = (worldPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+    // Compute curl-turbulence displacement FIRST and look up indirection at displacedPos
+    // so wisps curl smoothly across 2m brick boundaries without hard cell clipping.
+    // Tri3D has range [0, ~0.503] with mean ~0.25.
+    float3 curlP = worldPos * 0.68f - float3(0.0f, params.TimeSeconds * 0.65f, 0.0f);
+    float3 curlVec = float3(
+        Tri3D(curlP + float3(0.0f, 0.0f, 0.0f), 0.35f, params.TimeSeconds * 0.4f) - 0.25f,
+        Tri3D(curlP + float3(11.3f, 5.7f, 2.1f), 0.35f, params.TimeSeconds * 0.4f) - 0.25f,
+        Tri3D(curlP + float3(-7.9f, 13.1f, 8.3f), 0.35f, params.TimeSeconds * 0.4f) - 0.25f);
+    float3 displacedPos = worldPos + curlVec * 0.95f;
+
+    float3 rel = (displacedPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
     if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
     {
         return;
@@ -632,26 +643,6 @@ void SampleBrickmapMedium(
     if (brickIdx == INVALID_VOL_SRV || brickIdx >= BRICK_MAX_COUNT)
     {
         return;
-    }
-
-    // Per-pixel curl-turbulence displacement (scrolled upward over time) for crisp billowy wisps.
-    float3 curlP = worldPos * 0.68f - float3(0.0f, params.TimeSeconds * 0.65f, 0.0f);
-    float3 curlVec = float3(
-        Tri3D(curlP + float3(0.0f, 0.0f, 0.0f), 0.35f, params.TimeSeconds * 0.4f) - 0.35f,
-        Tri3D(curlP + float3(11.3f, 5.7f, 2.1f), 0.35f, params.TimeSeconds * 0.4f) - 0.35f,
-        Tri3D(curlP + float3(-7.9f, 13.1f, 8.3f), 0.35f, params.TimeSeconds * 0.4f) - 0.35f);
-    float3 displacedPos = worldPos + curlVec * 0.95f;
-
-    float3 dispRel = (displacedPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
-    if (all(dispRel >= 0.0f) && all(dispRel < float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
-    {
-        uint3 dispCoord = uint3(floor(dispRel));
-        uint dispBrickIdx = indirection.Load(int4(dispCoord, 0));
-        if (dispBrickIdx != INVALID_VOL_SRV && dispBrickIdx < BRICK_MAX_COUNT)
-        {
-            rel = dispRel;
-            brickIdx = dispBrickIdx;
-        }
     }
 
     float3 brickLocal = frac(rel);
@@ -850,7 +841,8 @@ MediumSample EvaluateUnifiedMedium(
     bool includeClouds,
     bool includeHeightFog,
     bool includeAtmosphere,
-    VolumetricFrameParams params)
+    VolumetricFrameParams params,
+    float sunVisibility)
 {
     MediumSample result;
     result.SigmaS = 0.0f;
@@ -868,7 +860,7 @@ MediumSample EvaluateUnifiedMedium(
         SampleBrickmapMedium(worldPos, viewDir, params, bS, bT, bE, bG);
         if (any(bT > 0.0f))
         {
-            float brickSunT = SampleBrickShadow(worldPos, sunDir, params);
+            float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * sunVisibility;
             float phase = HenyeyGreensteinPhase(cosTheta, bG);
             float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
             float3 ambient = float3(0.09f, 0.11f, 0.15f);
@@ -890,6 +882,7 @@ MediumSample EvaluateUnifiedMedium(
             sunDir,
             params.SunColor,
             params.SunIntensity,
+            sunVisibility,
             fS, fT, fL, fE);
         result.SigmaS += fS;
         result.SigmaT += fT;

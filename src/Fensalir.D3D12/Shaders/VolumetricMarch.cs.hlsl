@@ -87,6 +87,74 @@ float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clam
     return (ndc.z <= mapDepth + max(sd.DepthBias, 0.002f)) ? 1.0f : 0.0f;
 }
 
+bool RayAabbIntersect(float3 origin, float3 dir, float3 boxMin, float3 boxMax, out float tEnter, out float tExit)
+{
+    float3 invDir = 1.0f / select(abs(dir) > 1e-6f, dir, select(dir >= 0.0f, float3(1e-6f, 1e-6f, 1e-6f), float3(-1e-6f, -1e-6f, -1e-6f)));
+    float3 t0 = (boxMin - origin) * invDir;
+    float3 t1 = (boxMax - origin) * invDir;
+    float3 tMin = min(t0, t1);
+    float3 tMax = max(t0, t1);
+    tEnter = max(max(tMin.x, tMin.y), tMin.z);
+    tExit = min(min(tMax.x, tMax.y), tMax.z);
+    return tExit >= max(tEnter, 0.0f);
+}
+
+void AccumulateNearStep(
+    float3 worldPos,
+    float viewZStep,
+    float3 rayDir,
+    float stepWorldLen,
+    bool includeBrickmap,
+    bool includeFog,
+    bool hasShadow,
+    ShadowDataGpu sd,
+    uint lightBufferSrv,
+    VolumetricFrameParams params,
+    inout float3 L_near,
+    inout float3 T_near)
+{
+    float sunVis = hasShadow ? SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx) : 1.0f;
+    MediumSample m = EvaluateUnifiedMedium(worldPos, rayDir, includeBrickmap, false, includeFog, false, params, sunVis);
+
+    if (any(m.SigmaT > 0.0f) || any(m.Emission > 0.0f))
+    {
+        // Punctual lights (point & spot) scattering in local media.
+        if (params.LightCount > 0u && lightBufferSrv != INVALID_VOL_SRV && any(m.SigmaS > 0.0f))
+        {
+            StructuredBuffer<PunctualLightGpu> lights = ResourceDescriptorHeap[lightBufferSrv];
+            float3 localScatter = 0.0f;
+            uint count = min(params.LightCount, 64u);
+            for (uint li = 0u; li < count; li++)
+            {
+                PunctualLightGpu light = lights[li];
+                float3 toLight = light.Position - worldPos;
+                float distSq = dot(toLight, toLight);
+                float rangeSq = light.Range * light.Range;
+                if (distSq >= rangeSq)
+                {
+                    continue;
+                }
+                float dist = sqrt(max(distSq, 1e-4f));
+                float3 lDir = toLight / dist;
+                float atten = saturate(1.0f - distSq / max(rangeSq, 1e-4f));
+                atten *= atten / (distSq + 1.0f);
+
+                if (light.Type == 1u)
+                {
+                    float spotCos = dot(-lDir, normalize(light.Direction));
+                    atten *= saturate((spotCos - light.OuterCos) / max(light.InnerCos - light.OuterCos, 1e-4f));
+                }
+
+                float phase = HenyeyGreensteinPhase(dot(rayDir, lDir), 0.35f);
+                localScatter += light.Color * (light.Intensity * atten * phase);
+            }
+            m.InScatter += m.SigmaS * localScatter;
+        }
+
+        IntegrateStep(m, stepWorldLen, L_near, T_near);
+    }
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -149,7 +217,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     bool isSky = rawDepth <= 0.0f;
     float viewZ = isSky ? 50000.0f : max(ReconstructViewZ(ndc, rawDepth, cam, camFwd), params.ZNear);
-    float invCos = 1.0f / max(dot(rayDir, camFwd), 1e-4f);
+    float cosFwd = max(dot(rayDir, camFwd), 1e-4f);
+    float invCos = 1.0f / cosFwd;
 
     // Record linear viewZ for depth-aware bilateral upsampling in VolumetricResolve.
     outDepth[dtid.xy] = viewZ;
@@ -157,7 +226,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float jitter = SampleBlueNoise(dtid.xy, params.FrameIndex, params.BlueNoiseSrv);
 
     // ========================================================================
-    // 1. Near-field unified per-pixel march (brickmap curl wisps + height fog)
+    // 1. Near-field unified per-pixel march (brickmap AABB + height fog)
     // ========================================================================
     float3 L_near = 0.0f;
     float3 T_near = 1.0f;
@@ -168,9 +237,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (hasFog || hasBricks)
     {
-        float tNearEnd = min(viewZ, params.ZFar);
-        float ds0 = 0.32f + 0.015f * params.ZNear;
-        float t = params.ZNear + jitter * ds0;
+        float dNearStart = params.ZNear * invCos;
+        float dNearEnd = min(viewZ, params.ZFar) * invCos;
 
         bool hasShadow = gRoot.ShadowDataSrv != INVALID_VOL_SRV;
         ShadowDataGpu sd;
@@ -180,92 +248,95 @@ void main(uint3 dtid : SV_DispatchThreadID)
             sd = sdBuf[0];
         }
 
-        const int maxNearSteps = 64;
-        for (int i = 0; i < maxNearSteps && t < tNearEnd; i++)
+        // Intersect ray with the sparse brickmap AABB so no emitter inside the volume is ever dropped.
+        float dBrickEnter = 0.0f;
+        float dBrickExit = 0.0f;
+        bool hitBrickAabb = false;
+        if (hasBricks)
         {
-            float ds = 0.32f + 0.015f * t;
-            float tNext = min(t + ds, tNearEnd);
-            float stepLen = max(tNext - t, 1e-4f);
-            float tMid = t + 0.5f * stepLen;
-
-            float rayLen = tMid * invCos;
-            float3 worldPos = cam.CameraPos + rayDir * rayLen;
-            bool includeFog = hasFog && (params.HeightFog.MaxDistance <= 0.0f || rayLen <= params.HeightFog.MaxDistance);
-
-            MediumSample m = EvaluateUnifiedMedium(worldPos, rayDir, hasBricks, false, includeFog, false, params);
-
-            if (any(m.SigmaT > 0.0f) || any(m.Emission > 0.0f))
+            float3 boxMin = params.BrickOrigin;
+            float3 boxMax = boxMin + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * params.BrickWorldSize;
+            if (RayAabbIntersect(cam.CameraPos, rayDir, boxMin, boxMax, dBrickEnter, dBrickExit))
             {
-                // Modulate direct sun scatter cleanly by PSSM visibility (preserving ambient readability).
-                if (hasShadow && any(m.SigmaS > 0.0f))
+                dBrickEnter = max(dBrickEnter, dNearStart);
+                dBrickExit = min(dBrickExit, dNearEnd);
+                hitBrickAabb = dBrickExit > dBrickEnter;
+            }
+        }
+
+        if (hitBrickAabb)
+        {
+            // (a) Fog segment before brickmap entry.
+            if (hasFog && dBrickEnter > dNearStart && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
+            {
+                float preLen = dBrickEnter - dNearStart;
+                int preSteps = clamp(int(ceil(preLen / 1.5f)), 1, 16);
+                float preDs = preLen / float(preSteps);
+                for (int i = 0; i < preSteps; i++)
                 {
-                    float pssm = SamplePssmShadow(worldPos, tMid, sd, params.ClampSamplerIdx);
-                    m.InScatter *= lerp(0.22f, 1.0f, pssm);
-                }
-
-                // Punctual lights (point & spot) scattering in local media.
-                if (params.LightCount > 0u && gRoot.LightBufferSrv != INVALID_VOL_SRV && any(m.SigmaS > 0.0f))
-                {
-                    StructuredBuffer<PunctualLightGpu> lights = ResourceDescriptorHeap[gRoot.LightBufferSrv];
-                    float3 localScatter = 0.0f;
-                    uint count = min(params.LightCount, 64u);
-                    for (uint li = 0u; li < count; li++)
-                    {
-                        PunctualLightGpu light = lights[li];
-                        float3 toLight = light.Position - worldPos;
-                        float distSq = dot(toLight, toLight);
-                        float rangeSq = light.Range * light.Range;
-                        if (distSq >= rangeSq)
-                        {
-                            continue;
-                        }
-                        float dist = sqrt(max(distSq, 1e-4f));
-                        float3 lDir = toLight / dist;
-                        float atten = saturate(1.0f - distSq / max(rangeSq, 1e-4f));
-                        atten *= atten / (distSq + 1.0f);
-
-                        if (light.Type == 1u)
-                        {
-                            float spotCos = dot(-lDir, normalize(light.Direction));
-                            atten *= saturate((spotCos - light.OuterCos) / max(light.InnerCos - light.OuterCos, 1e-4f));
-                        }
-
-                        float phase = HenyeyGreensteinPhase(dot(rayDir, lDir), 0.35f);
-                        localScatter += light.Color * (light.Intensity * atten * phase);
-                    }
-                    m.InScatter += m.SigmaS * localScatter;
-                }
-
-                IntegrateStep(m, stepLen * invCos, L_near, T_near);
-                if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
-                {
-                    break;
+                    float dMid = dNearStart + (float(i) + jitter) * preDs;
+                    bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
+                    if (!includeFog) break;
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, preDs,
+                        false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
                 }
             }
 
-            t = tNext;
-        }
-
-        // If the logarithmic lattice ended before tNearEnd (e.g. distant fog/sky), bridge remaining fog tail.
-        if (hasFog && t < tNearEnd && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
-        {
-            const int tailSteps = 8;
-            float tailLen = tNearEnd - t;
-            float tailDs = tailLen / float(tailSteps);
-            for (int ti = 0; ti < tailSteps; ti++)
+            // (b) Dense march guaranteed to span 100% of [dBrickEnter, dBrickExit].
+            if (max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
-                float tMid = t + (float(ti) + jitter) * tailDs;
-                float rayLen = tMid * invCos;
-                if (params.HeightFog.MaxDistance > 0.0f && rayLen > params.HeightFog.MaxDistance)
+                float brickLen = dBrickExit - dBrickEnter;
+                int brickSteps = clamp(int(ceil(brickLen / 0.55f)), 8, 64);
+                float brickDs = brickLen / float(brickSteps);
+                for (int i = 0; i < brickSteps; i++)
                 {
-                    break;
+                    float dMid = dBrickEnter + (float(i) + jitter) * brickDs;
+                    bool includeFog = hasFog && (params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance);
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, brickDs,
+                        true, includeFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
                 }
-                float3 worldPos = cam.CameraPos + rayDir * rayLen;
-                MediumSample m = EvaluateUnifiedMedium(worldPos, rayDir, false, false, true, false, params);
-                if (any(m.SigmaT > 0.0f))
+            }
+
+            // (c) Remaining fog segment after brickmap exit.
+            if (hasFog && dNearEnd > dBrickExit && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
+            {
+                float postLen = dNearEnd - dBrickExit;
+                int postSteps = 12;
+                float ratio = pow(max(dNearEnd / max(dBrickExit, 0.25f), 1.0f), 1.0f / float(postSteps));
+                float dCur = dBrickExit;
+                for (int i = 0; i < postSteps && dCur < dNearEnd; i++)
                 {
-                    IntegrateStep(m, tailDs * invCos, L_near, T_near);
+                    float dNext = (i == postSteps - 1) ? dNearEnd : min(dCur * ratio, dNearEnd);
+                    float ds = max(dNext - dCur, 1e-4f);
+                    float dMid = dCur + jitter * ds;
+                    bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
+                    if (!includeFog) break;
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds,
+                        false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
+                    dCur = dNext;
                 }
+            }
+        }
+        else if (hasFog)
+        {
+            // No brickmap overlap: logarithmic steps spanning the full [dNearStart, dNearEnd] range.
+            const int fogSteps = 32;
+            float ratio = pow(max(dNearEnd / max(dNearStart, 0.05f), 1.0f), 1.0f / float(fogSteps));
+            float dCur = dNearStart;
+            for (int i = 0; i < fogSteps && dCur < dNearEnd; i++)
+            {
+                float dNext = (i == fogSteps - 1) ? dNearEnd : min(dCur * ratio, dNearEnd);
+                float ds = max(dNext - dCur, 1e-4f);
+                float dMid = dCur + jitter * ds;
+                bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
+                if (!includeFog) break;
+                AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds,
+                    false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
+                dCur = dNext;
             }
         }
     }
@@ -286,7 +357,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 L_atmo_to_cloud = 0.0f;
     float3 T_atmo_to_cloud = 1.0f;
 
-    if (params.Clouds.Enabled != 0u && rayDir.y > 0.015f)
+    if (isSky && params.Clouds.Enabled != 0u && rayDir.y > 0.015f)
     {
         float3 planetCenter = float3(0.0f, -(params.Clouds.PlanetRadiusM + params.Clouds.ObserverAltM), 0.0f);
         float3 originP = cam.CameraPos - planetCenter;
@@ -314,14 +385,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
             tStart = hitBot.y > 0.0f ? max(params.ZFar, hitBot.y) : params.ZFar;
             tEnd = hitTop.y > 0.0f ? hitTop.y : tStart;
         }
-        tEnd = min(tEnd, isSky ? 45000.0f : viewZ);
+        tEnd = min(tEnd, 45000.0f);
 
         if (tEnd > tStart)
         {
             // Midpoint aerial perspective integral up to cloud entry.
             float entryDist = min(tStart, 12000.0f);
             float3 entryMid = cam.CameraPos + rayDir * (0.5f * entryDist);
-            MediumSample atmoM = EvaluateUnifiedMedium(entryMid, rayDir, false, false, false, true, params);
+            MediumSample atmoM = EvaluateUnifiedMedium(entryMid, rayDir, false, false, false, true, params, 1.0f);
             IntegrateStep(atmoM, entryDist, L_atmo_to_cloud, T_atmo_to_cloud);
 
             const int steps = 20;
@@ -330,7 +401,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             {
                 float t = tStart + (float(i) + jitter) * ds;
                 float3 wp = cam.CameraPos + rayDir * t;
-                MediumSample m = EvaluateUnifiedMedium(wp, rayDir, false, true, false, false, params);
+                MediumSample m = EvaluateUnifiedMedium(wp, rayDir, false, true, false, false, params, 1.0f);
                 if (any(m.SigmaT > 0.0f))
                 {
                     IntegrateStep(m, ds, L_cloud, T_cloud);
@@ -389,7 +460,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 : farDist;
             float marchDist = min(clampedFarDist, 2000.0f);
             float3 farMid = cam.CameraPos + rayDir * (params.ZFar + marchDist * 0.5f);
-            MediumSample fm = EvaluateUnifiedMedium(farMid, rayDir, false, false, true, false, params);
+            MediumSample fm = EvaluateUnifiedMedium(farMid, rayDir, false, false, true, false, params, 1.0f);
             IntegrateStep(fm, marchDist, L_far, T_far);
         }
         float farT = (T_far.x + T_far.y + T_far.z) * (1.0f / 3.0f);

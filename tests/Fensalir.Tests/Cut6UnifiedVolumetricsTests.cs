@@ -132,7 +132,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         Assert.Equal(0.0f, nebula.Density);
         Assert.Equal(0.025f, nebula.FillDensity);
 
-        // 3. Moving-camera temporal Z reprojection check (prevClip.w): shifted camera must stay finite with 0 GBV errors.
+        // 3. Moving-camera check: shifted camera must stay finite with 0 GBV errors.
         var movedCamPos = camPos + new Vector3(1.5f, 0.25f, -1.2f);
         var movedView = Matrix4x4.CreateLookAt(movedCamPos, target, Vector3.UnitY);
         var movedViewProj = movedView * proj;
@@ -161,13 +161,14 @@ public sealed class Cut6UnifiedVolumetricsTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // 4. Full vs Half march-scale agreement check (shared BlueNoiseResource, 0 GBV errors).
-        using var fullVolPass = new VolumetricPass(
+        // 4. Full vs Half march-scale agreement check (shared BlueNoiseResource, 0 GBV errors),
+        //    plus post-dispose sharedBlueNoise survival check.
+        using var hdrFull = CreateReadback(device.Device, hdrSize);
+        using (var fullVolPass = new VolumetricPass(
             device, bindless, w, h,
             marchScale: VolumetricMarchScale.Full,
             sharedBlueNoise: volumetricPass.BlueNoise,
-            frameCount: frameRing.FrameCount);
-        using var hdrFull = CreateReadback(device.Device, hdrSize);
+            frameCount: frameRing.FrameCount))
         {
             var slot = frameRing.BeginFrame();
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
@@ -191,6 +192,75 @@ public sealed class Cut6UnifiedVolumetricsTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
+        // Wait before disposing fullVolPass while GPU work references it, then render again with volumetricPass
+        // to prove sharedBlueNoise was NOT disposed by the borrower.
+        device.WaitForIdle();
+
+        // 5. Distant brickmap emitter (~45 m from camera, beyond old 34.65 m cutoff) inside brickmap AABB.
+        var farFirePos = new Vector3(0f, 3f, -27f); // 45 m ahead of camPos=(0,3,18)
+        var farCfg = new VolumetricBrickmapConfig(new Vector3(-32f, -4f, -48f), 2.0f);
+        var farEmitters = new[]
+        {
+            VolumetricEmitterGpu.CreateFireball(farFirePos, radius: 3.0f, tempK: 2800f, density: 2.4f, emissiveBoost: 8.0f),
+        };
+        using var hdrFarEmitter = CreateReadback(device.Device, hdrSize);
+        {
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.10f, 0.14f, 0.22f, 1f));
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            volumetricPass.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                HeightFogParamsGpu.None, CloudParamsGpu.None, farEmitters,
+                sunDir, sunIntensity: 18f, brickmapConfig: farCfg, frameIndex: 3u, timeSeconds: 0.6f);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+            CopyTex2D(cmd, pbrPass.HdrColor, hdrFarEmitter, hdrFootprint);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // 6. Odd viewport dimension (255x127) Half-res sanity check with 0 GBV errors.
+        using (var oddDevice = FensalirDevice.CreateHeadless(255, 127, enableDebugLayer: true, enableGpuBasedValidation: true))
+        using (var oddBindless = new BindlessHeap(oddDevice.Device))
+        using (var oddRing = new FrameRing(oddDevice.Device))
+        using (var oddPbr = new PbrMeshPass(oddDevice, oddBindless, 255, 127, frameCount: oddRing.FrameCount))
+        using (var oddAtmo = new AtmospherePass(oddDevice, oddBindless, AtmospherePreset.ClearSion(sunDir), frameCount: oddRing.FrameCount))
+        using (var oddVol = new VolumetricPass(oddDevice, oddBindless, 255, 127, VolumetricMarchScale.Half, frameCount: oddRing.FrameCount))
+        {
+            Assert.Equal(128u, oddVol.MarchWidth);
+            Assert.Equal(64u, oddVol.MarchHeight);
+            var oddProj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 255f / 127f, 0.25f, 200f);
+            var oddVp = view * oddProj;
+            var slot = oddRing.BeginFrame();
+            var camSrv = oddPbr.UpdateFrameCamera(slot.Index, oddVp, oddVp, oddVp, camPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = oddDevice.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            oddAtmo.RecordComputeIfDirty(cmd, slot.Index);
+            oddPbr.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            oddPbr.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(oddPbr.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(oddPbr.HdrRtv, new Color4(0.2f, 0.3f, 0.4f, 1f));
+            oddPbr.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            oddVol.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, oddPbr.DepthSrv, oddAtmo,
+                HeightFogParamsGpu.FromValleyFog(density: 0.01f, maxDistance: 120f),
+                CloudParamsGpu.None, emitters, sunDir, 18f, frameIndex: 0u);
+            oddVol.RecordResolve(cmd, slot.Index, camSrv, oddPbr);
+            cmd.Close();
+            oddDevice.DirectQueue.ExecuteCommandList(cmd);
+            oddRing.EndFrame(oddDevice.DirectQueue);
+            oddDevice.WaitForIdle();
+            var oddErrors = oddDevice.DrainValidationErrors();
+            Assert.True(oddErrors.Count == 0, $"Expected 0 GBV errors on odd 255x127 viewport, got {oddErrors.Count}:\n{string.Join("\n", oddErrors)}");
+        }
+
         device.WaitForIdle();
 
         var errors = device.DrainValidationErrors();
@@ -199,6 +269,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         // Read back moved-camera HDR frame (asserts finite, non-NaN).
         _ = ReadRgba16f(hdrMoved, hdrFootprint, w, h);
         var fullPx = ReadRgba16f(hdrFull, hdrFootprint, w, h);
+        var farEmitterPx = ReadRgba16f(hdrFarEmitter, hdrFootprint, w, h);
 
         // Verify clear-sky zero double-counting.
         var skyOnlyPx = ReadRgba16f(hdrSkyOnly, hdrFootprint, w, h);
@@ -292,6 +363,14 @@ public sealed class Cut6UnifiedVolumetricsTests
         Assert.True(
             relScaleDiff < 0.15,
             $"Expected Half ({halfMeanLuma:F4}) and Full ({fullMeanLuma:F4}) mean luminance within 15%, got {relScaleDiff:P2}");
+
+        // Verify distant brickmap emitter at ~45 m (beyond old 34.65 m cutoff) is actually rendered.
+        var farCenter = ProjectToPixel(farFirePos + new Vector3(0f, 0.5f, 0f), viewProj, w, h);
+        var farCenterAvg = SampleBoxAvg(farEmitterPx, (int)w, (int)h, farCenter.X, farCenter.Y, 6);
+        var farBgAvg = SampleBoxAvg(farEmitterPx, (int)w, (int)h, (int)(w / 5), (int)(h / 5), 6);
+        Assert.True(
+            Luma(farCenterAvg) > Luma(farBgAvg) * 2.0f && farCenterAvg.X > farCenterAvg.Z * 1.3f,
+            $"Expected distant 45m fireball to render warmly (center={farCenterAvg}, bg={farBgAvg})");
     }
 
     [Fact]
@@ -519,7 +598,7 @@ public sealed class Cut6UnifiedVolumetricsTests
 
         device.WaitForIdle();
         var errors = device.DrainValidationErrors();
-        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in Sponza Cut 6b proof, got {errors.Count}:\n{string.Join("\n", errors)}");
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in Sponza Cut 6c proof, got {errors.Count}:\n{string.Join("\n", errors)}");
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var bgra = device.ReadHeadlessBgraPixels();
@@ -654,7 +733,7 @@ public sealed class Cut6UnifiedVolumetricsTests
 
         device.WaitForIdle();
         var errors = device.DrainValidationErrors();
-        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in outdoor Cut 6b proof, got {errors.Count}:\n{string.Join("\n", errors)}");
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in outdoor Cut 6c proof, got {errors.Count}:\n{string.Join("\n", errors)}");
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var bgra = device.ReadHeadlessBgraPixels();

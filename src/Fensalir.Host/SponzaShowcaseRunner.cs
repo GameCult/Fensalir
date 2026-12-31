@@ -358,6 +358,7 @@ public static class SponzaShowcaseRunner
 
                     if (splashPass is null)
                     {
+                        Thread.Sleep(16);
                         return true;
                     }
 
@@ -365,6 +366,7 @@ public static class SponzaShowcaseRunner
                     {
                         if (IsIconic(window.Handle))
                         {
+                            Thread.Sleep(16);
                             return true;
                         }
 
@@ -381,6 +383,7 @@ public static class SponzaShowcaseRunner
                             splashPass = TryCreateSplashPass(device, bindless, width, height, fontPath, frameRing.FrameCount);
                             if (splashPass is null)
                             {
+                                Thread.Sleep(16);
                                 return true;
                             }
                         }
@@ -446,6 +449,7 @@ public static class SponzaShowcaseRunner
                     {
                         if (!PresentSplash(Volatile.Read(ref loadingStatus)))
                         {
+                            _ = loadTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                             return 0;
                         }
                     }

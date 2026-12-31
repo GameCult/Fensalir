@@ -306,7 +306,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float l2Step = clamp(params.CascadeOriginSize2.w * 0.15f, 0.75f, 1.50f);
 
                 float dCur = dBrickEnter;
-                for (int i = 0; i < 384 && dCur < dBrickExit; i++)
+                for (uint i = 0u; i < 384u && dCur < dBrickExit; i++)
                 {
                     float3 probePos = cam.CameraPos + rayDir * dCur;
                     float ds;
@@ -322,6 +322,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     {
                         ds = l2Step;
                     }
+
+                    // Guarantee remaining steps always cover 100% of [dBrickEnter, dBrickExit] on any diagonal ray.
+                    float minCoverStep = (dBrickExit - dCur) / max(float(384u - i), 1.0f);
+                    ds = max(ds, minCoverStep);
 
                     float dNext = min(dCur + ds, dBrickExit);
                     float stepLen = max(dNext - dCur, 1e-4f);

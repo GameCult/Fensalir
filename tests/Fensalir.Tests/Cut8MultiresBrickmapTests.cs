@@ -90,6 +90,10 @@ public sealed class Cut8MultiresBrickmapTests
         device.DirectQueue.ExecuteCommandList(cmd);
         frameRing.EndFrame(device.DirectQueue);
 
+        device.WaitForIdle();
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in HandTorch+HorizonExplosion test, got {errors.Count}:\n{string.Join("\n", errors)}");
+
         var allocatedL0 = CountNonEmptyBricks(ind0Readback, indFootprint, indTotalSize, out _);
         var allocatedL2 = CountNonEmptyBricks(ind2Readback, indFootprint, indTotalSize, out _);
         Assert.True(allocatedL0 > 0, $"Expected L0 hand-torch bricks allocated, got {allocatedL0}");
@@ -126,10 +130,10 @@ public sealed class Cut8MultiresBrickmapTests
         using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
         using var volumetricPass = new VolumetricPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
 
-        var camPos = new Vector3(0f, 3f, 22f);
-        var target = new Vector3(0f, 3f, 0f);
+        var camPos = new Vector3(0f, 8f, 110f);
+        var target = new Vector3(0f, 4f, -40f);
         var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
-        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), (float)w / h, 0.25f, 500f);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), (float)w / h, 0.25f, 500f);
         var viewProj = view * proj;
 
         var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrSize);
@@ -139,21 +143,27 @@ public sealed class Cut8MultiresBrickmapTests
 
         using var hdrReadback = CreateReadback(device.Device, hdrSize);
         using var counterReadback = CreateReadback(device.Device, 4);
+        using var ind0Readback = CreateReadback(device.Device, indTotalSize);
+        using var ind1Readback = CreateReadback(device.Device, indTotalSize);
         using var ind2Readback = CreateReadback(device.Device, indTotalSize);
 
-        // 24 large overlapping fireballs across L0/L1/L2 to deliberately saturate the 512-brick atlas (>700 requests).
+        // Spread 24 huge fireballs (radius = 15 m) across the 256 x 128 x 256 m L2 volume so L2 ALONE
+        // requests > 600 bricks, saturating the 512-slot atlas during pass 2 and triggering
+        // BRICK_COARSE_LOD_SENTINEL (0xFFFFFFFE) demotion into the unconditional coarse fallback volume.
+        var anchorPos = new Vector3(0f, 4f, 0f);
         var emitters = new List<VolumetricEmitterGpu>(24);
         for (var i = 0; i < 24; i++)
         {
-            var col = (i % 6) - 2.5f;
-            var row = (i / 6) - 1.5f;
-            var center = new Vector3(col * 3.8f, 3.0f + row * 2.8f, (i % 3) * 3.5f - 3.5f);
+            var gx = (i % 4) - 1.5f;
+            var gy = ((i / 4) % 2) - 0.5f;
+            var gz = (i / 8) - 1.0f;
+            var center = new Vector3(gx * 38.0f, 4.0f + gy * 28.0f, gz * 42.0f);
             emitters.Add(VolumetricEmitterGpu.CreateFireball(
                 center,
-                radius: 3.5f,
-                tempK: 2700f,
-                density: 2.2f,
-                emissiveBoost: 8.0f));
+                radius: 15.0f,
+                tempK: 2800f,
+                density: 2.5f,
+                emissiveBoost: 9.0f));
         }
 
         var slot = frameRing.BeginFrame();
@@ -172,7 +182,7 @@ public sealed class Cut8MultiresBrickmapTests
             HeightFogParamsGpu.None, CloudParamsGpu.None, emitters.ToArray(),
             sunDir, sunIntensity: 18f,
             brickmapConfig: VolumetricBrickmapConfig.Default,
-            frameIndex: 0u, timeSeconds: 0.25f, cameraPos: new Vector3(0f, 3f, 0f));
+            frameIndex: 0u, timeSeconds: 0.25f, cameraPos: anchorPos);
         volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
         CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
@@ -181,14 +191,22 @@ public sealed class Cut8MultiresBrickmapTests
         cmd.CopyBufferRegion(counterReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
         volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.Common);
 
-        var grid2 = volumetricPass.GetIndirectionGrid(2);
-        grid2.Transition(cmd, ResourceStates.CopySource);
-        cmd.CopyTextureRegion(new TextureCopyLocation(ind2Readback, indFootprint), 0, 0, 0, new TextureCopyLocation(grid2.Resource, 0), null);
-        grid2.Transition(cmd, ResourceStates.Common);
+        var indReadbacks = new[] { ind0Readback, ind1Readback, ind2Readback };
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+        {
+            var g = volumetricPass.GetIndirectionGrid(c);
+            g.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyTextureRegion(new TextureCopyLocation(indReadbacks[c], indFootprint), 0, 0, 0, new TextureCopyLocation(g.Resource, 0), null);
+            g.Transition(cmd, ResourceStates.Common);
+        }
 
         cmd.Close();
         device.DirectQueue.ExecuteCommandList(cmd);
         frameRing.EndFrame(device.DirectQueue);
+
+        device.WaitForIdle();
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in PoolSaturation test, got {errors.Count}:\n{string.Join("\n", errors)}");
 
         var counterSpan = counterReadback.Map<uint>(0, 1);
         var requestedBricks = counterSpan[0];
@@ -197,8 +215,17 @@ public sealed class Cut8MultiresBrickmapTests
             requestedBricks >= VolumetricBrickmapConfig.MaxBricks,
             $"Expected pool saturation (>= {VolumetricBrickmapConfig.MaxBricks} requests), got {requestedBricks}");
 
+        // Validate every indirection entry across L0/L1/L2 is strictly < 512, 0xFFFFFFFE (L2 only), or 0xFFFFFFFF.
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+        {
+            ValidateIndirectionEntries(indReadbacks[c], indFootprint, indTotalSize, allowCoarseSentinel: c == 2);
+        }
+
         var l2Active = CountNonEmptyBricks(ind2Readback, indFootprint, indTotalSize, out var coarseDemoted);
-        Assert.True(l2Active > 0, $"Expected L2 bricks (atlas or coarse fallback) to stay populated under saturation, got {l2Active} (coarseDemoted={coarseDemoted})");
+        Assert.True(l2Active > 0, $"Expected L2 bricks (atlas or coarse fallback) to stay populated under saturation, got {l2Active}");
+        Assert.True(
+            coarseDemoted > 0,
+            $"Expected L2 overflow to emit BRICK_COARSE_LOD_SENTINEL (0xFFFFFFFE) demotions, got coarseDemoted={coarseDemoted} (l2Active={l2Active}, requested={requestedBricks})");
 
         var px = ReadRgba16f(hdrReadback, hdrFootprint, w, h);
         AssertAllFinite(px);
@@ -212,6 +239,90 @@ public sealed class Cut8MultiresBrickmapTests
             }
         }
         Assert.True(warmPixels > 500, $"Expected saturated emitters to still render visibly via demoted LODs, got warmPixels={warmPixels}");
+
+        // Verify at least one coarse-demoted (0xFFFFFFFE) L2 brick visible in front of the camera renders warm emission.
+        var l2OriginSize = VolumetricBrickmapConfig.Default.GetCascadeOriginSize(2, anchorPos);
+        var l2Origin = new Vector3(l2OriginSize.X, l2OriginSize.Y, l2OriginSize.Z);
+        var l2BrickSize = l2OriginSize.W;
+        var foundWarmCoarsePixel = false;
+        var coarseSpan = ind2Readback.Map<byte>(0, (int)indTotalSize);
+        try
+        {
+            var slicePitch = (int)(indFootprint.Footprint.RowPitch * VolumetricBrickmapConfig.GridY);
+            for (uint z = 0; z < VolumetricBrickmapConfig.GridZ && !foundWarmCoarsePixel; z++)
+            {
+                for (uint y = 0; y < VolumetricBrickmapConfig.GridY && !foundWarmCoarsePixel; y++)
+                {
+                    var row = MemoryMarshal.Cast<byte, uint>(
+                        coarseSpan.Slice((int)(z * slicePitch + y * indFootprint.Footprint.RowPitch), (int)(VolumetricBrickmapConfig.GridX * 4)));
+                    for (var x = 0; x < VolumetricBrickmapConfig.GridX; x++)
+                    {
+                        if (row[x] != VolumetricBrickmapConfig.CoarseLodSentinel)
+                        {
+                            continue;
+                        }
+                        var worldCenter = l2Origin + new Vector3(x + 0.5f, y + 0.5f, z + 0.5f) * l2BrickSize;
+                        var clip = Vector4.Transform(new Vector4(worldCenter, 1f), viewProj);
+                        if (clip.W <= 0.1f)
+                        {
+                            continue;
+                        }
+                        var ndc = new Vector3(clip.X, clip.Y, clip.Z) / clip.W;
+                        if (MathF.Abs(ndc.X) > 0.9f || MathF.Abs(ndc.Y) > 0.9f || ndc.Z < 0f || ndc.Z > 1f)
+                        {
+                            continue;
+                        }
+                        var pxi = ((int)MathF.Round((ndc.X * 0.5f + 0.5f) * w), (int)MathF.Round((0.5f - ndc.Y * 0.5f) * h));
+                        var warm = SampleBoxMaxWarmth(px, (int)w, (int)h, pxi.Item1, pxi.Item2, 4);
+                        if (warm.X > warm.Z * 1.3f && warm.X > 0.15f)
+                        {
+                            foundWarmCoarsePixel = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ind2Readback.Unmap(0, null);
+        }
+        Assert.True(foundWarmCoarsePixel, "Expected at least one visible coarse-demoted (0xFFFFFFFE) L2 brick to render warm emission.");
+    }
+
+    private static void ValidateIndirectionEntries(
+        ID3D12Resource readback,
+        PlacedSubresourceFootPrint footprint,
+        ulong totalSize,
+        bool allowCoarseSentinel)
+    {
+        var span = readback.Map<byte>(0, (int)totalSize);
+        try
+        {
+            var slicePitch = (int)(footprint.Footprint.RowPitch * VolumetricBrickmapConfig.GridY);
+            for (uint z = 0; z < VolumetricBrickmapConfig.GridZ; z++)
+            {
+                for (uint y = 0; y < VolumetricBrickmapConfig.GridY; y++)
+                {
+                    var row = MemoryMarshal.Cast<byte, uint>(
+                        span.Slice((int)(z * slicePitch + y * footprint.Footprint.RowPitch), (int)(VolumetricBrickmapConfig.GridX * 4)));
+                    for (var x = 0; x < VolumetricBrickmapConfig.GridX; x++)
+                    {
+                        var val = row[x];
+                        var valid = val < VolumetricBrickmapConfig.MaxBricks
+                            || val == VolumetricBrickmapConfig.EmptyBrick
+                            || (allowCoarseSentinel && val == VolumetricBrickmapConfig.CoarseLodSentinel);
+                        Assert.True(
+                            valid,
+                            $"Invalid indirection entry 0x{val:X8} at ({x},{y},{z}) (allowCoarseSentinel={allowCoarseSentinel})");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
     }
 
     private static int CountNonEmptyBricks(

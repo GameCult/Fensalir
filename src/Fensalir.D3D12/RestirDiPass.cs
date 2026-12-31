@@ -344,12 +344,18 @@ public sealed unsafe class RestirDiPass : IDisposable
         ReadOnlySpan<RestirLightGpu> lights,
         uint frameIndex,
         float zNear = 0.25f,
-        float zFar = 500.0f)
+        float zFar = 500.0f,
+        BindlessUav? outputRadianceUav = null,
+        bool demodulateAlbedo = false)
     {
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var useCustomOutput = outputRadianceUav.HasValue;
+        var outputMode = !useCustomOutput ? 0u : (demodulateAlbedo ? 2u : 1u);
+        var targetUavIndex = useCustomOutput ? outputRadianceUav!.Value.Index : pbrPass.HdrColorUav.Index;
 
         var lightCount = Math.Min(lights.Length, maxLights);
         if (lightCount > 0)
@@ -390,6 +396,7 @@ public sealed unsafe class RestirDiPass : IDisposable
             HasHistory = hasHistory ? 1u : 0u,
             ZNear = zNear,
             ZFar = zFar,
+            OutputMode = outputMode,
         };
 
         var pb = paramsBuffers[frameSlotIndex]!;
@@ -403,12 +410,15 @@ public sealed unsafe class RestirDiPass : IDisposable
             pb.Unmap(0, null);
         }
 
-        // Transition G-buffer inputs for compute shader reads and HDR target for additive UAV writes.
+        // Transition G-buffer inputs for compute shader reads and HDR target (when adding directly) for UAV writes.
         pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
         pbrPass.NormalRoughnessTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
         pbrPass.AlbedoMetallicTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
         pbrPass.VelocityTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
-        pbrPass.HdrColor.Transition(cmd, ResourceStates.UnorderedAccess);
+        if (!useCustomOutput)
+        {
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.UnorderedAccess);
+        }
 
         // Pass 1: InitialAndTemporal -> spatialReservoirs
         reservoirs[prevIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
@@ -424,7 +434,7 @@ public sealed unsafe class RestirDiPass : IDisposable
             ParamsSrv = paramsSrvs[frameSlotIndex].Index,
             FrameCameraSrv = frameCameraSrv.Index,
             LightBufSrv = lightSrvs[frameSlotIndex].Index,
-            HdrUav = pbrPass.HdrColorUav.Index,
+            HdrUav = targetUavIndex,
         };
 
         var groupsX = (Width + 7u) / 8u;
@@ -538,5 +548,10 @@ public sealed unsafe class RestirDiPass : IDisposable
         public uint HasHistory;
         public float ZNear;
         public float ZFar;
+
+        public uint OutputMode;
+        public uint PadOut0;
+        public uint PadOut1;
+        public uint PadOut2;
     }
 }

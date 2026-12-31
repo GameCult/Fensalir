@@ -1,0 +1,453 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Fensalir.Contracts;
+using Vortice.Direct3D12;
+using Vortice.DXGI;
+
+namespace Fensalir.D3D12;
+
+/// <summary>
+/// SM 6.6 bindless SVGF spatiotemporal À-Trous denoiser for <see cref="RestirDiPass"/>.
+/// Smooths 1-spp visibility noise in demodulated direct irradiance space while preserving
+/// sharp contact/pillar shadow edges, depth silhouettes, and full-frequency albedo detail.
+/// Three compute dispatches:
+/// 1. <c>TemporalAccumulate</c>: reprojected temporal blend + moments/variance tracking + history snapshot.
+/// 2. <c>ATrousFilter</c>: 3× 5×5 B3-spline wavelet passes (step = 1, 2, 4) with normal/depth/luminance-variance edge stopping.
+/// 3. <c>ReModulateAndComposite</c>: re-multiplies by <c>max(lerp(albedo, 1, metallic), 0.05)</c> and adds into <see cref="PbrMeshPass.HdrColorUav"/>.
+/// </summary>
+public sealed unsafe class RestirDenoiserPass : IDisposable
+{
+    private readonly BindlessHeap bindless;
+    private readonly int frameCount;
+
+    private readonly ID3D12PipelineState? temporalPso;
+    private readonly ID3D12PipelineState? aTrousPso;
+    private readonly ID3D12PipelineState? compositePso;
+
+    private D3D12TrackedResource? rawTex;
+    private BindlessSrv rawSrv = BindlessSrv.Invalid;
+    private BindlessUav rawUav = BindlessUav.Invalid;
+
+    private readonly D3D12TrackedResource?[] historyTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] historySrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] historyUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly D3D12TrackedResource?[] momentsTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] momentsSrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] momentsUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly D3D12TrackedResource?[] pingPongTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] pingPongSrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] pingPongUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly D3D12TrackedResource?[] prevDepthTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] prevDepthSrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] prevDepthUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly D3D12TrackedResource?[] prevNormalTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] prevNormalSrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] prevNormalUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly ID3D12Resource?[] paramsBuffers;
+    private readonly BindlessSrv[] paramsSrvs;
+
+    private int currIdx;
+    private bool hasHistory;
+    private bool disposed;
+
+    public RestirDenoiserPass(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless,
+        uint width,
+        uint height,
+        int frameCount = FrameRing.DefaultFrameCount)
+    {
+        ArgumentNullException.ThrowIfNull(fensalirDevice);
+        this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+
+        Width = Math.Max(1u, width);
+        Height = Math.Max(1u, height);
+        this.frameCount = frameCount;
+
+        paramsBuffers = new ID3D12Resource?[frameCount];
+        paramsSrvs = new BindlessSrv[frameCount];
+        Array.Fill(paramsSrvs, BindlessSrv.Invalid);
+
+        try
+        {
+            var device = fensalirDevice.Device;
+            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var compiler = new DxcShaderCompiler();
+            var csPath = Path.Combine(shaderDir, "RestirDenoise.cs.hlsl");
+
+            var csTemporal = compiler.LoadOrCompile(csPath, "TemporalAccumulate", DxcShaderCompiler.DefaultComputeProfile);
+            var csATrous = compiler.LoadOrCompile(csPath, "ATrousFilter", DxcShaderCompiler.DefaultComputeProfile);
+            var csComposite = compiler.LoadOrCompile(csPath, "ReModulateAndComposite", DxcShaderCompiler.DefaultComputeProfile);
+
+            temporalPso = device.CreateComputePipelineState(new ComputePipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                ComputeShader = csTemporal.ToArray(),
+            });
+            temporalPso.Name = "Fensalir.RestirDenoiser.TemporalAccumulatePso";
+
+            aTrousPso = device.CreateComputePipelineState(new ComputePipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                ComputeShader = csATrous.ToArray(),
+            });
+            aTrousPso.Name = "Fensalir.RestirDenoiser.ATrousFilterPso";
+
+            compositePso = device.CreateComputePipelineState(new ComputePipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                ComputeShader = csComposite.ToArray(),
+            });
+            compositePso.Name = "Fensalir.RestirDenoiser.ReModulateAndCompositePso";
+
+            (rawTex, rawSrv, rawUav) = CreateTex2D(device, Format.R16G16B16A16_Float, "Fensalir.RestirDenoise.Raw");
+
+            for (var i = 0; i < 2; i++)
+            {
+                (historyTex[i], historySrvs[i], historyUavs[i]) = CreateTex2D(
+                    device, Format.R16G16B16A16_Float, $"Fensalir.RestirDenoise.History[{i}]");
+                (momentsTex[i], momentsSrvs[i], momentsUavs[i]) = CreateTex2D(
+                    device, Format.R16G16_Float, $"Fensalir.RestirDenoise.Moments[{i}]");
+                (pingPongTex[i], pingPongSrvs[i], pingPongUavs[i]) = CreateTex2D(
+                    device, Format.R16G16B16A16_Float, $"Fensalir.RestirDenoise.PingPong[{i}]");
+                (prevDepthTex[i], prevDepthSrvs[i], prevDepthUavs[i]) = CreateTex2D(
+                    device, Format.R32_Float, $"Fensalir.RestirDenoise.PrevDepth[{i}]");
+                (prevNormalTex[i], prevNormalSrvs[i], prevNormalUavs[i]) = CreateTex2D(
+                    device, Format.R16G16B16A16_Float, $"Fensalir.RestirDenoise.PrevNormal[{i}]");
+            }
+
+            var paramsStride = (uint)Unsafe.SizeOf<RestirDenoiseParamsGpu>();
+            for (var i = 0; i < frameCount; i++)
+            {
+                var pb = device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(paramsStride),
+                    ResourceStates.GenericRead);
+                pb.Name = $"Fensalir.RestirDenoise.Params[{i}]";
+                paramsBuffers[i] = pb;
+                paramsSrvs[i] = bindless.AllocateSrv(pb, new ShaderResourceViewDescription
+                {
+                    Format = Format.Unknown,
+                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Buffer = new BufferShaderResourceView
+                    {
+                        FirstElement = 0,
+                        NumElements = 1,
+                        StructureByteStride = paramsStride,
+                    },
+                });
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public uint Width { get; }
+    public uint Height { get; }
+
+    public D3D12TrackedResource RawTarget => rawTex!;
+    public BindlessSrv RawSrv => rawSrv;
+    public BindlessUav RawUav => rawUav;
+
+    public void ResetHistory()
+    {
+        hasHistory = false;
+        currIdx = 0;
+    }
+
+    /// <summary>
+    /// Transitions the internal raw irradiance target to <see cref="ResourceStates.UnorderedAccess"/>
+    /// so <see cref="RestirDiPass.Record"/> can write directly into <see cref="RawUav"/>.
+    /// </summary>
+    public void PrepareRawTarget(ID3D12GraphicsCommandList cmd)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+        rawTex!.Transition(cmd, ResourceStates.UnorderedAccess);
+    }
+
+    /// <summary>
+    /// Runs temporal accumulation, 3× À-Trous wavelet passes (step = 1, 2, 4),
+    /// and re-modulated additive composite into <see cref="PbrMeshPass.HdrColorUav"/>.
+    /// Leaves <see cref="PbrMeshPass.HdrColor"/> in <see cref="ResourceStates.UnorderedAccess"/>
+    /// ready for <see cref="VolumetricPass.RecordResolve"/> or <see cref="TaaPass.Record"/>.
+    /// </summary>
+    public void Record(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        float zNear = 0.25f,
+        float zFar = 500.0f,
+        bool demodulateAlbedo = true)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+        ArgumentNullException.ThrowIfNull(pbrPass);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var prevIdx = 1 - currIdx;
+        var p = new RestirDenoiseParamsGpu
+        {
+            DepthSrv = pbrPass.DepthSrv.Index,
+            NormalRoughnessSrv = pbrPass.NormalRoughnessSrv.Index,
+            AlbedoMetallicSrv = pbrPass.AlbedoMetallicSrv.Index,
+            VelocitySrv = pbrPass.VelocitySrv.Index,
+            PrevDepthSrv = prevDepthSrvs[prevIdx].Index,
+            PrevDepthUav = prevDepthUavs[currIdx].Index,
+            PrevNormalSrv = prevNormalSrvs[prevIdx].Index,
+            PrevNormalUav = prevNormalUavs[currIdx].Index,
+            PrevHistorySrv = historySrvs[prevIdx].Index,
+            CurrHistoryUav = historyUavs[currIdx].Index,
+            PrevMomentsSrv = momentsSrvs[prevIdx].Index,
+            CurrMomentsUav = momentsUavs[currIdx].Index,
+            Width = Width,
+            Height = Height,
+            HasHistory = hasHistory ? 1u : 0u,
+            DemodulateEnabled = demodulateAlbedo ? 1u : 0u,
+            ZNear = zNear,
+            ZFar = zFar,
+        };
+
+        var pb = paramsBuffers[frameSlotIndex]!;
+        var pMapped = (byte*)pb.Map<byte>(0);
+        try
+        {
+            *(RestirDenoiseParamsGpu*)pMapped = p;
+        }
+        finally
+        {
+            pb.Unmap(0, null);
+        }
+
+        var paramsSrvIdx = paramsSrvs[frameSlotIndex].Index;
+        var groupsX = (Width + 7u) / 8u;
+        var groupsY = (Height + 7u) / 8u;
+
+        // Ensure G-buffer inputs and raw irradiance are readable by compute.
+        pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        pbrPass.NormalRoughnessTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        pbrPass.AlbedoMetallicTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        pbrPass.VelocityTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        rawTex!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+
+        // Pass 1: TemporalAccumulate (rawTex -> pingPong[0], updates history[currIdx] & moments[currIdx], snapshots depth/normal)
+        historyTex[prevIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        momentsTex[prevIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        prevDepthTex[prevIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        prevNormalTex[prevIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        historyTex[currIdx]!.Transition(cmd, ResourceStates.UnorderedAccess);
+        momentsTex[currIdx]!.Transition(cmd, ResourceStates.UnorderedAccess);
+        prevDepthTex[currIdx]!.Transition(cmd, ResourceStates.UnorderedAccess);
+        prevNormalTex[currIdx]!.Transition(cmd, ResourceStates.UnorderedAccess);
+        pingPongTex[0]!.Transition(cmd, ResourceStates.UnorderedAccess);
+
+        bindless.Bind(cmd);
+        cmd.SetComputeRootSignature(bindless.RootSignature);
+        cmd.SetPipelineState(temporalPso!);
+
+        var rc = new DenoiseRootConstants
+        {
+            ParamsSrv = paramsSrvIdx,
+            SrcSrv = rawSrv.Index,
+            DstUav = pingPongUavs[0].Index,
+            StepSize = 1u,
+        };
+        cmd.SetComputeRoot32BitConstants(0, 4, &rc, 0);
+        cmd.Dispatch(groupsX, groupsY, 1);
+
+        // Pass 2: 3x ATrousFilter (stepSize = 1, 2, 4)
+        // Iter 0: pingPong[0] -> pingPong[1] (step = 1)
+        // Iter 1: pingPong[1] -> pingPong[0] (step = 2)
+        // Iter 2: pingPong[0] -> pingPong[1] (step = 4)
+        cmd.SetPipelineState(aTrousPso!);
+        int src = 0;
+        int dst = 1;
+        for (uint iter = 0; iter < 3; iter++)
+        {
+            uint step = 1u << (int)iter;
+            pingPongTex[src]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            pingPongTex[dst]!.Transition(cmd, ResourceStates.UnorderedAccess);
+
+            rc = new DenoiseRootConstants
+            {
+                ParamsSrv = paramsSrvIdx,
+                SrcSrv = pingPongSrvs[src].Index,
+                DstUav = pingPongUavs[dst].Index,
+                StepSize = step,
+            };
+            cmd.SetComputeRoot32BitConstants(0, 4, &rc, 0);
+            cmd.Dispatch(groupsX, groupsY, 1);
+
+            (src, dst) = (dst, src);
+        }
+
+        // After 3 iterations, final filtered irradiance is in pingPongTex[src] (index 1).
+        pingPongTex[src]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+
+        if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
+        {
+            cmd.ResourceBarrierUnorderedAccessView(pbrPass.HdrColor.Resource);
+        }
+        else
+        {
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.UnorderedAccess);
+        }
+
+        // Pass 3: ReModulateAndComposite (pingPong[1] -> PbrMeshPass.HdrColorUav)
+        cmd.SetPipelineState(compositePso!);
+        rc = new DenoiseRootConstants
+        {
+            ParamsSrv = paramsSrvIdx,
+            SrcSrv = pingPongSrvs[src].Index,
+            DstUav = pbrPass.HdrColorUav.Index,
+            StepSize = 0u,
+        };
+        cmd.SetComputeRoot32BitConstants(0, 4, &rc, 0);
+        cmd.Dispatch(groupsX, groupsY, 1);
+
+        // Restore internal resources to Common.
+        rawTex.Transition(cmd, ResourceStates.Common);
+        historyTex[0]!.Transition(cmd, ResourceStates.Common);
+        historyTex[1]!.Transition(cmd, ResourceStates.Common);
+        momentsTex[0]!.Transition(cmd, ResourceStates.Common);
+        momentsTex[1]!.Transition(cmd, ResourceStates.Common);
+        pingPongTex[0]!.Transition(cmd, ResourceStates.Common);
+        pingPongTex[1]!.Transition(cmd, ResourceStates.Common);
+        prevDepthTex[0]!.Transition(cmd, ResourceStates.Common);
+        prevDepthTex[1]!.Transition(cmd, ResourceStates.Common);
+        prevNormalTex[0]!.Transition(cmd, ResourceStates.Common);
+        prevNormalTex[1]!.Transition(cmd, ResourceStates.Common);
+
+        hasHistory = true;
+        currIdx = prevIdx;
+    }
+
+    private (D3D12TrackedResource Tex, BindlessSrv Srv, BindlessUav Uav) CreateTex2D(
+        ID3D12Device device, Format format, string name)
+    {
+        var res = device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(
+                format, Width, Height, arraySize: 1, mipLevels: 1,
+                sampleCount: 1, sampleQuality: 0, flags: ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+        var tracked = new D3D12TrackedResource(res, ResourceStates.Common, name);
+        var srv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
+        {
+            Format = format,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+        var uav = bindless.AllocateUav(res, null, new UnorderedAccessViewDescription
+        {
+            Format = format,
+            ViewDimension = UnorderedAccessViewDimension.Texture2D,
+            Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
+        });
+        return (tracked, srv, uav);
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+
+        for (var i = 0; i < frameCount; i++)
+        {
+            if (paramsSrvs[i].IsValid) { bindless.Free(paramsSrvs[i]); paramsSrvs[i] = BindlessSrv.Invalid; }
+            paramsBuffers[i]?.Dispose();
+            paramsBuffers[i] = null;
+        }
+
+        if (rawUav.IsValid) { bindless.Free(rawUav); rawUav = BindlessUav.Invalid; }
+        if (rawSrv.IsValid) { bindless.Free(rawSrv); rawSrv = BindlessSrv.Invalid; }
+        rawTex?.Dispose();
+        rawTex = null;
+
+        for (var i = 0; i < 2; i++)
+        {
+            if (historyUavs[i].IsValid) { bindless.Free(historyUavs[i]); historyUavs[i] = BindlessUav.Invalid; }
+            if (historySrvs[i].IsValid) { bindless.Free(historySrvs[i]); historySrvs[i] = BindlessSrv.Invalid; }
+            historyTex[i]?.Dispose();
+            historyTex[i] = null;
+
+            if (momentsUavs[i].IsValid) { bindless.Free(momentsUavs[i]); momentsUavs[i] = BindlessUav.Invalid; }
+            if (momentsSrvs[i].IsValid) { bindless.Free(momentsSrvs[i]); momentsSrvs[i] = BindlessSrv.Invalid; }
+            momentsTex[i]?.Dispose();
+            momentsTex[i] = null;
+
+            if (pingPongUavs[i].IsValid) { bindless.Free(pingPongUavs[i]); pingPongUavs[i] = BindlessUav.Invalid; }
+            if (pingPongSrvs[i].IsValid) { bindless.Free(pingPongSrvs[i]); pingPongSrvs[i] = BindlessSrv.Invalid; }
+            pingPongTex[i]?.Dispose();
+            pingPongTex[i] = null;
+
+            if (prevDepthUavs[i].IsValid) { bindless.Free(prevDepthUavs[i]); prevDepthUavs[i] = BindlessUav.Invalid; }
+            if (prevDepthSrvs[i].IsValid) { bindless.Free(prevDepthSrvs[i]); prevDepthSrvs[i] = BindlessSrv.Invalid; }
+            prevDepthTex[i]?.Dispose();
+            prevDepthTex[i] = null;
+
+            if (prevNormalUavs[i].IsValid) { bindless.Free(prevNormalUavs[i]); prevNormalUavs[i] = BindlessUav.Invalid; }
+            if (prevNormalSrvs[i].IsValid) { bindless.Free(prevNormalSrvs[i]); prevNormalSrvs[i] = BindlessSrv.Invalid; }
+            prevNormalTex[i]?.Dispose();
+            prevNormalTex[i] = null;
+        }
+
+        compositePso?.Dispose();
+        aTrousPso?.Dispose();
+        temporalPso?.Dispose();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DenoiseRootConstants
+    {
+        public uint ParamsSrv;
+        public uint SrcSrv;
+        public uint DstUav;
+        public uint StepSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RestirDenoiseParamsGpu
+    {
+        public uint DepthSrv;
+        public uint NormalRoughnessSrv;
+        public uint AlbedoMetallicSrv;
+        public uint VelocitySrv;
+
+        public uint PrevDepthSrv;
+        public uint PrevDepthUav;
+        public uint PrevNormalSrv;
+        public uint PrevNormalUav;
+
+        public uint PrevHistorySrv;
+        public uint CurrHistoryUav;
+        public uint PrevMomentsSrv;
+        public uint CurrMomentsUav;
+
+        public uint Width;
+        public uint Height;
+        public uint HasHistory;
+        public uint DemodulateEnabled;
+
+        public float ZNear;
+        public float ZFar;
+        public uint Pad0;
+        public uint Pad1;
+    }
+}

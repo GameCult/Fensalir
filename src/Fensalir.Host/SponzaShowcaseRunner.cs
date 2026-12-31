@@ -223,6 +223,9 @@ public static class SponzaShowcaseRunner
                 device, bindless, width, height,
                 sharedBlueNoise: blueNoise,
                 frameCount: frameRing.FrameCount);
+            RestirDenoiserPass restirDenoiser = new(
+                device, bindless, width, height,
+                frameCount: frameRing.FrameCount);
             TaaPass taaPass = new(device, bindless, width, height);
             PostPass postPass = new(device, bindless, width, height);
             ThingOverlayPass? thingPass = thingAvailable
@@ -251,6 +254,7 @@ public static class SponzaShowcaseRunner
                 thingPass = null;
                 postPass.Dispose();
                 taaPass.Dispose();
+                restirDenoiser.Dispose();
                 restirPass.Dispose();
                 volumetricPass.Dispose();
                 contactShadowPass.Dispose();
@@ -271,6 +275,9 @@ public static class SponzaShowcaseRunner
                 restirPass = new RestirDiPass(
                     device, bindless, newW, newH,
                     sharedBlueNoise: blueNoise,
+                    frameCount: frameRing.FrameCount);
+                restirDenoiser = new RestirDenoiserPass(
+                    device, bindless, newW, newH,
                     frameCount: frameRing.FrameCount);
                 taaPass = new TaaPass(device, bindless, newW, newH);
                 postPass = new PostPass(device, bindless, newW, newH);
@@ -424,6 +431,7 @@ public static class SponzaShowcaseRunner
                             if (restirEnabled)
                             {
                                 restirPass.ResetHistory();
+                                restirDenoiser.ResetHistory();
                             }
                             hudDirty = true;
                         }
@@ -522,6 +530,7 @@ public static class SponzaShowcaseRunner
                         atmospherePass.SetPreset(preset.Atmosphere);
                         taaPass.ResetHistory();
                         restirPass.ResetHistory();
+                        restirDenoiser.ResetHistory();
                         hasPrevViewProj = false;
                         prevJitterNdc = Vector2.Zero;
                         hudDirty = true;
@@ -629,7 +638,13 @@ public static class SponzaShowcaseRunner
                         if (restirEnabled)
                         {
                             var vpls = BuildBrazierVpls(freestandingBrazierBases, distantCourtyardBowls, elapsedAnimTime);
-                            restirPass.Record(cmd, slot.Index, camSrv, pbrPass, vpls, frameIndex, zNear: ZNear, zFar: ZFar);
+                            restirDenoiser.PrepareRawTarget(cmd);
+                            restirPass.Record(
+                                cmd, slot.Index, camSrv, pbrPass, vpls, frameIndex,
+                                zNear: ZNear, zFar: ZFar,
+                                outputRadianceUav: restirDenoiser.RawUav,
+                                demodulateAlbedo: true);
+                            restirDenoiser.Record(cmd, slot.Index, pbrPass, zNear: ZNear, zFar: ZFar, demodulateAlbedo: true);
                         }
 
                         if (volEnabled)

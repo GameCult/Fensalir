@@ -84,6 +84,11 @@ struct RestirParamsGpu
     uint HasHistory;
     float ZNear;
     float ZFar;
+
+    uint OutputMode; // 0 = additive to HdrUav, 1 = overwrite raw radiance, 2 = overwrite demodulated irradiance
+    uint PadOut0;
+    uint PadOut1;
+    uint PadOut2;
 };
 
 // ============================================================================
@@ -576,6 +581,11 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     if (p.LightCount == 0u || rawDepth <= 1e-6f || dot(nr.xyz, nr.xyz) < 1e-6f)
     {
+        if (p.OutputMode != 0u)
+        {
+            RWTexture2D<float4> outUav = ResourceDescriptorHeap[gRoot.HdrUav];
+            outUav[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
         currOut[pixelIdx] = EmptyReservoir();
         return;
     }
@@ -738,6 +748,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     // 3. Final screen-space visibility check BEFORE persisting to temporal history
     //    so occluded spatial-borrowed lights never poison subsequent frames.
+    float3 outContrib = float3(0.0f, 0.0f, 0.0f);
+    bool wroteContrib = false;
     if (finalR.W > 0.0f && finalR.LightIdx < p.LightCount)
     {
         RestirLightGpu winLight = lights[finalR.LightIdx];
@@ -755,10 +767,35 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 contrib = EvalBrdfLight(worldPos, N, V, albedo, roughness, metallic, winLight) * finalR.W;
             if (all(isfinite(contrib)))
             {
-                RWTexture2D<float4> hdrUav = ResourceDescriptorHeap[gRoot.HdrUav];
-                float4 prev = hdrUav[px];
-                hdrUav[px] = float4(prev.rgb + contrib, prev.a);
+                outContrib = max(contrib, float3(0.0f, 0.0f, 0.0f));
+                wroteContrib = true;
             }
+        }
+    }
+
+    RWTexture2D<float4> hdrUav = ResourceDescriptorHeap[gRoot.HdrUav];
+    if (p.OutputMode == 0u)
+    {
+        if (wroteContrib)
+        {
+            float4 prev = hdrUav[px];
+            hdrUav[px] = float4(prev.rgb + outContrib, prev.a);
+        }
+    }
+    else if (p.OutputMode == 1u)
+    {
+        hdrUav[px] = wroteContrib ? float4(outContrib, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        if (wroteContrib)
+        {
+            float3 demodFactor = max(lerp(albedo, float3(1.0f, 1.0f, 1.0f), metallic), float3(0.05f, 0.05f, 0.05f));
+            hdrUav[px] = float4(outContrib / demodFactor, 1.0f);
+        }
+        else
+        {
+            hdrUav[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
 

@@ -443,7 +443,16 @@ public readonly record struct VolumetricBrickmapConfig(Vector3 Origin, float Bri
 }
 
 /// <summary>
-/// Per-frame GPU parameter block shared by BrickmapInject, FroxelInject, and VolumetricResolve.
+/// Resolution scale for the unified per-pixel volumetric raymarcher.
+/// </summary>
+public enum VolumetricMarchScale
+{
+    Full = 1,
+    Half = 2,
+}
+
+/// <summary>
+/// Per-frame GPU parameter block shared by BrickmapInject, VolumetricMarch, and VolumetricResolve.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct VolumetricFrameParamsGpu
@@ -465,25 +474,30 @@ public struct VolumetricFrameParamsGpu
     public uint BrickColorUav;
     public uint BrickAllocUav;
 
-    public uint FroxelDimX;
-    public uint FroxelDimY;
-    public uint FroxelDimZ;
+    public uint MarchWidth;
+    public uint MarchHeight;
+    public uint MarchScale;
     public uint WrapSamplerIdx;
 
     public float ZNear;
     public float ZFar;
-    public uint FroxelPrevSrv;
-    public uint FroxelScatterUav;
+    public uint BlueNoiseSrv;
+    public uint MarchResultUav;
 
-    public uint FroxelIntegratedSrv;
+    public uint MarchResultSrv;
+    public uint MarchDepthUav;
+    public uint MarchDepthSrv;
+    public uint DepthSrv;
+
     public uint LightCount;
     public uint ViewportWidth;
     public uint ViewportHeight;
-
     public uint FrameIndex;
-    public uint HasHistory;
+
     public uint ClampSamplerIdx;
     public uint EmitterCount;
+    public uint Pad0;
+    public uint Pad1;
 
     public Vector3 SunDir;
     public float SunIntensity;

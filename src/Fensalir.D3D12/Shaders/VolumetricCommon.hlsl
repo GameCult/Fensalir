@@ -339,25 +339,30 @@ struct VolumetricFrameParams
     uint BrickColorUav;
     uint BrickAllocUav;
 
-    uint FroxelDimX;
-    uint FroxelDimY;
-    uint FroxelDimZ;
+    uint MarchWidth;
+    uint MarchHeight;
+    uint MarchScale;
     uint WrapSamplerIdx;
 
     float ZNear;
     float ZFar;
-    uint FroxelPrevSrv;
-    uint FroxelScatterUav;
+    uint BlueNoiseSrv;
+    uint MarchResultUav;
 
-    uint FroxelIntegratedSrv;
+    uint MarchResultSrv;
+    uint MarchDepthUav;
+    uint MarchDepthSrv;
+    uint DepthSrv;
+
     uint LightCount;
     uint ViewportWidth;
     uint ViewportHeight;
-
     uint FrameIndex;
-    uint HasHistory;
+
     uint ClampSamplerIdx;
     uint EmitterCount;
+    uint Pad0;
+    uint Pad1;
 
     float3 SunDir;
     float SunIntensity;
@@ -365,6 +370,17 @@ struct VolumetricFrameParams
     float3 SunColor;
     float TimeSeconds;
 };
+
+float SampleBlueNoise(uint2 pixel, uint frameIndex, uint srvIdx)
+{
+    if (srvIdx == INVALID_VOL_SRV)
+    {
+        return 0.5f;
+    }
+    Texture2DArray<float> bnTex = ResourceDescriptorHeap[srvIdx];
+    float base = bnTex.Load(int4(pixel & 63u, frameIndex & 15u, 0));
+    return frac(base + 0.61803398875f * float(frameIndex / 16u));
+}
 
 struct MediumSample
 {
@@ -618,6 +634,26 @@ void SampleBrickmapMedium(
         return;
     }
 
+    // Per-pixel curl-turbulence displacement (scrolled upward over time) for crisp billowy wisps.
+    float3 curlP = worldPos * 0.68f - float3(0.0f, params.TimeSeconds * 0.65f, 0.0f);
+    float3 curlVec = float3(
+        Tri3D(curlP + float3(0.0f, 0.0f, 0.0f), 0.35f, params.TimeSeconds * 0.4f) - 0.35f,
+        Tri3D(curlP + float3(11.3f, 5.7f, 2.1f), 0.35f, params.TimeSeconds * 0.4f) - 0.35f,
+        Tri3D(curlP + float3(-7.9f, 13.1f, 8.3f), 0.35f, params.TimeSeconds * 0.4f) - 0.35f);
+    float3 displacedPos = worldPos + curlVec * 0.95f;
+
+    float3 dispRel = (displacedPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+    if (all(dispRel >= 0.0f) && all(dispRel < float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    {
+        uint3 dispCoord = uint3(floor(dispRel));
+        uint dispBrickIdx = indirection.Load(int4(dispCoord, 0));
+        if (dispBrickIdx != INVALID_VOL_SRV && dispBrickIdx < BRICK_MAX_COUNT)
+        {
+            rel = dispRel;
+            brickIdx = dispBrickIdx;
+        }
+    }
+
     float3 brickLocal = frac(rel);
     uint3 atlasOrigin = uint3(
         (brickIdx & 7u) * 8u,
@@ -632,7 +668,16 @@ void SampleBrickmapMedium(
     SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
 
     float4 dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
-    float density = max(dSample.x, 0.0f);
+    float baseDensity = max(dSample.x, 0.0f);
+    if (baseDensity <= 1e-5f)
+    {
+        return;
+    }
+
+    // High-frequency wispy erosion at pixel resolution so edges shred into sharp tendrils.
+    float wispDetail = Tri3D(displacedPos * 1.45f - float3(0.0f, params.TimeSeconds * 0.8f, 0.0f), 0.25f, params.TimeSeconds * 0.35f);
+    float wispMask = smoothstep(0.18f, 0.62f, wispDetail + baseDensity * 0.26f);
+    float density = baseDensity * lerp(0.28f, 1.38f, wispMask);
     if (density <= 1e-5f)
     {
         return;
@@ -647,10 +692,19 @@ void SampleBrickmapMedium(
     float emissiveBoost = max(dSample.w, 0.0f);
 
     sigmaT = float3(density, density, density);
-    sigmaS = albedo * (density * omega0);
     if (emissiveBoost > 0.0f && tempK > 650.0f)
     {
-        emission = BlackbodyRgb(tempK) * emissiveBoost * density;
+        // Hot incandescent core inside fireballs/plumes, cooler glowing smoky rim.
+        float coreTemp = tempK * lerp(0.76f, 1.24f, saturate(baseDensity * 0.45f));
+        float soot = 1.0f / (1.0f + 1.15f * density);
+        sigmaS = albedo * (density * omega0 * soot);
+        emission = BlackbodyRgb(coreTemp) * emissiveBoost * density * lerp(0.75f, 1.55f, saturate(baseDensity * 0.5f));
+    }
+    else
+    {
+        // Soot-contour self-darkening on dense smoke/dust for crisp billowing volume.
+        float soot = 1.0f / (1.0f + 3.5f * density);
+        sigmaS = albedo * (density * omega0 * (0.42f + 0.58f * soot));
     }
 }
 

@@ -66,11 +66,12 @@ public sealed class Cut6UnifiedVolumetricsTests
 
             CopyTex2D(cmd, pbrPass.HdrColor, hdrSkyOnly, hdrFootprint);
 
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
-                cmd, slot.Index, camSrv, atmospherePass,
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                 HeightFogParamsGpu.None, CloudParamsGpu.None, [],
                 sunDir, sunIntensity: 18f, frameIndex: 0u);
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, atmospherePass);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             CopyTex2D(cmd, pbrPass.HdrColor, hdrZeroVol, hdrFootprint);
 
@@ -80,7 +81,6 @@ public sealed class Cut6UnifiedVolumetricsTests
         }
 
         // 2. Sparse brickmap emitter test: Fireball (left), Smoke plume (right), Dust cloud (top-right).
-        volumetricPass.ResetHistory();
         var emitters = new[]
         {
             VolumetricEmitterGpu.CreateFireball(new Vector3(-4.0f, 3.0f, 2.0f), radius: 2.2f, tempK: 2600f, density: 2.0f, emissiveBoost: 6.0f),
@@ -98,11 +98,12 @@ public sealed class Cut6UnifiedVolumetricsTests
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
             cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.35f, 0.45f, 0.58f, 1f));
 
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
-                cmd, slot.Index, camSrv, atmospherePass,
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                 HeightFogParamsGpu.None, CloudParamsGpu.None, emitters,
                 sunDir, sunIntensity: 18f, frameIndex: 1u, timeSeconds: 0.5f);
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, atmospherePass);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             CopyTex2D(cmd, pbrPass.HdrColor, hdrEmitters, hdrFootprint);
 
@@ -146,13 +147,44 @@ public sealed class Cut6UnifiedVolumetricsTests
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
             cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.35f, 0.45f, 0.58f, 1f));
 
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
-                cmd, slot.Index, camSrv, atmospherePass,
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                 HeightFogParamsGpu.FromValleyFog(density: 0.015f, maxDistance: 150f),
                 CloudParamsGpu.None, emitters,
                 sunDir, sunIntensity: 18f, frameIndex: 2u, timeSeconds: 0.52f);
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, atmospherePass);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
             CopyTex2D(cmd, pbrPass.HdrColor, hdrMoved, hdrFootprint);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // 4. Full vs Half march-scale agreement check (shared BlueNoiseResource, 0 GBV errors).
+        using var fullVolPass = new VolumetricPass(
+            device, bindless, w, h,
+            marchScale: VolumetricMarchScale.Full,
+            sharedBlueNoise: volumetricPass.BlueNoise,
+            frameCount: frameRing.FrameCount);
+        using var hdrFull = CreateReadback(device.Device, hdrSize);
+        {
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0.35f, 0.45f, 0.58f, 1f));
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            fullVolPass.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                HeightFogParamsGpu.None, CloudParamsGpu.None, emitters,
+                sunDir, sunIntensity: 18f, frameIndex: 1u, timeSeconds: 0.5f);
+            fullVolPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+            CopyTex2D(cmd, pbrPass.HdrColor, hdrFull, hdrFootprint);
 
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
@@ -166,6 +198,7 @@ public sealed class Cut6UnifiedVolumetricsTests
 
         // Read back moved-camera HDR frame (asserts finite, non-NaN).
         _ = ReadRgba16f(hdrMoved, hdrFootprint, w, h);
+        var fullPx = ReadRgba16f(hdrFull, hdrFootprint, w, h);
 
         // Verify clear-sky zero double-counting.
         var skyOnlyPx = ReadRgba16f(hdrSkyOnly, hdrFootprint, w, h);
@@ -243,6 +276,22 @@ public sealed class Cut6UnifiedVolumetricsTests
         Assert.True(
             smokeLuma < emptyLuma * 0.85f,
             $"Expected smoke Beer-Lambert attenuation (smokeLuma={smokeLuma:F3} < 0.85 * emptyLuma={emptyLuma:F3})");
+
+        // Verify Half and Full march scales agree on mean scene luminance.
+        double halfMeanLuma = 0.0;
+        double fullMeanLuma = 0.0;
+        for (var i = 0; i < emPx.Length; i++)
+        {
+            halfMeanLuma += Luma(emPx[i]);
+            fullMeanLuma += Luma(fullPx[i]);
+        }
+        halfMeanLuma /= emPx.Length;
+        fullMeanLuma /= fullPx.Length;
+        Assert.True(halfMeanLuma > 0.1 && fullMeanLuma > 0.1);
+        var relScaleDiff = Math.Abs(halfMeanLuma - fullMeanLuma) / Math.Max(fullMeanLuma, 1e-4);
+        Assert.True(
+            relScaleDiff < 0.15,
+            $"Expected Half ({halfMeanLuma:F4}) and Full ({fullMeanLuma:F4}) mean luminance within 15%, got {relScaleDiff:P2}");
     }
 
     [Fact]
@@ -259,8 +308,8 @@ public sealed class Cut6UnifiedVolumetricsTests
         var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
         var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
 
-        var sponzaOutPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut6", "sponza_c6.png");
-        var outdoorOutPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut6", "volumetrics_c6.png");
+        var sponzaOutPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut6c", "sponza_c6c.png");
+        var outdoorOutPath = Path.Combine(repoRoot, "artifacts", "fensalir-cut6c", "volumetrics_c6c.png");
 
         // Proof 1: Sponza with all media active vs baseline (fog/clouds/emitters off)
         var (sponzaMeanLuma, sponzaVolOffMeanDiff) = RenderSponzaProof(fontPath, irrPath, pmremPath, sponzaOutPath);
@@ -301,7 +350,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut6", fontPath, frameCount: frameRing.FrameCount);
         using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, SponzaGltfPath);
 
-        ConfigureHud(thingPass, "fensalir.cut6", "FENSALIR v2 // SPONZA CUT 6b", "HEIGHT FOG | PSSM GODRAYS | NUBIS CLOUDS | BRICKMAP");
+        ConfigureHud(thingPass, "fensalir.cut6", "SPONZA CUT 6c // PER-PIXEL HALF-RES", "BLUE-NOISE MARCH | BILATERAL UPSAMPLE | CURL WISPS");
 
         var camPos = new Vector3(-7.2f, 2.2f, -0.4f);
         var target = new Vector3(7.0f, 3.6f, 0.2f);
@@ -376,8 +425,7 @@ public sealed class Cut6UnifiedVolumetricsTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // Pass B: 8 Halton-jittered frames with FULL Cut 4+5+6 pipeline.
-        volumetricPass.ResetHistory();
+        // Pass B: 8 Halton-jittered frames with FULL Cut 4+5+6c pipeline.
         taaPass.ResetHistory();
         for (uint frameIndex = 0; frameIndex < 8; frameIndex++)
         {
@@ -408,7 +456,7 @@ public sealed class Cut6UnifiedVolumetricsTests
                 lightClusterPass.RecordCompute(computeCmd, slot.Index, pbrPass.DepthSrv, view, invProjJittered, lights);
                 atmospherePass.RecordComputeIfDirty(computeCmd, slot.Index);
                 volumetricPass.RecordAsyncCompute(
-                    computeCmd, slot.Index, camSrv, atmospherePass,
+                    computeCmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                     heightFog, clouds, emitters,
                     sunDir, sunIntensity: 18f, sunColor: sunColor,
                     shadowDataSrv: shadowSrv,
@@ -437,7 +485,7 @@ public sealed class Cut6UnifiedVolumetricsTests
                 jitterNdc: jitterNdc,
                 prevJitterNdc: prevJitterNdc);
             skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.45f, sunColor);
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, atmospherePass);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             if (frameIndex == 7)
             {
@@ -507,7 +555,7 @@ public sealed class Cut6UnifiedVolumetricsTests
         using var postPass = new PostPass(device, bindless, ProofWidth, ProofHeight);
         using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut6.outdoor", fontPath, frameCount: frameRing.FrameCount);
 
-        ConfigureHud(thingPass, "fensalir.cut6.outdoor", "FENSALIR v2 // SUNSET CUT 6b", "HILLAIRE SKY | NUBIS CLOUDS | BASIN FOG | BRICKMAP PLUMES");
+        ConfigureHud(thingPass, "fensalir.cut6.outdoor", "SUNSET CUT 6c // PER-PIXEL WISPS", "HILLAIRE SKY | NUBIS CLOUDS | BASIN FOG | CURL PLUMES");
 
         var camPos = new Vector3(0f, 3.2f, 22f);
         var target = new Vector3(4.0f, 7.2f, -20.0f);
@@ -549,12 +597,21 @@ public sealed class Cut6UnifiedVolumetricsTests
             var viewProjJittered = view * projJittered;
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjJittered, viewProjUnjittered, viewProjUnjittered, camPos, jitterNdc, prevJitterNdc);
 
+            using (var cmdPre = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+            {
+                pbrPass.DepthTarget.Transition(cmdPre, ResourceStates.DepthWrite);
+                cmdPre.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+                pbrPass.DepthTarget.Transition(cmdPre, ResourceStates.NonPixelShaderResource);
+                cmdPre.Close();
+                device.DirectQueue.ExecuteCommandList(cmdPre);
+            }
+
             var directDone = asyncCompute.SignalFromDirectQueue();
             var computeToken = asyncCompute.SubmitAfterDirect(slot, bindless, directDone, computeCmd =>
             {
                 atmospherePass.RecordComputeIfDirty(computeCmd, slot.Index);
                 volumetricPass.RecordAsyncCompute(
-                    computeCmd, slot.Index, camSrv, atmospherePass,
+                    computeCmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                     heightFog, clouds, emitters,
                     sunDir, sunIntensity: 20f, sunColor: sunColor,
                     frameIndex: frameIndex,
@@ -563,15 +620,13 @@ public sealed class Cut6UnifiedVolumetricsTests
             asyncCompute.WaitOnDirectQueue(computeToken);
 
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             pbrPass.VelocityTarget.Transition(cmd, ResourceStates.RenderTarget);
-            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
             cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
             cmd.ClearRenderTargetView(pbrPass.VelocityRtv, new Color4(0f, 0f, 0f, 0f));
 
             skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 20f, 1.45f, sunColor);
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, atmospherePass);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             if (frameIndex == 7)
             {

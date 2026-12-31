@@ -8,18 +8,18 @@ using Vortice.DXGI;
 namespace Fensalir.D3D12;
 
 /// <summary>
-/// Single SM 6.6 bindless unified volumetric marcher integrating:
+/// Single SM 6.6 bindless unified per-pixel volumetric raymarcher (Cut 6c — replaces froxels).
+/// Integrates:
 /// 1. Analytic height fog / Aetheria nebula (<see cref="HeightFogParamsGpu"/>)
-/// 2. Sparse 32x16x32 brickmap emitters with 6^3 interior + 1-voxel apron in a 64^3 atlas
+/// 2. Sparse 32x16x32 brickmap emitters with 6^3 interior + 1-voxel apron in a 64^3 atlas and per-pixel curl wisps
 /// 3. Nubis spherical-shell clouds + cirrus (128^3 shape + 32^3 detail + 256^2 weather map)
 /// 4. Hillaire 2020 aerial perspective (reading <see cref="AtmospherePass"/> LUTs) with zero clear-sky double-counting.
-/// All cross-queue resources are created in and always restored to <see cref="ResourceStates.Common"/>.
+/// Supports <see cref="VolumetricMarchScale.Full"/> and <see cref="VolumetricMarchScale.Half"/> (default) with
+/// 3x3 depth-aware bilateral upsampling. All cross-queue resources are created in and always restored to
+/// <see cref="ResourceStates.Common"/>.
 /// </summary>
 public sealed unsafe class VolumetricPass : IDisposable
 {
-    public const uint FroxelDimX = 160;
-    public const uint FroxelDimY = 90;
-    public const uint FroxelDimZ = 64;
     public const float DefaultZNear = 0.25f;
     public const float DefaultZFar = 500.0f;
 
@@ -30,13 +30,14 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly BindlessHeap bindless;
     private readonly int frameCount;
     private readonly int maxEmitters;
+    private readonly BlueNoiseResource? ownedBlueNoise;
+    private readonly BlueNoiseResource blueNoise;
 
     private readonly ID3D12PipelineState? cloudNoisePso;
     private readonly ID3D12PipelineState? weatherMapPso;
     private readonly ID3D12PipelineState? clearIndirectionPso;
     private readonly ID3D12PipelineState? injectEmittersPso;
-    private readonly ID3D12PipelineState? froxelInjectPso;
-    private readonly ID3D12PipelineState? froxelIntegratePso;
+    private readonly ID3D12PipelineState? marchPso;
     private readonly ID3D12PipelineState? resolvePso;
 
     private BindlessSampler clampSampler = BindlessSampler.Invalid;
@@ -72,14 +73,14 @@ public sealed unsafe class VolumetricPass : IDisposable
     private BindlessUav brickAllocUav = BindlessUav.Invalid;
     private readonly ID3D12Resource? zeroCounterUpload;
 
-    // Froxel grid ping-pong + integrated volume
-    private readonly D3D12TrackedResource?[] froxelScatter = new D3D12TrackedResource?[2];
-    private readonly BindlessSrv[] froxelScatterSrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
-    private readonly BindlessUav[] froxelScatterUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+    // Lightweight screen-proportional per-pixel raymarch output + linear viewZ depth
+    private D3D12TrackedResource? marchResultTex;
+    private BindlessSrv marchResultSrv = BindlessSrv.Invalid;
+    private BindlessUav marchResultUav = BindlessUav.Invalid;
 
-    private D3D12TrackedResource? froxelIntegrated;
-    private BindlessSrv froxelIntegratedSrv = BindlessSrv.Invalid;
-    private BindlessUav froxelIntegratedUav = BindlessUav.Invalid;
+    private D3D12TrackedResource? marchDepthTex;
+    private BindlessSrv marchDepthSrv = BindlessSrv.Invalid;
+    private BindlessUav marchDepthUav = BindlessUav.Invalid;
 
     // Per-frame upload buffers
     private readonly ID3D12Resource?[] paramsBuffers;
@@ -88,8 +89,6 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly BindlessSrv[] emitterSrvs;
 
     private bool cloudNoiseBaked;
-    private bool hasHistory;
-    private int activeScatterIndex;
     private bool disposed;
 
     public VolumetricPass(
@@ -97,6 +96,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         BindlessHeap bindless,
         uint viewportWidth,
         uint viewportHeight,
+        VolumetricMarchScale marchScale = VolumetricMarchScale.Half,
+        BlueNoiseResource? sharedBlueNoise = null,
         int maxEmitters = 128,
         int frameCount = FrameRing.DefaultFrameCount)
     {
@@ -107,6 +108,11 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         ViewportWidth = Math.Max(1u, viewportWidth);
         ViewportHeight = Math.Max(1u, viewportHeight);
+        MarchScale = marchScale;
+        var div = (uint)marchScale;
+        MarchWidth = (ViewportWidth + div - 1u) / div;
+        MarchHeight = (ViewportHeight + div - 1u) / div;
+
         this.maxEmitters = maxEmitters;
         this.frameCount = frameCount;
 
@@ -120,6 +126,17 @@ public sealed unsafe class VolumetricPass : IDisposable
         try
         {
             var device = fensalirDevice.Device;
+
+            if (sharedBlueNoise is not null)
+            {
+                blueNoise = sharedBlueNoise;
+            }
+            else
+            {
+                ownedBlueNoise = new BlueNoiseResource(fensalirDevice, bindless);
+                blueNoise = ownedBlueNoise;
+            }
+
             var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
             var compiler = new DxcShaderCompiler();
 
@@ -127,8 +144,7 @@ public sealed unsafe class VolumetricPass : IDisposable
             weatherMapPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "CloudWeatherMap.cs.hlsl"), "main", "Fensalir.CloudWeatherPso");
             clearIndirectionPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "ClearIndirection", "Fensalir.BrickClearPso");
             injectEmittersPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "InjectEmitters", "Fensalir.BrickInjectPso");
-            froxelInjectPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricFroxelInject.cs.hlsl"), "main", "Fensalir.FroxelInjectPso");
-            froxelIntegratePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricFroxelIntegrate.cs.hlsl"), "main", "Fensalir.FroxelIntegratePso");
+            marchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricMarch.cs.hlsl"), "main", "Fensalir.VolumetricMarchPso");
             resolvePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricResolve.cs.hlsl"), "main", "Fensalir.VolumetricResolvePso");
 
             clampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
@@ -199,14 +215,11 @@ public sealed unsafe class VolumetricPass : IDisposable
             *(uint*)zeroMapped = 0u;
             zeroCounterUpload.Unmap(0);
 
-            // Froxel scatter ping-pong + integrated volume (Common)
-            for (var i = 0; i < 2; i++)
-            {
-                (froxelScatter[i], froxelScatterSrvs[i], froxelScatterUavs[i]) = CreateTex3D(
-                    device, Format.R16G16B16A16_Float, FroxelDimX, FroxelDimY, FroxelDimZ, $"Fensalir.FroxelScatter[{i}]");
-            }
-            (froxelIntegrated, froxelIntegratedSrv, froxelIntegratedUav) = CreateTex3D(
-                device, Format.R16G16B16A16_Float, FroxelDimX, FroxelDimY, FroxelDimZ, "Fensalir.FroxelIntegrated");
+            // Screen-proportional per-pixel raymarch output + linear viewZ depth (Common)
+            (marchResultTex, marchResultSrv, marchResultUav) = CreateTex2D(
+                device, Format.R16G16B16A16_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricMarchResult");
+            (marchDepthTex, marchDepthSrv, marchDepthUav) = CreateTex2D(
+                device, Format.R32_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricMarchDepth");
 
             // Per-frame upload buffers
             var paramsStride = (ulong)Unsafe.SizeOf<VolumetricFrameParamsGpu>();
@@ -261,17 +274,19 @@ public sealed unsafe class VolumetricPass : IDisposable
 
     public uint ViewportWidth { get; }
     public uint ViewportHeight { get; }
+    public uint MarchWidth { get; }
+    public uint MarchHeight { get; }
+    public VolumetricMarchScale MarchScale { get; }
+    public BlueNoiseResource BlueNoise => blueNoise;
     public D3D12TrackedResource IndirectionGrid => indirectionGrid!;
     public D3D12TrackedResource BrickAllocCounter => brickAllocCounter!;
     public BindlessSrv ShapeNoiseSrv => shapeNoiseSrv;
     public BindlessSrv DetailNoiseSrv => detailNoiseSrv;
     public BindlessSrv WeatherMapSrv => weatherMapSrv;
 
-    public void ResetHistory() => hasHistory = false;
-
     /// <summary>
     /// Runs cloud noise bake (once), weather map update, sparse brickmap clear + emitter injection,
-    /// froxel injection (local media only), and froxel integration.
+    /// and the unified per-pixel volumetric raymarcher (<c>VolumetricMarch.cs.hlsl</c>).
     /// Can run on either <see cref="AsyncComputeQueue"/> or Direct queue.
     /// Restores all cross-queue resources to <see cref="ResourceStates.Common"/>.
     /// </summary>
@@ -279,6 +294,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
         BindlessSrv frameCameraSrv,
+        BindlessSrv depthSrv,
         AtmospherePass atmospherePass,
         HeightFogParamsGpu heightFog,
         CloudParamsGpu clouds,
@@ -299,12 +315,6 @@ public sealed unsafe class VolumetricPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
         var cfg = brickmapConfig ?? VolumetricBrickmapConfig.Default;
-        var prevScatterIdx = activeScatterIndex;
-        var currScatterIdx = 1 - prevScatterIdx;
-        activeScatterIndex = currScatterIdx;
-        var effectiveHasHistory = hasHistory ? 1u : 0u;
-        hasHistory = true;
-
         var emitterCount = Math.Min(emitters.Length, maxEmitters);
 
         // Wire internal noise/weather SRVs into cloud params
@@ -327,20 +337,22 @@ public sealed unsafe class VolumetricPass : IDisposable
             BrickDensityUav = brickDensityUav.Index,
             BrickColorUav = brickColorUav.Index,
             BrickAllocUav = brickAllocUav.Index,
-            FroxelDimX = FroxelDimX,
-            FroxelDimY = FroxelDimY,
-            FroxelDimZ = FroxelDimZ,
+            MarchWidth = MarchWidth,
+            MarchHeight = MarchHeight,
+            MarchScale = (uint)MarchScale,
             WrapSamplerIdx = wrapSampler.Index,
             ZNear = DefaultZNear,
             ZFar = DefaultZFar,
-            FroxelPrevSrv = froxelScatterSrvs[prevScatterIdx].Index,
-            FroxelScatterUav = froxelScatterUavs[currScatterIdx].Index,
-            FroxelIntegratedSrv = froxelIntegratedSrv.Index,
+            BlueNoiseSrv = blueNoise.SrvIndex,
+            MarchResultUav = marchResultUav.Index,
+            MarchResultSrv = marchResultSrv.Index,
+            MarchDepthUav = marchDepthUav.Index,
+            MarchDepthSrv = marchDepthSrv.Index,
+            DepthSrv = depthSrv.Index,
             LightCount = lightCount,
             ViewportWidth = ViewportWidth,
             ViewportHeight = ViewportHeight,
             FrameIndex = frameIndex,
-            HasHistory = effectiveHasHistory,
             ClampSamplerIdx = clampSampler.Index,
             EmitterCount = (uint)emitterCount,
             SunDir = Vector3.Normalize(sunDir),
@@ -442,49 +454,36 @@ public sealed unsafe class VolumetricPass : IDisposable
         }
         indirectionGrid.Transition(commandList, ResourceStates.NonPixelShaderResource);
 
-        // 4. Froxel inject (local media only: brickmap + height fog + PSSM + punctual lights)
-        var prevScatter = froxelScatter[prevScatterIdx]!;
-        var currScatter = froxelScatter[currScatterIdx]!;
-        if (effectiveHasHistory != 0u)
-        {
-            prevScatter.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        }
-        currScatter.Transition(commandList, ResourceStates.UnorderedAccess);
+        // 4. Unified per-pixel raymarch (Full or Half resolution)
+        shapeNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        detailNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        weatherMapTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        atmospherePass.MultiScatteringTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchResultTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+        marchDepthTex!.Transition(commandList, ResourceStates.UnorderedAccess);
 
-        commandList.SetPipelineState(froxelInjectPso!);
-        var rcInject = new FourUints
+        commandList.SetPipelineState(marchPso!);
+        var rcMarch = new FourUints
         {
             A = paramsSrvIdx,
             B = frameCameraSrv.Index,
             C = shadowDataSrv?.Index ?? BindlessSrv.Invalid.Index,
             D = lightBufferSrv?.Index ?? BindlessSrv.Invalid.Index,
         };
-        commandList.SetComputeRoot32BitConstants(0, 4, &rcInject, 0);
-        commandList.Dispatch((FroxelDimX + 7u) / 8u, (FroxelDimY + 7u) / 8u, FroxelDimZ);
-
-        // 5. Froxel integrate front-to-back
-        currScatter.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        froxelIntegrated!.Transition(commandList, ResourceStates.UnorderedAccess);
-        commandList.SetPipelineState(froxelIntegratePso!);
-        var rcInt = new IntegrateRootConstants
-        {
-            FroxelScatterSrv = froxelScatterSrvs[currScatterIdx].Index,
-            FroxelIntegratedUav = froxelIntegratedUav.Index,
-            DimXY = (FroxelDimX & 0xFFFFu) | ((FroxelDimY & 0xFFFFu) << 16),
-            DimZ = FroxelDimZ,
-            ZNear = DefaultZNear,
-            ZFar = DefaultZFar,
-        };
-        commandList.SetComputeRoot32BitConstants(0, 6, &rcInt, 0);
-        commandList.Dispatch((FroxelDimX + 7u) / 8u, (FroxelDimY + 7u) / 8u, 1);
+        commandList.SetComputeRoot32BitConstants(0, 4, &rcMarch, 0);
+        commandList.Dispatch((MarchWidth + 7u) / 8u, (MarchHeight + 7u) / 8u, 1);
 
         // Restore all cross-queue resources to Common.
-        froxelIntegrated.Transition(commandList, ResourceStates.Common);
-        currScatter.Transition(commandList, ResourceStates.Common);
-        if (effectiveHasHistory != 0u)
-        {
-            prevScatter.Transition(commandList, ResourceStates.Common);
-        }
+        marchDepthTex.Transition(commandList, ResourceStates.Common);
+        marchResultTex.Transition(commandList, ResourceStates.Common);
+        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.Common);
+        atmospherePass.MultiScatteringTex.Transition(commandList, ResourceStates.Common);
+        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.Common);
+        weatherMapTex.Transition(commandList, ResourceStates.Common);
+        detailNoiseTex.Transition(commandList, ResourceStates.Common);
+        shapeNoiseTex.Transition(commandList, ResourceStates.Common);
         if (emitterCount > 0)
         {
             brickDensityAtlas!.Transition(commandList, ResourceStates.Common);
@@ -495,7 +494,8 @@ public sealed unsafe class VolumetricPass : IDisposable
     }
 
     /// <summary>
-    /// Full-res volumetric resolve writing <see cref="PbrMeshPass.HdrColor"/> in-place.
+    /// Full-res composite (1-tap in <see cref="VolumetricMarchScale.Full"/>, 3x3 depth-aware bilateral upsample in
+    /// <see cref="VolumetricMarchScale.Half"/>) writing <see cref="PbrMeshPass.HdrColor"/> in-place.
     /// Leaves <see cref="PbrMeshPass.HdrColor"/> in <see cref="ResourceStates.NonPixelShaderResource"/>
     /// ready for <see cref="TaaPass.Record"/>, and restores all cross-queue resources to <see cref="ResourceStates.Common"/>.
     /// </summary>
@@ -503,23 +503,15 @@ public sealed unsafe class VolumetricPass : IDisposable
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
         BindlessSrv frameCameraSrv,
-        PbrMeshPass pbrPass,
-        AtmospherePass atmospherePass)
+        PbrMeshPass pbrPass)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
-        ArgumentNullException.ThrowIfNull(atmospherePass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        froxelIntegrated!.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        shapeNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        detailNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        weatherMapTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        atmospherePass.MultiScatteringTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
-
+        marchResultTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchDepthTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
         pbrPass.HdrColor.Transition(commandList, ResourceStates.UnorderedAccess);
 
@@ -539,13 +531,8 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         // Leave HdrColor ready for TaaPass and restore all cross-queue resources to Common.
         pbrPass.HdrColor.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.Common);
-        atmospherePass.MultiScatteringTex.Transition(commandList, ResourceStates.Common);
-        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.Common);
-        weatherMapTex.Transition(commandList, ResourceStates.Common);
-        detailNoiseTex.Transition(commandList, ResourceStates.Common);
-        shapeNoiseTex.Transition(commandList, ResourceStates.Common);
-        froxelIntegrated.Transition(commandList, ResourceStates.Common);
+        marchDepthTex.Transition(commandList, ResourceStates.Common);
+        marchResultTex.Transition(commandList, ResourceStates.Common);
     }
 
     private ID3D12PipelineState CreateComputePso(
@@ -641,18 +628,15 @@ public sealed unsafe class VolumetricPass : IDisposable
             paramsBuffers[i] = null;
         }
 
-        if (froxelIntegratedUav.IsValid) { bindless.Free(froxelIntegratedUav); froxelIntegratedUav = BindlessUav.Invalid; }
-        if (froxelIntegratedSrv.IsValid) { bindless.Free(froxelIntegratedSrv); froxelIntegratedSrv = BindlessSrv.Invalid; }
-        froxelIntegrated?.Dispose();
-        froxelIntegrated = null;
+        if (marchDepthUav.IsValid) { bindless.Free(marchDepthUav); marchDepthUav = BindlessUav.Invalid; }
+        if (marchDepthSrv.IsValid) { bindless.Free(marchDepthSrv); marchDepthSrv = BindlessSrv.Invalid; }
+        marchDepthTex?.Dispose();
+        marchDepthTex = null;
 
-        for (var i = 0; i < 2; i++)
-        {
-            if (froxelScatterUavs[i].IsValid) { bindless.Free(froxelScatterUavs[i]); froxelScatterUavs[i] = BindlessUav.Invalid; }
-            if (froxelScatterSrvs[i].IsValid) { bindless.Free(froxelScatterSrvs[i]); froxelScatterSrvs[i] = BindlessSrv.Invalid; }
-            froxelScatter[i]?.Dispose();
-            froxelScatter[i] = null;
-        }
+        if (marchResultUav.IsValid) { bindless.Free(marchResultUav); marchResultUav = BindlessUav.Invalid; }
+        if (marchResultSrv.IsValid) { bindless.Free(marchResultSrv); marchResultSrv = BindlessSrv.Invalid; }
+        marchResultTex?.Dispose();
+        marchResultTex = null;
 
         zeroCounterUpload?.Dispose();
         if (brickAllocUav.IsValid) { bindless.Free(brickAllocUav); brickAllocUav = BindlessUav.Invalid; }
@@ -693,12 +677,13 @@ public sealed unsafe class VolumetricPass : IDisposable
         if (clampSampler.IsValid) { bindless.Free(clampSampler); clampSampler = BindlessSampler.Invalid; }
 
         resolvePso?.Dispose();
-        froxelIntegratePso?.Dispose();
-        froxelInjectPso?.Dispose();
+        marchPso?.Dispose();
         injectEmittersPso?.Dispose();
         clearIndirectionPso?.Dispose();
         weatherMapPso?.Dispose();
         cloudNoisePso?.Dispose();
+
+        ownedBlueNoise?.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -715,16 +700,5 @@ public sealed unsafe class VolumetricPass : IDisposable
         public uint B;
         public uint C;
         public uint D;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IntegrateRootConstants
-    {
-        public uint FroxelScatterSrv;
-        public uint FroxelIntegratedUav;
-        public uint DimXY;
-        public uint DimZ;
-        public float ZNear;
-        public float ZFar;
     }
 }

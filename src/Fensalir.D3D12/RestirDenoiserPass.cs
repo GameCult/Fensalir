@@ -11,8 +11,8 @@ namespace Fensalir.D3D12;
 /// Smooths 1-spp visibility noise in demodulated direct irradiance space while preserving
 /// sharp contact/pillar shadow edges, depth silhouettes, and full-frequency albedo detail.
 /// Three compute dispatches:
-/// 1. <c>TemporalAccumulate</c>: reprojected temporal blend + moments/variance tracking + history snapshot.
-/// 2. <c>ATrousFilter</c>: 3× 5×5 B3-spline wavelet passes (step = 1, 2, 4) with normal/depth/luminance-variance edge stopping.
+/// 1. <c>TemporalAccumulate</c>: 2×2 bilateral bilinear reprojection + 3×3 neighborhood clamping + moments/variance tracking + history snapshot.
+/// 2. <c>ATrousFilter</c>: 4× 5×5 B3-spline wavelet passes (step = 1, 2, 4, 8) with plane-distance/normal/luminance-variance edge stopping and 1st-pass history feedback.
 /// 3. <c>ReModulateAndComposite</c>: re-multiplies by <c>max(lerp(albedo, 1, metallic), 0.05)</c> and adds into <see cref="PbrMeshPass.HdrColorUav"/>.
 /// </summary>
 public sealed unsafe class RestirDenoiserPass : IDisposable
@@ -179,7 +179,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
     }
 
     /// <summary>
-    /// Runs temporal accumulation, 3× À-Trous wavelet passes (step = 1, 2, 4),
+    /// Runs temporal accumulation, 4× À-Trous wavelet passes (step = 1, 2, 4, 8) with 1st-pass history feedback,
     /// and re-modulated additive composite into <see cref="PbrMeshPass.HdrColorUav"/>.
     /// Leaves <see cref="PbrMeshPass.HdrColor"/> in <see cref="ResourceStates.UnorderedAccess"/>
     /// ready for <see cref="VolumetricPass.RecordResolve"/> or <see cref="TaaPass.Record"/>.
@@ -190,13 +190,15 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         PbrMeshPass pbrPass,
         float zNear = 0.25f,
         float zFar = 500.0f,
-        bool demodulateAlbedo = true)
+        bool demodulateAlbedo = true,
+        BindlessSrv? frameCameraSrv = null)
     {
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
+        var resolvedCamSrv = frameCameraSrv ?? pbrPass.GetFrameCameraSrv(frameSlotIndex);
         var prevIdx = 1 - currIdx;
         var p = new RestirDenoiseParamsGpu
         {
@@ -218,6 +220,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             DemodulateEnabled = demodulateAlbedo ? 1u : 0u,
             ZNear = zNear,
             ZFar = zFar,
+            FrameCameraSrv = resolvedCamSrv.IsValid ? resolvedCamSrv.Index : uint.MaxValue,
         };
 
         var pb = paramsBuffers[frameSlotIndex]!;
@@ -267,14 +270,16 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         cmd.SetComputeRoot32BitConstants(0, 4, &rc, 0);
         cmd.Dispatch(groupsX, groupsY, 1);
 
-        // Pass 2: 3x ATrousFilter (stepSize = 1, 2, 4)
-        // Iter 0: pingPong[0] -> pingPong[1] (step = 1)
+        // Pass 2: 4x ATrousFilter (stepSize = 1, 2, 4, 8)
+        // Iter 0: pingPong[0] -> pingPong[1] (step = 1, also feeds back into historyTex[currIdx])
         // Iter 1: pingPong[1] -> pingPong[0] (step = 2)
         // Iter 2: pingPong[0] -> pingPong[1] (step = 4)
+        // Iter 3: pingPong[1] -> pingPong[0] (step = 8)
+        cmd.ResourceBarrierUnorderedAccessView(historyTex[currIdx]!.Resource);
         cmd.SetPipelineState(aTrousPso!);
         int src = 0;
         int dst = 1;
-        for (uint iter = 0; iter < 3; iter++)
+        for (uint iter = 0; iter < 4; iter++)
         {
             uint step = 1u << (int)iter;
             pingPongTex[src]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
@@ -293,7 +298,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             (src, dst) = (dst, src);
         }
 
-        // After 3 iterations, final filtered irradiance is in pingPongTex[src] (index 1).
+        // After 4 iterations, final filtered irradiance is in pingPongTex[src] (index 0).
         pingPongTex[src]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
 
         if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
@@ -447,7 +452,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
 
         public float ZNear;
         public float ZFar;
-        public uint Pad0;
+        public uint FrameCameraSrv;
         public uint Pad1;
     }
 }

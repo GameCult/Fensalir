@@ -2,6 +2,7 @@
 // Entry points: TemporalAccumulate, ATrousFilter, ReModulateAndComposite
 // Root constants: 4 DWORDs { ParamsSrv, SrcSrv, DstUav, StepSize }
 
+static const uint INVALID_BINDLESS = 0xFFFFFFFFu;
 static const float DEPTH_REJECT_REL = 0.05f;
 static const float NORMAL_REJECT_DOT = 0.90f;
 static const float MAX_HISTORY_LEN = 16.0f;
@@ -16,6 +17,18 @@ struct DenoiseRootConstants
 };
 
 ConstantBuffer<DenoiseRootConstants> gRoot : register(b0);
+
+struct PbrFrameCameraGpu
+{
+    row_major float4x4 ViewProjJittered;
+    row_major float4x4 ViewProjUnjittered;
+    row_major float4x4 PrevViewProjUnjittered;
+    row_major float4x4 InvViewProjUnjittered;
+    float3 CameraPos;
+    float Pad0;
+    float2 JitterNdc;
+    float2 PrevJitterNdc;
+};
 
 struct RestirDenoiseParamsGpu
 {
@@ -41,9 +54,17 @@ struct RestirDenoiseParamsGpu
 
     float ZNear;
     float ZFar;
-    uint Pad0;
+    uint FrameCameraSrv;
     uint Pad1;
 };
+
+float3 ReconstructWorldPos(float2 uv, float rawDepth, float2 jitterNdc, row_major float4x4 invViewProj)
+{
+    float2 ndcPixel = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    float4 ndc = float4(ndcPixel - jitterNdc, rawDepth, 1.0f);
+    float4 world = mul(ndc, invViewProj);
+    return world.xyz / max(world.w, 1e-6f);
+}
 
 float LinearizeReverseZ(float rawDepth, float zNear, float zFar)
 {
@@ -115,6 +136,64 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
     float m1 = rawLuma;
     float m2 = rawLuma * rawLuma;
 
+    // 3x3 bilateral neighborhood statistics for anti-smear history clamping
+    // and fresh/disoccluded variance estimation (computed once).
+    float sumW = 1.0f;
+    float3 sumRgb = rawRgb;
+    float3 sumRgb2 = rawRgb * rawRgb;
+    float sumM1 = rawLuma;
+    float sumM2 = rawLuma * rawLuma;
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            if (dx == 0 && dy == 0)
+            {
+                continue;
+            }
+            int2 q = int2(px) + int2(dx, dy);
+            if (q.x < 0 || q.x >= int(p.Width) || q.y < 0 || q.y >= int(p.Height))
+            {
+                continue;
+            }
+            float qRawDepth = depthTex.Load(int3(q, 0));
+            if (qRawDepth <= 1e-6f)
+            {
+                continue;
+            }
+            float qZ = LinearizeReverseZ(qRawDepth, p.ZNear, p.ZFar);
+            float4 qNr = normRoughTex.Load(int3(q, 0));
+            float qNLen2 = dot(qNr.xyz, qNr.xyz);
+            if (qNLen2 < 1e-6f)
+            {
+                continue;
+            }
+            float3 qN = qNr.xyz * rsqrt(qNLen2);
+            float wN = pow(max(dot(N, qN), 0.0f), 32.0f);
+            float wZ = exp(-abs(linearZ - qZ) / max(linearZ * 0.05f, 0.05f));
+            float w = wN * wZ;
+            if (w > 1e-4f)
+            {
+                float3 qRgb = SanitizeRgb(rawTex.Load(int3(q, 0)).rgb);
+                float qLuma = Luminance(qRgb);
+                sumW += w;
+                sumRgb += w * qRgb;
+                sumRgb2 += w * (qRgb * qRgb);
+                sumM1 += w * qLuma;
+                sumM2 += w * qLuma * qLuma;
+            }
+        }
+    }
+    float invW = 1.0f / max(sumW, 1e-5f);
+    float3 muRgb = sumRgb * invW;
+    float3 varRgb = max(sumRgb2 * invW - muRgb * muRgb, float3(0.0f, 0.0f, 0.0f));
+    float3 sigmaRgb = sqrt(varRgb);
+    float sM1 = sumM1 * invW;
+    float sM2 = sumM2 * invW;
+    float spatialVar = max(0.0f, sM2 - sM1 * sM1);
+
     if (p.HasHistory != 0u)
     {
         Texture2D<float2> velTex = ResourceDescriptorHeap[p.VelocitySrv];
@@ -125,92 +204,109 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
         {
-            int2 prevPx = clamp(int2(prevUv * size), int2(0, 0), int2(int(p.Width) - 1, int(p.Height) - 1));
+            // 2x2 bilateral bilinear temporal reprojection to eliminate +/-0.5px snapping/swimming.
+            float2 prevPos = prevUv * size - 0.5f;
+            float2 p0f = floor(prevPos);
+            float2 f = prevPos - p0f;
+            int2 p0 = int2(p0f);
+
+            float bWeights[4] = {
+                (1.0f - f.x) * (1.0f - f.y),
+                f.x * (1.0f - f.y),
+                (1.0f - f.x) * f.y,
+                f.x * f.y
+            };
+            int2 offsets[4] = {
+                int2(0, 0),
+                int2(1, 0),
+                int2(0, 1),
+                int2(1, 1)
+            };
+
             Texture2D<float> prevDepthTex = ResourceDescriptorHeap[p.PrevDepthSrv];
             Texture2D<float4> prevNormTex = ResourceDescriptorHeap[p.PrevNormalSrv];
-            float prevRawDepth = prevDepthTex.Load(int3(prevPx, 0));
-            float3 prevN = prevNormTex.Load(int3(prevPx, 0)).xyz;
-            float prevNLen2 = dot(prevN, prevN);
+            Texture2D<float4> prevHistTex = ResourceDescriptorHeap[p.PrevHistorySrv];
+            Texture2D<float2> prevMomTex = ResourceDescriptorHeap[p.PrevMomentsSrv];
 
-            if (prevRawDepth > 1e-6f && prevNLen2 > 1e-6f)
+            float wSum = 0.0f;
+            float3 histRgbSum = float3(0.0f, 0.0f, 0.0f);
+            float histLenSum = 0.0f;
+            float2 momSum = float2(0.0f, 0.0f);
+
+            [unroll]
+            for (int t = 0; t < 4; t++)
             {
+                int2 tapPx = p0 + offsets[t];
+                if (tapPx.x < 0 || tapPx.x >= int(p.Width) || tapPx.y < 0 || tapPx.y >= int(p.Height))
+                {
+                    continue;
+                }
+
+                float bw = bWeights[t];
+                if (bw <= 1e-5f)
+                {
+                    continue;
+                }
+
+                float prevRawDepth = prevDepthTex.Load(int3(tapPx, 0));
+                float3 prevN = prevNormTex.Load(int3(tapPx, 0)).xyz;
+                float prevNLen2 = dot(prevN, prevN);
+                if (prevRawDepth <= 1e-6f || prevNLen2 <= 1e-6f)
+                {
+                    continue;
+                }
+
                 float prevLinearZ = LinearizeReverseZ(prevRawDepth, p.ZNear, p.ZFar);
                 prevN *= rsqrt(prevNLen2);
 
                 bool depthOk = abs(linearZ - prevLinearZ) / max(linearZ, 0.1f) <= DEPTH_REJECT_REL;
                 bool normalOk = dot(N, prevN) >= NORMAL_REJECT_DOT;
-                if (depthOk && normalOk)
+                if (!depthOk || !normalOk)
                 {
-                    Texture2D<float4> prevHistTex = ResourceDescriptorHeap[p.PrevHistorySrv];
-                    Texture2D<float2> prevMomTex = ResourceDescriptorHeap[p.PrevMomentsSrv];
-                    float4 prevHist = prevHistTex.Load(int3(prevPx, 0));
-                    float2 prevMom = prevMomTex.Load(int3(prevPx, 0));
-                    if (prevHist.a > 0.0f && all(isfinite(prevHist.rgb)) && all(isfinite(prevMom)))
-                    {
-                        histLen = min(prevHist.a + 1.0f, MAX_HISTORY_LEN);
-                        float alpha = max(MIN_TEMPORAL_ALPHA, 1.0f / histLen);
-                        accumRgb = lerp(SanitizeRgb(prevHist.rgb), rawRgb, alpha);
-                        m1 = lerp(max(prevMom.x, 0.0f), rawLuma, alpha);
-                        m2 = lerp(max(prevMom.y, 0.0f), rawLuma * rawLuma, alpha);
-                    }
+                    continue;
                 }
+
+                float4 tapHist = prevHistTex.Load(int3(tapPx, 0));
+                float2 tapMom = prevMomTex.Load(int3(tapPx, 0));
+                if (tapHist.a > 0.0f && all(isfinite(tapHist.rgb)) && all(isfinite(tapMom)))
+                {
+                    wSum += bw;
+                    histRgbSum += bw * SanitizeRgb(tapHist.rgb);
+                    histLenSum += bw * tapHist.a;
+                    momSum += bw * max(tapMom, float2(0.0f, 0.0f));
+                }
+            }
+
+            if (wSum > 0.01f)
+            {
+                float invWSum = 1.0f / wSum;
+                float3 prevHistRgb = histRgbSum * invWSum;
+                float prevHistLen = histLenSum * invWSum;
+                float2 prevMom = momSum * invWSum;
+
+                float motionPx = length(velocity * size);
+                float kClamp = (motionPx > 1.5f) ? 1.5f : 2.5f;
+                float3 clampMin = max(muRgb - kClamp * sigmaRgb, float3(0.0f, 0.0f, 0.0f));
+                float3 clampMax = muRgb + kClamp * sigmaRgb;
+                float3 clampedPrevRgb = clamp(prevHistRgb, clampMin, clampMax);
+
+                float minAlpha = lerp(MIN_TEMPORAL_ALPHA, 0.22f, saturate(motionPx / 12.0f));
+                histLen = min(prevHistLen + 1.0f, MAX_HISTORY_LEN);
+                float alpha = max(minAlpha, 1.0f / histLen);
+
+                accumRgb = lerp(clampedPrevRgb, rawRgb, alpha);
+                m1 = lerp(prevMom.x, rawLuma, alpha);
+                m2 = lerp(prevMom.y, rawLuma * rawLuma, alpha);
             }
         }
     }
 
     float variance = max(0.0f, m2 - m1 * m1);
 
-    // Boost variance with a 3x3 bilateral spatial estimate on fresh/disoccluded pixels
+    // Boost variance with the 3x3 bilateral spatial estimate on fresh/disoccluded pixels
     // so edge-stopping A-Trous filtering works cleanly from frame 1.
     if (histLen < 4.0f)
     {
-        float sumW = 1.0f;
-        float sumM1 = rawLuma;
-        float sumM2 = rawLuma * rawLuma;
-        [unroll]
-        for (int dy = -1; dy <= 1; dy++)
-        {
-            [unroll]
-            for (int dx = -1; dx <= 1; dx++)
-            {
-                if (dx == 0 && dy == 0)
-                {
-                    continue;
-                }
-                int2 q = int2(px) + int2(dx, dy);
-                if (q.x < 0 || q.x >= int(p.Width) || q.y < 0 || q.y >= int(p.Height))
-                {
-                    continue;
-                }
-                float qRawDepth = depthTex.Load(int3(q, 0));
-                if (qRawDepth <= 1e-6f)
-                {
-                    continue;
-                }
-                float qZ = LinearizeReverseZ(qRawDepth, p.ZNear, p.ZFar);
-                float4 qNr = normRoughTex.Load(int3(q, 0));
-                float qNLen2 = dot(qNr.xyz, qNr.xyz);
-                if (qNLen2 < 1e-6f)
-                {
-                    continue;
-                }
-                float3 qN = qNr.xyz * rsqrt(qNLen2);
-                float wN = pow(max(dot(N, qN), 0.0f), 32.0f);
-                float wZ = exp(-abs(linearZ - qZ) / max(linearZ * 0.05f, 0.05f));
-                float w = wN * wZ;
-                if (w > 1e-4f)
-                {
-                    float qLuma = Luminance(SanitizeRgb(rawTex.Load(int3(q, 0)).rgb));
-                    sumW += w;
-                    sumM1 += w * qLuma;
-                    sumM2 += w * qLuma * qLuma;
-                }
-            }
-        }
-        float invW = 1.0f / max(sumW, 1e-5f);
-        float sM1 = sumM1 * invW;
-        float sM2 = sumM2 * invW;
-        float spatialVar = max(0.0f, sM2 - sM1 * sM1);
         float blend = saturate((4.0f - histLen) / 3.0f);
         variance = max(variance, spatialVar * blend);
     }
@@ -221,10 +317,10 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Entry Point 2: ATrousFilter (5x5 B3-spline wavelet, called with StepSize = 1, 2, 4)
+// Entry Point 2: ATrousFilter (5x5 B3-spline wavelet, called with StepSize = 1, 2, 4, 8)
 //   gRoot.SrcSrv   = pingPongTex[src] SRV
 //   gRoot.DstUav   = pingPongTex[dst] UAV
-//   gRoot.StepSize = wavelet step stride (1, 2, 4)
+//   gRoot.StepSize = wavelet step stride (1, 2, 4, 8)
 // ============================================================================
 
 static const float kATrousWeights[5] = { 1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f };
@@ -261,6 +357,18 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 rgbCenter = SanitizeRgb(centerVal.rgb);
     float lumaCenter = Luminance(rgbCenter);
 
+    bool hasCamera = p.FrameCameraSrv != INVALID_BINDLESS;
+    float2 size = float2(float(p.Width), float(p.Height));
+    float3 centerWorldPos = float3(0.0f, 0.0f, 0.0f);
+    PbrFrameCameraGpu cam = (PbrFrameCameraGpu)0;
+    if (hasCamera)
+    {
+        StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[p.FrameCameraSrv];
+        cam = camBuf[0];
+        float2 uv = (float2(px) + 0.5f) / size;
+        centerWorldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
+    }
+
     // 3x3 Gaussian pre-filter of variance for stable luminance edge-stopping weight.
     float varSum = 0.0f;
     float varWSum = 0.0f;
@@ -283,12 +391,13 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     float varCenter = (varWSum > 1e-6f) ? (varSum / varWSum) : max(centerVal.a, 0.0f);
     float sigmaLuma = max(4.0f * sqrt(max(varCenter, 1e-5f)) + 1e-4f, 1e-4f);
-    float sigmaZ = max(zCenter * 0.02f * float(max(gRoot.StepSize, 1u)), 0.02f);
+    int step = int(max(gRoot.StepSize, 1u));
+    float sigmaZ = max(zCenter * 0.02f * float(step), 0.02f);
+    float sigmaPlane = max(zCenter * 0.015f * float(step), 0.015f);
 
     float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
     float sumVar = 0.0f;
     float sumW = 0.0f;
-    int step = int(max(gRoot.StepSize, 1u));
 
     [unroll]
     for (int dy = -2; dy <= 2; dy++)
@@ -330,7 +439,18 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
             float qLuma = Luminance(qRgb);
 
             float wN = pow(max(dot(nCenter, qN), 0.0f), 64.0f);
-            float wZ = exp(-abs(zCenter - qZ) / sigmaZ);
+            float wZ;
+            if (hasCamera)
+            {
+                float2 qUv = (float2(q) + 0.5f) / size;
+                float3 qWorldPos = ReconstructWorldPos(qUv, qRawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
+                float planeDist = abs(dot(nCenter, qWorldPos - centerWorldPos));
+                wZ = exp(-planeDist / sigmaPlane);
+            }
+            else
+            {
+                wZ = exp(-abs(zCenter - qZ) / sigmaZ);
+            }
             float wL = exp(-abs(lumaCenter - qLuma) / sigmaLuma);
             float w = kW * wN * wZ * wL;
             if (w > 1e-6f)
@@ -343,14 +463,24 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
     }
 
+    float3 filteredRgb = rgbCenter;
+    float filteredVar = max(centerVal.a, 0.0f);
     if (sumW > 1e-6f)
     {
         float invW = 1.0f / sumW;
-        dstTex[px] = float4(sumRgb * invW, sumVar * invW * invW);
+        filteredRgb = sumRgb * invW;
+        filteredVar = sumVar * invW * invW;
     }
-    else
+
+    dstTex[px] = float4(filteredRgb, filteredVar);
+
+    // Standard SVGF 2017: feed back the 1st A-Trous pass (step == 1) into temporal history
+    // so disoccluded regions converge in 1-2 frames instead of staying noisy for 16 frames.
+    if (step == 1)
     {
-        dstTex[px] = float4(rgbCenter, max(centerVal.a, 0.0f));
+        RWTexture2D<float4> currHistOut = ResourceDescriptorHeap[p.CurrHistoryUav];
+        float prevHistLen = currHistOut[px].a;
+        currHistOut[px] = float4(filteredRgb, prevHistLen);
     }
 }
 

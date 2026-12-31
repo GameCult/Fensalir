@@ -7,8 +7,8 @@ static const float PI = 3.14159265359f;
 static const uint INVALID_BINDLESS = 0xFFFFFFFFu;
 static const uint INITIAL_CANDIDATES = 16u;
 static const uint SPATIAL_NEIGHBORS = 5u;
-static const uint MAX_TEMPORAL_M = 20u;
-static const uint MAX_COMBINED_M = 64u;
+static const uint MAX_TEMPORAL_M = 12u;
+static const uint MAX_COMBINED_M = 40u;
 static const float SPATIAL_RADIUS_PX = 24.0f;
 static const float DEPTH_REJECT_REL = 0.05f;
 static const float NORMAL_REJECT_DOT = 0.90f;
@@ -127,9 +127,10 @@ float SampleBlueNoise(uint2 px, uint frameIndex, uint blueNoiseSrv)
 // Reconstruction & Depth Helpers
 // ============================================================================
 
-float3 ReconstructWorldPos(float2 uv, float rawDepth, row_major float4x4 invViewProj)
+float3 ReconstructWorldPos(float2 uv, float rawDepth, float2 jitterNdc, row_major float4x4 invViewProj)
 {
-    float4 ndc = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, rawDepth, 1.0f);
+    float2 ndcPixel = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    float4 ndc = float4(ndcPixel - jitterNdc, rawDepth, 1.0f);
     float4 world = mul(ndc, invViewProj);
     return world.xyz / max(world.w, 1e-6f);
 }
@@ -262,16 +263,16 @@ float TraceScreenSpaceVisibility(
     float3 rayDir = toLight / totalDist;
     // Slight normal + ray offset to prevent self-intersection.
     float normalBias = clamp(linearZ * 0.008f, 0.015f, 0.12f);
-    float3 startPos = worldPos + N * normalBias + rayDir * 0.02f;
+    float3 startPos = worldPos + N * normalBias + rayDir * 0.06f;
     float remaining = length(lightPos - startPos);
-    if (remaining <= 0.04f)
+    if (remaining <= 0.24f)
     {
         return 1.0f;
     }
 
-    // Stop slightly before the light itself so light geometry doesn't self-occlude.
+    // Stop 0.22m before the light so brazier logs/basket bars right next to flame VPLs don't self-occlude.
     float3 stepDir = (lightPos - startPos) / remaining;
-    float3 endPos = startPos + stepDir * max(remaining - 0.10f, 0.02f);
+    float3 endPos = startPos + stepDir * max(remaining - 0.22f, 0.02f);
     float2 size = float2(float(width), float(height));
     float invSteps = 1.0f / float(VIS_STEPS);
 
@@ -285,7 +286,7 @@ float TraceScreenSpaceVisibility(
         }
 
         float3 curPos = lerp(startPos, endPos, t);
-        float4 clip = mul(float4(curPos, 1.0f), cam.ViewProjUnjittered);
+        float4 clip = mul(float4(curPos, 1.0f), cam.ViewProjJittered);
         if (clip.w <= zNear)
         {
             continue;
@@ -309,7 +310,7 @@ float TraceScreenSpaceVisibility(
         float sceneZ = LinearizeReverseZ(storedDepth, zNear, zFar);
         float dz = rayZ - sceneZ;
         float bias = max(sceneZ * 0.012f, 0.03f);
-        float thickness = max(sceneZ * 0.18f, 0.45f);
+        float thickness = clamp(sceneZ * 0.035f, 0.04f, 0.18f);
         if (dz > bias && dz < thickness)
         {
             return 0.0f;
@@ -410,7 +411,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float2 size = float2(float(p.Width), float(p.Height));
     float2 uv = (float2(px) + 0.5f) / size;
-    float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.InvViewProjUnjittered);
+    float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
     float3 V = normalize(cam.CameraPos - worldPos);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
 
@@ -603,7 +604,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float2 size = float2(float(p.Width), float(p.Height));
     float2 uv = (float2(px) + 0.5f) / size;
-    float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.InvViewProjUnjittered);
+    float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
     float3 V = normalize(cam.CameraPos - worldPos);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
 
@@ -674,10 +675,15 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         float4 nbAm = albMetTex.Load(int3(nbPx, 0));
         float2 nbUv = (float2(nbPx) + 0.5f) / size;
+        float3 nbWorldPos = ReconstructWorldPos(nbUv, nbRawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
+        if (abs(dot(N, nbWorldPos - worldPos)) > max(linearZ * 0.025f, 0.04f))
+        {
+            continue;
+        }
 
         validPx[validCount] = uint2(nbPx);
         validN[validCount] = nbN;
-        validWorldPos[validCount] = ReconstructWorldPos(nbUv, nbRawDepth, cam.InvViewProjUnjittered);
+        validWorldPos[validCount] = nbWorldPos;
         validAlbedo[validCount] = nbAm.rgb;
         validRoughness[validCount] = clamp(nbNr.w, 0.05f, 1.0f);
         validMetallic[validCount] = saturate(nbAm.a);

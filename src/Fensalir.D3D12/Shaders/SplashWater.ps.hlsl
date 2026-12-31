@@ -1,9 +1,9 @@
-// SM 6.6 Bindless Fensalir Splash Atmosphere + Hardware-Mipmapped Ferrofluid Water Shader
+// SM 6.6 Bindless Fensalir Splash Atmosphere + 3D Heightfield-Raymarched Ferrofluid Mirror Shader
 // - True 6-level R16G16B16A16_Float multi-mip Karis-downsampled bloom (zero rings, zero banding)
-// - Hardware-mipmapped water reflections blending sharp cathedralTex with cathedralBloomTex mips
-// - Continuous logarithmic-perspective C2 Quintic Perlin ferrofluid (zero horizon shelf, zero aliasing)
-// - Uniform analytic ray-differential pixel footprint & residual variance AA (zero quad artifacts)
-// - Cheap 2-octave drifting volumetric marsh fog (cyan sanctuary core + magenta outer wings)
+// - 3D heightfield-raymarched C2 Quintic Perlin ferrofluid (28 steps + 5 binary refinement)
+// - Exact analytic derivatives + R = reflect(rd, N) projected onto vertical cathedral plane
+// - Razor-sharp mip-0 cathedralTex curved-mirror reflections + additive bloom glow
+// - Cheap 2-octave drifting volumetric marsh fog + notched rim-lit lily pads
 // - ZERO fake GGX pinpoint lights!
 
 struct SplashWaterConstants
@@ -104,83 +104,70 @@ float3 Perlin2DGrad(float2 p)
     return float3(val, grad.x, grad.y);
 }
 
-// Continuous multi-octave C2 Quintic Perlin ferrofluid evaluated in smooth logarithmic
-// perspective space so ripples widen organically from fine silky horizon bands to sleek
-// horizontal liquid-obsidian ribbons with crisp capillary slicing and ZERO sub-pixel aliasing.
-// Returns float4(height, dh/dpX, dh/dpY, filteredRoughnessVar).
-float4 EvalFerrofluidPersp(float2 pWave, float t, float2 fp)
+// 3D world-space C2 Quintic Perlin ferrofluid heightfield with EXACT analytic derivatives.
+// 3 smooth viscous liquid-obsidian octaves (elongated organically for silky S-curved reflections):
+//   - Octave 0: broad rolling ferrofluid swells (active all the way to the horizon!)
+//   - Octave 1: medium curved cross-ridges (gently Nyquist-bandlimited via fpZ)
+//   - Octave 2: crisp subtle capillary ripples (gently Nyquist-bandlimited via fpZ)
+// Returns float3(height, dh/dx, dh/dz).
+float3 EvalFerrofluid3D(float2 xz, float t, float fpZ)
 {
     float h = 0.0f;
     float2 g = 0.0f;
-    float filteredVar = 0.0f;
 
-    // Octave 0: broad sleek horizontal liquid-obsidian swells
+    // Octave 0: broad rolling liquid-obsidian swells — NEVER zeroed out at the horizon!
     {
-        const float2 s = float2(0.88f, 2.05f);
-        float fPx = length(fp * s);
-        float w = exp(-14.0f * Sq(max(fPx - 0.055f, 0.0f)));
-        const float amp = 0.42f;
-        float2 p = pWave * s + float2(t * 0.05f, -t * 0.28f);
+        const float2 s = float2(0.28f, 0.40f);
+        const float amp = 0.082f;
+        float2 p = xz * s + float2(t * 0.08f, -t * 0.22f);
         float3 n = Perlin2DGrad(p);
-        h += n.x * (amp * w);
-        g += n.yz * (s * amp * w);
-        filteredVar += (1.0f - w) * 0.08f;
+        h += n.x * amp;
+        g += n.yz * (s * amp);
     }
 
-    // Octave 1: organic horizontal ribbon breaks (gentle 14-deg cross-angle prevents blobs)
+    // Octave 1: medium S-curving liquid ridges (gently Nyquist-bandlimited as grazing angle flattens)
     {
-        const float2 s = float2(1.62f, 3.85f);
-        float fPx = length(fp * s);
-        float w = exp(-16.0f * Sq(max(fPx - 0.050f, 0.0f)));
-        const float amp = 0.26f;
-        if (w > 0.01f)
+        const float2 s = float2(0.60f, 0.92f);
+        float fPx = fpZ * 0.72f;
+        float w = exp(-1.5f * Sq(fPx));
+        const float amp = 0.032f;
+        if (w > 0.005f)
         {
-            float2 p = mul(kOctRot, pWave * s) + float2(-t * 0.08f + 11.3f, -t * 0.44f - 5.7f);
+            float2 p = mul(kOctRot, xz * s) + float2(-t * 0.11f + 11.3f, -t * 0.34f - 5.7f);
             float3 n = Perlin2DGrad(p);
             h += n.x * (amp * w);
             g += mul(n.yz, kOctRot) * (s * amp * w);
         }
-        filteredVar += (1.0f - w) * 0.07f;
     }
 
-    // Octave 2: crisp capillary horizontal striations (Nyquist-faded cleanly at horizon)
+    // Octave 2: fine glossy capillary ripples (gently Nyquist-bandlimited via fpZ)
     {
-        const float2 s = float2(2.85f, 7.20f);
-        float fPx = length(fp * s);
-        float w = exp(-18.0f * Sq(max(fPx - 0.048f, 0.0f)));
-        const float amp = 0.14f;
-        if (w > 0.01f)
+        const float2 s = float2(1.18f, 1.92f);
+        float fPx = fpZ * 1.35f;
+        float w = exp(-2.0f * Sq(fPx));
+        const float amp = 0.0095f;
+        if (w > 0.005f)
         {
-            float2 p = mul(kOctRot, mul(kOctRot, pWave * s)) + float2(t * 0.11f - 23.1f, -t * 0.62f + 17.4f);
+            float2 p = mul(kOctRot, mul(kOctRot, xz * s)) + float2(t * 0.09f - 23.1f, -t * 0.48f + 17.4f);
             float3 n = Perlin2DGrad(p);
             h += n.x * (amp * w);
             g += mul(mul(n.yz, kOctRot), kOctRot) * (s * amp * w);
         }
-        filteredVar += (1.0f - w) * 0.05f;
     }
 
-    // Octave 3: fine high-frequency horizontal capillary slicing (splits center cyan into staggered zigzag slivers!)
-    {
-        const float2 s = float2(1.55f, 12.60f);
-        float fPx = length(fp * s);
-        float w = exp(-20.0f * Sq(max(fPx - 0.052f, 0.0f)));
-        const float amp = 0.095f;
-        if (w > 0.01f)
-        {
-            float2 p = pWave * s + float2(-t * 0.06f + 37.9f, -t * 0.78f - 13.2f);
-            float3 n = Perlin2DGrad(p);
-            h += n.x * (amp * w);
-            g += n.yz * (s * amp * w);
-        }
-        filteredVar += (1.0f - w) * 0.04f;
-    }
-
-    // Mild crest rounding keeps glints liquid without turning troughs mushy
-    float k = 0.22f;
+    // Mild crest rounding keeps peaks glossy & liquid while preserving crisp slope curvature
+    const float k = 1.6f;
     float denom = 1.0f + k * h * h;
     float shaped = h / denom;
     float dShaped = (1.0f - k * h * h) / (denom * denom);
-    return float4(shaped, g.x * dShaped, g.y * dShaped, saturate(filteredVar));
+    return float3(shaped, g.x * dShaped, g.y * dShaped);
+}
+
+float3 FresnelSchlick(float cosTheta, float3 f0)
+{
+    float t = saturate(1.0f - cosTheta);
+    float t2 = t * t;
+    return f0 + (1.0f - f0) * (t2 * t2 * t);
 }
 
 float2 DirToEquirect(float3 d)
@@ -558,136 +545,165 @@ float4 main(PsIn input) : SV_Target0
     }
 
     // -------------------------------------------------------------------------
-    // Seamless Hardware-Mipmapped Perspective Ferrofluid Water Reflections
+    // True 3D Heightfield-Raymarched Curved-Mirror Ferrofluid Water
     // -------------------------------------------------------------------------
     float dy = max(uv.y - hY, 0.0005f);
     float v = saturate(dy / max(1.0f - hY, 0.001f));
     float dx = abs(uv.x - 0.5f);
 
+    const float3 ro = float3(0.0f, 1.45f, 0.0f);
     const float fovX = 0.94f;
     const float fovY = 1.24f;
+    const float tanHalfFovX = aspect * fovX;
+    const float tanHalfFovY = fovY;
     float px = (uv.x - 0.5f) * aspect;
     float3 rd = normalize(float3(px * fovX, -dy * fovY, 1.0f));
+    float invRdy = 1.0f / min(rd.y, -1e-4f);
 
-    // Smooth logarithmic-perspective wave coordinates:
-    // - Crisp horizontal capillary zigzag slivers compressed logarithmically toward horizon
-    // - Zero 1/dy singularity, zero mirror-smooth band near horizon, zero shelf!
-    // - Analytic screen-space pixel footprint (fpX, fpY) — zero 2x2 quad ddx/ddy artifacts!
-    const float kPerspScaleX = 5.0f;
-    const float kPerspScaleY = 1.85f;
-    const float kPerspOffY   = 0.013f;
-    float fanX = lerp(1.36f, 0.88f, pow(v, 0.55f));
-    float2 pWave = float2(
-        (uv.x - 0.5f) * aspect * fanX * kPerspScaleX,
-        log(dy + kPerspOffY) * kPerspScaleY);
+    // Analytic ray differential for gentle Nyquist bandlimiting of octaves 1 & 2 only
+    float pixelAngle = fovY / max(gSplash.Height, 1.0f);
+    float invAbsRdy = 1.0f / max(abs(rd.y), 0.024f);
 
-    float fpX = (aspect * fanX * kPerspScaleX) / max(gSplash.Width, 1.0f);
-    float fpY = kPerspScaleY / max((dy + kPerspOffY) * gSplash.Height, 1.0f);
-    float2 fp = float2(fpX, fpY);
+    // 3D heightfield raymarch slab bounding all 3 octaves (max|h| <= ~0.125m)
+    const float kSlabH = 0.13f;
+    const float kMaxDist = 360.0f;
+    float tStart = clamp((kSlabH - ro.y) * invRdy, 0.0f, kMaxDist);
+    float tEnd   = clamp((-kSlabH - ro.y) * invRdy, min(tStart + 0.1f, kMaxDist), kMaxDist);
 
-    float4 wave = EvalFerrofluidPersp(pWave, t, fp);
+    float hitT = clamp(-ro.y * invRdy, 0.0f, kMaxDist);
+    float prevT = tStart;
+    float3 hitSample = float3(0.0f, 0.0f, 0.0f);
+    bool didHit = false;
 
-    // Tight 3-pixel ease right at the razor horizon seam
-    float seamEase = smoothstep(0.0f, 0.0040f, dy);
+    const int kSteps = 32;
+    [loop]
+    for (int i = 1; i <= kSteps; i++)
+    {
+        float f = (float)i / (float)kSteps;
+        float currT = lerp(tStart, tEnd, f);
+        float3 pos = ro + rd * currT;
+        float fpZ = max(pos.z, 0.0f) * pixelAngle * invAbsRdy;
+        float3 hs = EvalFerrofluid3D(pos.xz, t, fpZ);
+        if (pos.y <= hs.x)
+        {
+            float a = prevT;
+            float b = currT;
+            hitSample = hs;
+            [unroll]
+            for (int r = 0; r < 5; r++)
+            {
+                float m = 0.5f * (a + b);
+                float3 mp = ro + rd * m;
+                float mFpZ = max(mp.z, 0.0f) * pixelAngle * invAbsRdy;
+                float3 ms = EvalFerrofluid3D(mp.xz, t, mFpZ);
+                if (mp.y <= ms.x)
+                {
+                    b = m;
+                    hitSample = ms;
+                }
+                else
+                {
+                    a = m;
+                }
+            }
+            hitT = b;
+            didHit = true;
+            break;
+        }
+        prevT = currT;
+    }
 
-    // Crisp vertical-coherent capillary normals: gentle X keeps spire mirror streaks slim & vertical
-    // while strong Z pitch slices reflections into staggered turquoise-cyan zigzag slivers!
-    float slopeX = lerp(0.06f, 0.12f, pow(v, 0.62f)) * seamEase;
-    float slopeZ = lerp(0.42f, 0.68f, pow(v, 0.56f)) * seamEase;
+    float3 P = ro + rd * hitT;
+    float hitFp = max(P.z, 0.0f) * pixelAngle;
+    float hitFpZ = hitFp * invAbsRdy;
+    if (!didHit)
+    {
+        hitSample = EvalFerrofluid3D(P.xz, t, hitFpZ);
+    }
+
+    // Exact analytic 3D surface normal at raymarched hit point P
+    // Boost lateral curvature slightly on the smooth rolling swells for unmistakable liquid S-curves
+    // Gentle grazing-angle slope softening keeps the far horizon silky without zeroing out octave 0!
+    float seamEase = smoothstep(0.0f, 0.0032f, dy);
+    float farSilk = lerp(1.0f, 0.52f, smoothstep(45.0f, 240.0f, max(P.z, 0.0f)));
     float3 N = normalize(float3(
-        -wave.y * slopeX,
+        -hitSample.y * 1.55f * seamEase * lerp(1.0f, 0.72f, 1.0f - farSilk),
         1.0f,
-        -wave.z * slopeZ));
-
-    // Analytic roughness with residual Nyquist normal-variance AA (zero fireflies!)
-    float roughEff = saturate(0.04f + wave.w * 0.34f + lerp(0.07f, 0.03f, v));
-
+        -hitSample.z * 0.90f * seamEase * farSilk));
     float3 V = -rd;
-    // Cold abyssal obsidian-teal water base (#010508 - #051118)
-    const float3 baseColor = float3(0.0018f, 0.0068f, 0.0112f);
-    const float metallic = 0.94f;
-    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColor, metallic);
-    float3 f0Chrome = lerp(f0, float3(0.46f, 0.54f, 0.62f), 0.90f);
-
     float ndotv = saturate(dot(N, V));
-    float3 F_chrome = FresnelSchlickRoughness(ndotv, f0Chrome, roughEff);
 
-    // Mirror reflection vector with sharp pitch-black trough darkening
+    // Exact 3D reflection vector
     float3 R = reflect(rd, N);
-    float selfVis = lerp(0.03f, 1.0f, smoothstep(-0.24f, 0.18f, R.y));
-    float reflY = max(R.y, 0.002f);
-    float reflZ = max(R.z, 0.25f);
 
-    // Baked 64x32 equirectangular environment map for angles outside the cathedral projection
+    // Baked 64x32 equirectangular environment map for ambient & grazing obsidian-blue bounce
     Texture2D<float4> envTex = ResourceDescriptorHeap[gSplash.EnvMapSrv];
-    float3 envDome = envTex.SampleLevel(smp, DirToEquirect(normalize(float3(R.x, max(R.y, -0.15f), R.z))), 0.0f).rgb;
+    float3 envDome = envTex.SampleLevel(smp, DirToEquirect(normalize(float3(R.x, max(R.y, -0.22f), R.z))), 0.0f).rgb;
 
-    // Continuous liquid-ribbon reflection projection onto live cathedralTex + mip pyramid
-    float mirrorScaleY = lerp(0.96f, 1.32f, v);
-    float liquidSwayX = -N.x * (0.013f + 0.022f * v);
-    float liquidShiftY = -N.z * (0.011f + 0.024f * v);
-    float2 reflUv = float2(
-        0.5f + (R.x / reflZ) / (aspect * fovX),
-        hY - ((reflY / reflZ) / fovY) * mirrorScaleY);
-    float2 baseMirror = float2(
-        uv.x + liquidSwayX,
-        hY - dy * lerp(0.96f, 1.36f, v) + liquidShiftY);
-    float2 blendedUv = lerp(baseMirror, reflUv, lerp(0.11f, 0.20f, v));
+    // Glossy metallic-black ferrofluid Fresnel (strong grazing chrome-obsidian reflection like w1!)
+    float3 F = FresnelSchlick(ndotv, float3(0.06f, 0.08f, 0.10f));
+    float crestBoost = 1.25f + 0.95f * pow(1.0f - ndotv, 1.8f);
 
-    float inBoundsX = smoothstep(0.0f, 0.06f, blendedUv.x) * smoothstep(1.0f, 0.94f, blendedUv.x);
-    float inBoundsY = smoothstep(0.0f, 0.06f, blendedUv.y) * smoothstep(hY, hY - 0.01f, blendedUv.y);
-    float liveWeight = saturate(inBoundsX * inBoundsY);
-    float2 cUv = clamp(blendedUv, float2(0.001f, 0.001f), float2(0.999f, hY - 0.001f));
+    // Cold abyssal obsidian-teal water body
+    const float3 baseColor = float3(0.0012f, 0.0044f, 0.0080f);
+    float3 reflColor = envDome * 0.16f;
 
-    // Hardware mipmapped reflection fetch: sharp zigzag slivers in center, zero 1px aliasing dots!
-    float centerSharp = exp(-Sq(dx) / 0.0016f);
-    float distMip = lerp(0.18f, 0.86f, pow(v, 0.78f));
-    float reflMip = clamp(roughEff * 1.85f + distMip * (1.0f - 0.45f * centerSharp) + wave.w * 1.45f, 0.16f, 3.0f);
-    float3 reflBase = SampleCathedralFiltered(cathedralTex, bloomTex, smp, cUv, reflMip);
-    float3 reflBloom = SampleCathedralBloom(bloomTex, smp, cUv, gSplash.BloomStrength * 0.34f);
-    float3 reflAtmo = VolumetricAtmosphere(cUv, t) * 0.68f;
-    float3 liveRefl = reflBase + reflBloom + reflAtmo;
+    // Real 3D optical projection of R onto the vertical cathedral plane Z_cath
+    // If R.y <= 0, the reflected ray points down into the water trough (self-occluded obsidian dark trough!).
+    if (R.y > 0.0f)
+    {
+        const float Z_cath = 380.0f;
+        float tCath = max(Z_cath - P.z, 4.0f) / max(R.z, 0.15f);
+        float3 hitCath = P + R * tCath;
 
-    float3 envRefl = lerp(envDome * 0.28f, liveRefl, lerp(0.84f, 0.98f, liveWeight));
+        float reflU = 0.5f + hitCath.x / (Z_cath * tanHalfFovX);
+        float reflV = hY - hitCath.y / (Z_cath * tanHalfFovY);
+        float2 reflUv = float2(reflU, reflV);
 
-    // Crush diffuse flank brightness into cold obsidian-blue; let turquoise-cyan + slim dusty-rose streaks POP!
-    float crestMask = smoothstep(-0.22f, 0.24f, wave.x);
-    float troughCut = smoothstep(-0.20f, 0.26f, -N.z * 1.50f + wave.x * 0.85f);
-    float centerBoost = lerp(1.0f, 3.35f, exp(-Sq(dx) / 0.00086f));
-    float streak0 = exp(-Sq((dx - 0.148f) / 0.0072f));
-    float streak1 = exp(-Sq((dx - 0.214f) / 0.0096f));
-    float streak2 = exp(-Sq((dx - 0.292f) / 0.0074f));
-    float roseStreakPop = saturate(streak0 * 0.96f + streak1 * 1.30f + streak2 * 0.88f);
-    float outerCalm = lerp(0.34f, 0.96f, max(exp(-Sq(dx) / 0.0062f), roseStreakPop * 0.98f));
-    float depthFade = lerp(1.12f, 0.96f, pow(v, 0.85f));
+        float inBoundsX = smoothstep(0.0f, 0.04f, reflUv.x) * smoothstep(1.0f, 0.96f, reflUv.x);
+        float inBoundsY = smoothstep(0.0f, 0.04f, reflUv.y) * smoothstep(hY, hY - 0.004f, reflUv.y);
+        float liveWeight = saturate(inBoundsX * inBoundsY);
 
-    // Razor high-contrast capillary slicing: bright staggered slivers separated by pitch-black troughs!
-    float waveTilt = saturate(0.10f + 2.05f * max(-N.z, 0.0f) + 0.56f * crestMask);
-    float waveContrast = lerp(0.025f, 2.38f, pow(waveTilt, 1.54f) * (0.24f + 0.76f * troughCut));
-    waveContrast = lerp(0.88f, waveContrast, seamEase);
-    float selfVisCenter = lerp(selfVis, max(selfVis, 0.18f), exp(-Sq(dx) / 0.0010f));
-    float3 waterCol = baseColor * (0.22f + 0.40f * (1.0f - v))
-        + envRefl * F_chrome * selfVisCenter * outerCalm * centerBoost * depthFade * waveContrast;
+        float2 cUv = clamp(reflUv, float2(0.001f, 0.001f), float2(0.999f, hY - 0.001f));
 
-    // Electric turquoise-cyan shimmer wrapping the central zigzag reflection all the way down
-    float centerTurq = exp(-Sq(dx) / 0.00062f) * exp(-Sq(v / 0.92f));
-    waterCol += float3(0.08f, 0.78f, 1.04f) * (centerTurq * waveContrast * 0.28f);
+        // Razor-sharp cathedralTex (mip 0) primary mirror reflection!
+        // Blend only mip 0..0.7 of cathedralBloomTex gently for curvature/distance Nyquist AA.
+        float distAA = saturate(hitFp * 1.35f) * 0.50f;
+        float curvAA = saturate((length(N.xz) - 0.06f) * 0.65f) * 0.25f;
+        float sharpMip = clamp(distAA + curvAA, 0.0f, 0.70f);
+        float3 sharpRefl = SampleCathedralFiltered(cathedralTex, bloomTex, smp, cUv, sharpMip);
+        float3 reflAtmo = VolumetricAtmosphere(cUv, t) * 0.80f;
 
-    // Slim vertical dusty-rose mirror streaks popping strictly beneath the 3 localized flare points
-    float streakFalloff = exp(-Sq(v / 0.56f));
-    float3 roseMirror = float3(0.84f, 0.20f, 0.46f) * (roseStreakPop * streakFalloff * waveContrast * 0.24f);
-    waterCol += roseMirror;
+        // Subtle additive multi-mip bloom glow (mips 1..3) so bright cyan/rose cores glow over razor spires
+        float maxMip = (float)gSplash.BloomMaxMip;
+        float3 bm1 = max(bloomTex.SampleLevel(smp, cUv, min(1.0f, maxMip)).rgb - 0.028f, 0.0f);
+        float3 bm2 = max(bloomTex.SampleLevel(smp, cUv, min(2.0f, maxMip)).rgb - 0.020f, 0.0f);
+        float3 bm3 = max(bloomTex.SampleLevel(smp, cUv, min(3.0f, maxMip)).rgb - 0.014f, 0.0f);
+        float3 bloomGlow = (bm1 * 0.44f + bm2 * 0.34f + bm3 * 0.22f) * (gSplash.BloomStrength * 0.50f);
 
-    // Cold petrol-teal horizon mist only (ZERO diffuse pink fog spill across water flanks!)
-    waterCol += EvaluateMarshFog(uv, t, 1.0f) * 0.26f;
+        float3 liveRefl = sharpRefl + reflAtmo + bloomGlow;
+
+        // Razor-clean curved dark trough border right across R.y == 0
+        float ryMask = smoothstep(0.0f, 0.018f, R.y);
+        reflColor = lerp(envDome * 0.20f, liveRefl, liveWeight) * ryMask + envDome * 0.08f * (1.0f - ryMask);
+    }
+
+    float3 waterCol = baseColor * (0.28f + 0.42f * (1.0f - v))
+        + reflColor * F * crestBoost;
+
+    // Cold petrol-teal horizon mist only (zero diffuse pink fog spill across water flanks)
+    waterCol += EvaluateMarshFog(uv, t, 1.0f) * 0.24f;
 
     // Razor-thin glowing horizon waterline lip matching sky pass
-    float horizonBlend = exp(-Sq(dy) / 0.000010f);
+    float horizonBlend = exp(-Sq(dy) / 0.000007f);
     float cSeam = exp(-Sq(dx) / 0.0030f);
-    float mSeam = roseStreakPop;
+    float s0 = exp(-Sq((dx - 0.148f) / 0.009f));
+    float s1 = exp(-Sq((dx - 0.214f) / 0.012f));
+    float s2 = exp(-Sq((dx - 0.292f) / 0.009f));
+    float mSeam = saturate(s0 * 0.96f + s1 * 1.30f + s2 * 0.88f);
     float3 seamCol = lerp(float3(0.06f, 0.14f, 0.22f), float3(0.92f, 0.28f, 0.52f), saturate(mSeam));
     seamCol = lerp(seamCol, float3(0.90f, 1.48f, 1.66f), saturate(cSeam * 1.45f));
-    waterCol += seamCol * horizonBlend * smoothstep(0.49f, 0.15f, dx) * 0.62f;
+    waterCol += seamCol * horizonBlend * smoothstep(0.49f, 0.15f, dx) * 0.58f;
 
     // Crisp shadow darkening right beneath the solid obsidian stepped dais plinth
     float daisShade = exp(-Sq(dy / 0.012f)) * smoothstep(0.142f, 0.072f, dx) * smoothstep(0.018f, 0.048f, dx);

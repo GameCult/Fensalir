@@ -239,6 +239,7 @@ public sealed class Cut4SponzaLightingTests
         using var contactShadowPass = new ContactShadowPass(device, bindless, Width, Height, frameCount: frameRing.FrameCount);
         using var lightClusterPass = new LightClusterPass(device, bindless, Width, Height, frameCount: frameRing.FrameCount);
         using var skyPass = new SkyPass(device, bindless);
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(Vector3.Normalize(new Vector3(0.18f, 0.96f, 0.16f))), frameCount: frameRing.FrameCount);
         using var postPass = new PostPass(device, bindless, Width, Height);
         using var thingPass = new ThingOverlayPass(
             device,
@@ -437,8 +438,10 @@ public sealed class Cut4SponzaLightingTests
                 tileCountX: lightClusterPass.TileCountX,
                 lightCount: (uint)punctualLights.Length);
 
-            // 6. Procedural Rayleigh + Mie sky atmosphere at Reverse-Z depth == 0.0f
-            skyPass.Record(cmdMain, pbrPass, invViewProj, sunDir, sunColor, sunIntensity: 18.0f, skyExposure: 1.55f);
+            // 6. Hillaire 2020 LUT-backed sky atmosphere at Reverse-Z depth == 0.0f
+            atmospherePass.SetSunDirection(sunDir);
+            atmospherePass.RecordComputeIfDirty(cmdMain, slot.Index);
+            skyPass.Record(cmdMain, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity: 18.0f, skyExposure: 1.55f, sunColor: sunColor);
 
             // Copy AO & ContactShadow masks for numeric verification on final frame.
             if (frameId == 3)

@@ -1,13 +1,19 @@
-// SM 6.6 Bindless Procedural Sky Atmosphere Pixel Shader
-// Physically motivated Rayleigh sky gradient + Mie solar halo + crisp sun disc.
+// SM 6.6 Bindless Hillaire 2020 Sky Atmosphere Pixel Shader
+// Samples prebaked SkyView LUT + analytic sun disc attenuated by Transmittance LUT.
+
+#include "VolumetricCommon.hlsl"
 
 struct SkyRootConstants
 {
-    row_major float4x4 InvViewProj;
-    float3 SunDir;
-    float SunIntensity;
-    float3 SunColor;
-    float SkyExposure;
+    row_major float4x4 InvViewProj; // 16
+    float3 SunDir;                  // 3  (19)
+    float SunIntensity;             // 1  (20)
+    uint SkyViewSrv;                // 1  (21)
+    uint TransmittanceSrv;          // 1  (22)
+    uint ClampSamplerIdx;           // 1  (23)
+    float HorizonElevRad;           // 1  (24)
+    float SkyExposure;              // 1  (25)
+    float3 SunColor;                // 3  (28)
 };
 
 ConstantBuffer<SkyRootConstants> gRoot : register(b0);
@@ -26,37 +32,21 @@ float4 main(PsIn input) : SV_Target0
     float3 dir = normalize((pFar.xyz / max(pFar.w, 1e-6f)) - (pNear.xyz / max(pNear.w, 1e-6f)));
 
     float3 sunDir = normalize(gRoot.SunDir);
-    float up = saturate(dir.y);
-    float mu = dot(dir, sunDir);
+    float3 sky = SampleSkyViewLut(gRoot.SkyViewSrv, gRoot.ClampSamplerIdx, dir, gRoot.HorizonElevRad);
 
-    // Rayleigh-inspired azure zenith fading to warm atmospheric horizon haze.
-    float3 zenithColor = float3(0.09f, 0.24f, 0.72f);
-    float3 midSkyColor = float3(0.24f, 0.50f, 0.92f);
-    float3 horizonColor = float3(0.86f, 0.90f, 0.96f);
-
-    float3 sky = lerp(horizonColor, midSkyColor, pow(up, 0.35f));
-    sky = lerp(sky, zenithColor, pow(up, 0.85f));
-
-    // Slight warm tint near horizon toward the sun azimuth.
-    float horizonFactor = exp(-abs(dir.y) * 5.0f);
-    float sunAzimuthGlow = pow(saturate(mu * 0.5f + 0.5f), 4.0f);
-    sky += gRoot.SunColor * (horizonFactor * sunAzimuthGlow * 0.42f);
-
-    // Henyey-Greenstein Mie forward scattering halo.
-    const float g = 0.78f;
-    float g2 = g * g;
-    float hg = (1.0f - g2) / max(4.0f * 3.14159265f * pow(max(1.0f + g2 - 2.0f * g * mu, 1e-4f), 1.5f), 1e-4f);
-    sky += gRoot.SunColor * hg * 0.14f;
-
-    // Crisp solar disc.
-    float sunDisc = smoothstep(0.99935f, 0.99975f, mu);
-    sky += gRoot.SunColor * sunDisc * gRoot.SunIntensity;
-
-    // Gentle ground bounce below horizon.
-    if (dir.y < 0.0f)
+    // Analytic solar disc attenuated by atmospheric transmittance LUT.
+    float sunDot = dot(dir, sunDir);
+    float sunDisc = smoothstep(0.99985f, 0.99997f, sunDot);
+    if (sunDisc > 0.0f && dir.y > -gRoot.HorizonElevRad)
     {
-        float groundT = saturate(-dir.y * 4.0f);
-        sky = lerp(horizonColor * 0.55f, float3(0.14f, 0.12f, 0.10f), groundT);
+        float3 sunTrans = SampleTransmittanceLut(
+            gRoot.TransmittanceSrv,
+            gRoot.ClampSamplerIdx,
+            ATMO_DEFAULT_PLANET_RADIUS_M + ATMO_DEFAULT_OBSERVER_ALT_M,
+            sunDir.y,
+            ATMO_DEFAULT_PLANET_RADIUS_M,
+            ATMO_DEFAULT_ATMO_RADIUS_M);
+        sky += gRoot.SunColor * sunTrans * (sunDisc * gRoot.SunIntensity);
     }
 
     return float4(sky * gRoot.SkyExposure, 1.0f);

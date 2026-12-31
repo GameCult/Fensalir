@@ -8,8 +8,10 @@ using Vortice.Mathematics;
 namespace Fensalir.D3D12;
 
 /// <summary>
-/// Renders a procedural Rayleigh + Mie sky atmosphere fullscreen triangle at Reverse-Z depth == 0.0f
+/// Renders a Hillaire 2020 LUT-backed sky atmosphere fullscreen triangle at Reverse-Z depth == 0.0f
 /// so only uncovered sky pixels are shaded.
+/// Expects <see cref="AtmospherePass"/> LUTs in <see cref="ResourceStates.Common"/> and restores them
+/// to <see cref="ResourceStates.Common"/> after drawing so async compute re-bakes remain safe.
 /// </summary>
 public sealed unsafe class SkyPass : IDisposable
 {
@@ -61,11 +63,23 @@ public sealed unsafe class SkyPass : IDisposable
         ID3D12GraphicsCommandList commandList,
         PbrMeshPass pbrPass,
         Matrix4x4 invViewProj,
+        AtmospherePass atmospherePass,
         Vector3 directionToSun,
-        Vector3 sunColor,
         float sunIntensity = 18.0f,
-        float skyExposure = 1.45f)
+        float skyExposure = 1.45f,
+        Vector3? sunColor = null)
     {
+        ArgumentNullException.ThrowIfNull(commandList);
+        ArgumentNullException.ThrowIfNull(pbrPass);
+        ArgumentNullException.ThrowIfNull(atmospherePass);
+
+        atmospherePass.SkyViewTex.Transition(
+            commandList,
+            ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
+        atmospherePass.TransmittanceTex.Transition(
+            commandList,
+            ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
+
         pbrPass.HdrColor.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthRead);
 
@@ -83,11 +97,19 @@ public sealed unsafe class SkyPass : IDisposable
             InvViewProj = invViewProj,
             SunDir = Vector3.Normalize(directionToSun),
             SunIntensity = sunIntensity,
-            SunColor = sunColor,
+            SkyViewSrv = atmospherePass.SkyViewSrv.Index,
+            TransmittanceSrv = atmospherePass.TransmittanceSrv.Index,
+            ClampSamplerIdx = atmospherePass.ClampSamplerIdx,
+            HorizonElevRad = atmospherePass.HorizonElevRad,
             SkyExposure = skyExposure,
+            SunColor = sunColor ?? new Vector3(1.0f, 0.98f, 0.94f),
         };
-        commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
+        commandList.SetGraphicsRoot32BitConstants(0, 28, &rc, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
+
+        // Restore LUTs to Common so AsyncComputeQueue can re-bake cleanly on any future frame.
+        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.Common);
+        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.Common);
     }
 
     public void Dispose()
@@ -104,10 +126,14 @@ public sealed unsafe class SkyPass : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct SkyRootConstants
     {
-        public Matrix4x4 InvViewProj;
-        public Vector3 SunDir;
-        public float SunIntensity;
-        public Vector3 SunColor;
-        public float SkyExposure;
+        public Matrix4x4 InvViewProj;    // 16
+        public Vector3 SunDir;           // 3  (19)
+        public float SunIntensity;       // 1  (20)
+        public uint SkyViewSrv;          // 1  (21)
+        public uint TransmittanceSrv;    // 1  (22)
+        public uint ClampSamplerIdx;     // 1  (23)
+        public float HorizonElevRad;     // 1  (24)
+        public float SkyExposure;        // 1  (25)
+        public Vector3 SunColor;         // 3  (28)
     }
 }

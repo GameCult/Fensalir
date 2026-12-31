@@ -379,6 +379,7 @@ public sealed class Cut5TaaAndIndirectTests
         using var frameRing = new FrameRing(device.Device);
         using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
         using var skyPass = new SkyPass(device, bindless);
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(Vector3.Normalize(new Vector3(0.2f, 0.85f, 0.5f))), frameCount: frameRing.FrameCount);
         using var taaPass = new TaaPass(device, bindless, w, h);
         using var indirectPass = new IndirectDrawPass(device, bindless, maxInstances: 8, maxTemplates: 2, frameCount: frameRing.FrameCount);
 
@@ -513,7 +514,9 @@ public sealed class Cut5TaaAndIndirectTests
                 indirectPass.RecordCull(cmd, slot.Index, camSrv, instances, templates);
                 pbrPass.RecordIndirectDepthPrepass(cmd, slot.Index, indirectPass, 8, clearDepth: true, transitionForComputeRead: false);
                 pbrPass.RecordIndirect(cmd, slot.Index, indirectPass, 8, new Color4(0f, 0f, 0f, 1f), usedDepthPrepass: true, clearTargets: true);
-                skyPass.Record(cmd, pbrPass, invViewProj, sunDir, new Vector3(1f, 0.95f, 0.88f), sunIntensity: 16f, skyExposure: 1.4f);
+                atmospherePass.SetSunDirection(sunDir);
+                atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
+                skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity: 16f, skyExposure: 1.4f, sunColor: new Vector3(1f, 0.95f, 0.88f));
 
                 taaPass.Record(
                     cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
@@ -681,6 +684,7 @@ public sealed class Cut5TaaAndIndirectTests
         using var contactShadowPass = new ContactShadowPass(device, bindless, Width, Height, frameCount: frameRing.FrameCount);
         using var lightClusterPass = new LightClusterPass(device, bindless, Width, Height, frameCount: frameRing.FrameCount);
         using var skyPass = new SkyPass(device, bindless);
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(Vector3.Normalize(new Vector3(0.18f, 0.96f, 0.16f))), frameCount: frameRing.FrameCount);
         using var taaPass = new TaaPass(device, bindless, Width, Height);
         using var postPass = new PostPass(device, bindless, Width, Height);
         using var thingPass = new ThingOverlayPass(
@@ -880,7 +884,9 @@ public sealed class Cut5TaaAndIndirectTests
                 jitterNdc: jitterNdc,
                 prevJitterNdc: prevJitterNdc);
 
-            skyPass.Record(cmdMain, pbrPass, invViewProjUnjittered, sunDir, sunColor, sunIntensity: 18.0f, skyExposure: 1.55f);
+            atmospherePass.SetSunDirection(sunDir);
+            atmospherePass.RecordComputeIfDirty(cmdMain, slot.Index);
+            skyPass.Record(cmdMain, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity: 18.0f, skyExposure: 1.55f, sunColor: sunColor);
 
             // Cut 5: Halton-jittered TAA + RCAS sharpening
             taaPass.Record(

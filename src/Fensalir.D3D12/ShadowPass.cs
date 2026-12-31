@@ -434,7 +434,7 @@ public sealed unsafe class ShadowPass : IDisposable
             }
         }
 
-        shadowArray.Transition(commandList, ResourceStates.PixelShaderResource);
+        shadowArray.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
         return shadowDataSrvs[frameSlotIndex];
     }
 

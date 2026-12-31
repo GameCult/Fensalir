@@ -77,6 +77,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private D3D12TrackedResource? velocityTarget;
     private D3D12TrackedResource? depthTarget;
     private BindlessSrv hdrColorSrv = BindlessSrv.Invalid;
+    private BindlessUav hdrColorUav = BindlessUav.Invalid;
     private BindlessSrv velocitySrv = BindlessSrv.Invalid;
     private BindlessSrv depthSrv = BindlessSrv.Invalid;
 
@@ -257,7 +258,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             dsvHeap.Name = "Fensalir.PbrDsvHeap";
             dsvIncrementSize = fensalirDevice.Device.GetDescriptorHandleIncrementSize(DescriptorHeapType.DepthStencilView);
 
-            (hdrColor, hdrColorSrv, velocityTarget, velocitySrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
+            (hdrColor, hdrColorSrv, hdrColorUav, velocityTarget, velocitySrv, depthTarget, depthSrv) = CreateTargets(fensalirDevice.Device, Width, Height);
 
             var instStride = (ulong)Unsafe.SizeOf<PbrInstanceGpu>();
             var camStride = (ulong)Unsafe.SizeOf<PbrFrameCameraGpu>();
@@ -352,6 +353,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public uint Height { get; private set; }
     public D3D12TrackedResource HdrColor => hdrColor!;
     public BindlessSrv HdrColorSrv => hdrColorSrv;
+    public BindlessUav HdrColorUav => hdrColorUav;
     public D3D12TrackedResource VelocityTarget => velocityTarget!;
     public BindlessSrv VelocitySrv => velocitySrv;
     public D3D12TrackedResource DepthTarget => depthTarget!;
@@ -926,6 +928,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private (
         D3D12TrackedResource Color,
         BindlessSrv ColorSrv,
+        BindlessUav ColorUav,
         D3D12TrackedResource Velocity,
         BindlessSrv VelocitySrv,
         D3D12TrackedResource Depth,
@@ -942,7 +945,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             mipLevels: 1,
             sampleCount: 1,
             sampleQuality: 0,
-            flags: ResourceFlags.AllowRenderTarget);
+            flags: ResourceFlags.AllowRenderTarget | ResourceFlags.AllowUnorderedAccess);
         var colorRes = device.CreateCommittedResource(
             HeapType.Default,
             colorDesc,
@@ -956,6 +959,12 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
             Shader4ComponentMapping = ShaderComponentMapping.Default,
             Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+        var colorUav = bindless.AllocateUav(colorRes, null, new UnorderedAccessViewDescription
+        {
+            Format = HdrFormat,
+            ViewDimension = UnorderedAccessViewDimension.Texture2D,
+            Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
         });
 
         var velDesc = ResourceDescription.Texture2D(
@@ -1028,7 +1037,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
         });
 
-        return (colorTracked, srv, velTracked, vSrv, depthTracked, dSrv);
+        return (colorTracked, srv, colorUav, velTracked, vSrv, depthTracked, dSrv);
     }
 
     public void Dispose()
@@ -1083,6 +1092,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
         {
             bindless.Free(velocitySrv);
             velocitySrv = BindlessSrv.Invalid;
+        }
+        if (hdrColorUav.IsValid)
+        {
+            bindless.Free(hdrColorUav);
+            hdrColorUav = BindlessUav.Invalid;
         }
         if (hdrColorSrv.IsValid)
         {

@@ -40,7 +40,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);
     float r0 = lerp(e.RadiusA, e.RadiusB, tCenter);
-    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * 1.35f + 0.15f)
+    if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * 1.5f + 0.20f)
     {
         return true;
     }
@@ -50,7 +50,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     float tBox = ClosestPointOnSegmentT(boxPt, e.PosA, e.PosB);
     float3 p1 = lerp(e.PosA, e.PosB, tBox);
     float r1 = lerp(e.RadiusA, e.RadiusB, tBox);
-    return DistanceToAabb(p1, boxMin, boxMax) <= r1 * 1.35f + 0.15f;
+    return DistanceToAabb(p1, boxMin, boxMax) <= r1 * 1.5f + 0.20f;
 }
 
 [numthreads(4, 4, 4)]
@@ -131,6 +131,8 @@ void InjectEmitters(
     float3 worldPos = params.BrickOrigin + (float3(groupId) + brickLocal) * brickSize;
 
     // Smooth noise-free capsule SDF accumulation (single-pass RtD displacement runs at march time).
+    // Also track the nearest active emitter across all distances so outer/apron voxels inside
+    // an allocated brick never snap emitterRadius to 0.45f or cause an invNoiseScale shear spike.
     float wSum = 0.0f;
     float weightedDensity = 0.0f;
     float weightedTemp = 0.0f;
@@ -138,6 +140,13 @@ void InjectEmitters(
     float weightedBoost = 0.0f;
     float3 weightedColor = 0.0f;
     float minDistNorm = 1.5f;
+
+    float nearestDistNorm = 1e9f;
+    float nearestDensity = 0.0f;
+    float nearestTempK = 0.0f;
+    float nearestRadius = 1.0f;
+    float3 nearestAlbedo = float3(0.5f, 0.5f, 0.5f);
+    float nearestBoost = 0.0f;
 
     for (uint i = 0u; i < gRoot.EmitterCount; i++)
     {
@@ -147,18 +156,29 @@ void InjectEmitters(
         float radius = max(lerp(e.RadiusA, e.RadiusB, t), 0.05f);
         float dist = length(worldPos - segPt);
         float distNorm = dist / radius;
-        if (distNorm >= 1.5f)
-        {
-            continue;
-        }
-
-        minDistNorm = min(minDistNorm, distNorm);
 
         float coreDensity = max(e.Density, 0.0f);
         if (e.TypeAndFlags == 2u) // RetroPlume taper along capsule
         {
             coreDensity *= (1.0f - 0.25f * t);
         }
+
+        if (distNorm < nearestDistNorm)
+        {
+            nearestDistNorm = distNorm;
+            nearestDensity = coreDensity;
+            nearestTempK = e.TempK;
+            nearestRadius = radius;
+            nearestAlbedo = saturate(e.Tint);
+            nearestBoost = e.EmissiveBoost;
+        }
+
+        if (distNorm >= 1.5f)
+        {
+            continue;
+        }
+
+        minDistNorm = min(minDistNorm, distNorm);
 
         if (coreDensity <= 1e-5f)
         {
@@ -203,7 +223,13 @@ void InjectEmitters(
     }
     else
     {
-        densityAtlas[dst] = float4(0.0f, 0.0f, 0.45f, 1.5f);
-        colorAtlas[dst] = float4(0.5f, 0.5f, 0.5f, 0.0f);
+        densityAtlas[dst] = float4(
+            nearestDensity,
+            nearestTempK,
+            nearestRadius,
+            min(2.0f, nearestDistNorm));
+        colorAtlas[dst] = float4(
+            nearestAlbedo,
+            saturate(nearestBoost / 12.0f));
     }
 }

@@ -20,15 +20,6 @@ public sealed class Cut7RestirAndSssTests
     private const uint ProofHeight = 720;
     private const string SponzaGltfPath = @"F:\Temp\sponza\Models\Sponza\glTF\Sponza.gltf";
 
-    // Exact courtyard brazier bowl centers measured from Khronos Sponza glTF primitives 73-80.
-    private static readonly Vector3[] SponzaBrazierCenters =
-    [
-        new( 3.90f, 1.55f, -1.76f),
-        new(-4.95f, 1.55f, -1.76f),
-        new(-4.95f, 1.55f,  1.15f),
-        new( 3.90f, 1.55f,  1.15f),
-    ];
-
     [Fact]
     public void ContactShadowPass_ScreenSpaceMarch_ScalesFromNearGrassToHorizonBuilding()
     {
@@ -382,33 +373,41 @@ public sealed class Cut7RestirAndSssTests
                 albedo: new Vector3(0.42f, 0.50f, 0.72f), phaseG: 0.55f, noiseAmplitude: 0.30f);
             var clouds = CloudParamsGpu.Cumulus(cover: 0.45f, lowCover: 0.50f, highCover: 0.30f, elapsedTime: 2.0f);
 
-            // 2 freestanding wrought-iron basket braziers in Sponza's foreground colonnade aisle (~5.8-6.3m ahead).
+            // 2 freestanding wrought-iron basket braziers tucked into Sponza's shadowed side colonnade galleries
+            // behind the stone pillars (visible through the colonnade openings, spilling firelight onto the floor).
             var freestandingBrazierBases = new[]
             {
-                new Vector3(-1.40f, 0.0f, -1.95f),
-                new Vector3(-1.00f, 0.0f,  1.45f),
+                new Vector3(0.45f, 0.0f, -3.35f),
+                new Vector3(0.85f, 0.0f,  2.95f),
             };
 
-            // Fire emitters + smoke wisps: strong licking flames inside the 2 freestanding iron baskets,
-            // plus smaller embers/flames in the 4 courtyard stone bowls for corridor depth.
+            // Only the 2 distant rear courtyard hanging bowls (foreground corner bowls removed to declutter frame).
+            var distantCourtyardBowls = new[]
+            {
+                new Vector3(3.90f, 1.55f, -1.76f),
+                new Vector3(3.90f, 1.55f,  1.15f),
+            };
+
+            // Fire emitters + smoke wisps: roaring flames inside the 2 shadowed side-colonnade iron baskets,
+            // plus smaller flames in the 2 distant rear hanging bowls for corridor depth.
             var sponzaBrickCfg = new VolumetricBrickmapConfig(new Vector3(-16f, -1f, -16f), 1.0f);
-            var emitters = new List<VolumetricEmitterGpu>(12);
+            var emitters = new List<VolumetricEmitterGpu>(8);
             foreach (var basePos in freestandingBrazierBases)
             {
                 var bowl = basePos + new Vector3(0f, 0.68f, 0f);
                 emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
                     bowl,
-                    bowl + new Vector3(0f, 0.92f, 0f),
-                    nozzleRadius: 0.34f,
-                    endRadius: 0.18f,
-                    tempK: 2850f,
-                    density: 2.55f,
-                    emissiveBoost: 7.5f));
+                    bowl + new Vector3(0f, 1.05f, 0f),
+                    nozzleRadius: 0.36f,
+                    endRadius: 0.20f,
+                    tempK: 2900f,
+                    density: 2.65f,
+                    emissiveBoost: 8.5f));
                 emitters.Add(VolumetricEmitterGpu.CreateSmoke(
-                    bowl + new Vector3(0f, 0.78f, 0f), bowl + new Vector3(0.16f, 2.55f, 0.05f),
-                    radiusA: 0.28f, radiusB: 0.68f, density: 0.72f));
+                    bowl + new Vector3(0f, 0.85f, 0f), bowl + new Vector3(0.14f, 2.75f, 0.06f),
+                    radiusA: 0.28f, radiusB: 0.70f, density: 0.70f));
             }
-            foreach (var center in SponzaBrazierCenters)
+            foreach (var center in distantCourtyardBowls)
             {
                 emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
                     center + new Vector3(0f, 0.05f, 0f),
@@ -420,14 +419,14 @@ public sealed class Cut7RestirAndSssTests
                     emissiveBoost: 5.5f));
             }
 
-            // Helper to generate 64 flickering flame-voxel VPLs: 24 per hero freestanding brazier + 4 per courtyard bowl.
+            // Helper to generate 64 flickering flame-voxel VPLs: 24 per shadowed iron brazier + 8 per distant rear bowl.
             RestirLightGpu[] BuildBrazierVpls(uint frameIndex)
             {
                 var vpls = new RestirLightGpu[64];
                 var idx = 0;
                 for (var b = 0; b < freestandingBrazierBases.Length; b++)
                 {
-                    var c = freestandingBrazierBases[b] + new Vector3(0f, 0.86f, 0f);
+                    var c = freestandingBrazierBases[b] + new Vector3(0f, 0.88f, 0f);
                     for (var k = 0; k < 24; k++)
                     {
                         var phase = frameIndex * 0.42f + idx * 1.37f;
@@ -441,25 +440,25 @@ public sealed class Cut7RestirAndSssTests
                             (k % 4) / 3.0f);
                         vpls[idx++] = RestirLightGpu.CreatePoint(
                             c + new Vector3(MathF.Cos(angle) * r, hOff, MathF.Sin(angle) * r),
-                            range: 14.0f,
+                            range: 16.0f,
                             color: warmColor,
-                            intensity: 2.4f * flicker,
+                            intensity: 3.1f * flicker,
                             radius: 0.20f);
                     }
                 }
-                for (var b = 0; b < SponzaBrazierCenters.Length; b++)
+                for (var b = 0; b < distantCourtyardBowls.Length; b++)
                 {
-                    var c = SponzaBrazierCenters[b];
-                    for (var k = 0; k < 4; k++)
+                    var c = distantCourtyardBowls[b];
+                    for (var k = 0; k < 8; k++)
                     {
                         var phase = frameIndex * 0.38f + idx * 1.21f;
-                        var angle = k * (MathF.Tau / 4.0f) + MathF.Sin(phase) * 0.2f;
+                        var angle = k * (MathF.Tau / 8.0f) + MathF.Sin(phase) * 0.2f;
                         var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.5f);
                         vpls[idx++] = RestirLightGpu.CreatePoint(
                             c + new Vector3(MathF.Cos(angle) * 0.18f, 0.32f, MathF.Sin(angle) * 0.18f),
                             range: 12.0f,
                             color: new Vector3(1.0f, 0.56f, 0.16f),
-                            intensity: 3.2f * flicker,
+                            intensity: 2.8f * flicker,
                             radius: 0.24f);
                     }
                 }
@@ -696,8 +695,8 @@ public sealed class Cut7RestirAndSssTests
             var clouds = CloudParamsGpu.Cumulus(cover: 0.58f, lowCover: 0.65f, highCover: 0.30f, elapsedTime: 6.5f);
 
             // Hero 3.5m fireball + rising velvety dark charcoal smoke skirt and dust collar.
-            // 1.5m brick size keeps the entire expanded (1.35r + 0.15m) plume well under BRICK_MAX_COUNT = 512.
-            var brickCfg = new VolumetricBrickmapConfig(new Vector3(-24f, -2f, -24f), 1.5f);
+            // 2.0m brick size keeps the entire expanded (1.5r + 0.20m) plume safely under BRICK_MAX_COUNT = 512.
+            var brickCfg = new VolumetricBrickmapConfig(new Vector3(-32f, -2f, -32f), 2.0f);
             var emitters = new[]
             {
                 // Primary blazing 3.5m fireball core
@@ -769,6 +768,7 @@ public sealed class Cut7RestirAndSssTests
             var drawItems = new[] { new PbrMeshPass.DrawItem(ground, Matrix4x4.Identity) };
             var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, ProofWidth, ProofHeight, out var hdrSize);
             using var hdrReadback = CreateReadback(device.Device, hdrSize);
+            using var allocReadback = CreateReadback(device.Device, 4);
 
             taaPass.ResetHistory();
             restirPass.ResetHistory();
@@ -831,6 +831,10 @@ public sealed class Cut7RestirAndSssTests
                 if (frameIndex == 7)
                 {
                     CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
+                    var prevAllocState = volumetricPass.BrickAllocCounter.State;
+                    volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.CopySource);
+                    cmd.CopyBufferRegion(allocReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
+                    volumetricPass.BrickAllocCounter.Transition(cmd, prevAllocState);
                 }
 
                 taaPass.Record(
@@ -859,6 +863,22 @@ public sealed class Cut7RestirAndSssTests
             device.WaitForIdle();
             var errors = device.DrainValidationErrors();
             Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in Cut 7b Hero Fireball proof, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            uint allocatedBricks;
+            {
+                var allocSpan = allocReadback.Map<byte>(0, 4);
+                try
+                {
+                    allocatedBricks = BinaryPrimitives.ReadUInt32LittleEndian(allocSpan);
+                }
+                finally
+                {
+                    allocReadback.Unmap(0, null);
+                }
+            }
+            Assert.True(
+                allocatedBricks > 0 && allocatedBricks <= VolumetricBrickmapConfig.MaxBricks,
+                $"Hero fireball brick pool overflow or empty: allocated={allocatedBricks} / {VolumetricBrickmapConfig.MaxBricks}");
 
             Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
             var bgra = device.ReadHeadlessBgraPixels();

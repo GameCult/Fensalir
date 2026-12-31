@@ -295,7 +295,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             if (max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
                 float brickLen = dBrickExit - dBrickEnter;
-                int brickSteps = clamp(int(ceil(brickLen / 0.55f)), 8, 64);
+                float targetStep = (params.BrickWorldSize <= 1.25f) ? 0.28f : max(0.28f, params.BrickWorldSize * 0.30f);
+                int minSteps = (params.BrickWorldSize <= 1.25f) ? 12 : 8;
+                int maxSteps = (params.BrickWorldSize <= 1.25f) ? 96 : 64;
+                int brickSteps = clamp(int(ceil(brickLen / targetStep)), minSteps, maxSteps);
                 float brickDs = brickLen / float(brickSteps);
                 for (int i = 0; i < brickSteps; i++)
                 {

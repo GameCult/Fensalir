@@ -487,7 +487,10 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
         {
-            int2 prevPx = clamp(int2(prevUv * traceSize), int2(0, 0), int2(int(p.Width) - 1, int(p.Height) - 1));
+            int2 prevPx = clamp(
+                int2(round((prevUv * fullSize - 0.5f) / float(max(p.Scale, 1u)))),
+                int2(0, 0),
+                int2(int(p.Width) - 1, int(p.Height) - 1));
             Texture2D<float> prevDepthTex = ResourceDescriptorHeap[p.PrevDepthSrv];
             Texture2D<float4> prevNormTex = ResourceDescriptorHeap[p.PrevNormalSrv];
             float prevRawDepth = prevDepthTex.Load(int3(prevPx, 0));

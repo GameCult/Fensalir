@@ -219,8 +219,8 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
         {
-            // 2x2 bilateral bilinear temporal reprojection to eliminate +/-0.5px snapping/swimming.
-            float2 prevPos = prevUv * size - 0.5f;
+            // 2x2 bilateral bilinear temporal reprojection aligned to TraceToFullPx (exact identity at velocity=0).
+            float2 prevPos = (prevUv * fullSize - 0.5f) / float(max(p.Scale, 1u));
             float2 p0f = floor(prevPos);
             float2 f = prevPos - p0f;
             int2 p0 = int2(p0f);
@@ -583,7 +583,7 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
         Texture2D<float4> halfNormTex = ResourceDescriptorHeap[p.CurrNormalSrv];
 
         float scaleF = float(p.Scale);
-        float2 halfPos = (float2(px) + 0.5f) / scaleF - 0.5f;
+        float2 halfPos = float2(px) / scaleF;
         float2 h0f = floor(halfPos);
         float2 f = halfPos - h0f;
         int2 h0 = int2(h0f);

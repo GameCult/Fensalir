@@ -551,10 +551,12 @@ public static class SponzaShowcaseRunner
                 restirPass = new(
                     device, bindless, width, height,
                     sharedBlueNoise: blueNoise,
-                    frameCount: frameRing.FrameCount);
+                    frameCount: frameRing.FrameCount,
+                    scale: RestirScale.Half);
                 restirDenoiser = new(
                     device, bindless, width, height,
-                    frameCount: frameRing.FrameCount);
+                    frameCount: frameRing.FrameCount,
+                    scale: RestirScale.Half);
                 taaPass = new(device, bindless, width, height);
                 postPass = new(device, bindless, width, height);
 
@@ -602,10 +604,12 @@ public static class SponzaShowcaseRunner
                     restirPass = new RestirDiPass(
                         device, bindless, newW, newH,
                         sharedBlueNoise: blueNoise,
-                        frameCount: frameRing.FrameCount);
+                        frameCount: frameRing.FrameCount,
+                        scale: RestirScale.Half);
                     restirDenoiser = new RestirDenoiserPass(
                         device, bindless, newW, newH,
-                        frameCount: frameRing.FrameCount);
+                        frameCount: frameRing.FrameCount,
+                        scale: RestirScale.Half);
                     taaPass = new TaaPass(device, bindless, newW, newH);
                     postPass = new PostPass(device, bindless, newW, newH);
                     thingPass = thingAvailable

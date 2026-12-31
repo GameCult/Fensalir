@@ -307,7 +307,7 @@ float3 EvaluateMarshFog(float2 uv, float t, float waterMode)
     float n0 = Perlin2DGrad(float2(uv.x * 5.6f + t * 0.028f, uv.y * 10.2f - t * 0.014f)).x;
     float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 12.4f - t * 0.044f, uv.y * 19.0f + t * 0.018f))).x;
     float wisp = saturate(0.44f + 0.88f * (n0 * 0.66f + n1 * 0.34f));
-    wisp = pow(smoothstep(0.20f, 0.90f, wisp), 1.45f);
+    wisp = pow(max(smoothstep(0.20f, 0.90f, wisp), 1e-6f), 1.45f);
 
     // Cold petrol-teal misty flank veil (zero magenta flood in the water!)
     float mistZone = exp(-Sq((dx - 0.34f) / 0.19f));

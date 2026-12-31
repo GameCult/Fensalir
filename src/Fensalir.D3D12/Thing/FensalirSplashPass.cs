@@ -29,13 +29,13 @@ public sealed unsafe class FensalirSplashPass : IDisposable
     private D3D12TrackedResource? cathedralTracked;
     private ID3D12DescriptorHeap? cathedralRtvHeap;
     private CpuDescriptorHandle cathedralRtv;
-    private BindlessSrv cathedralSrv;
+    private BindlessSrv cathedralSrv = BindlessSrv.Invalid;
 
     private const uint BloomMipLevels = 6;
     private readonly uint bloomBaseWidth;
     private readonly uint bloomBaseHeight;
     private ID3D12Resource? cathedralBloomTex;
-    private BindlessSrv cathedralBloomSrv;
+    private BindlessSrv cathedralBloomSrv = BindlessSrv.Invalid;
     private readonly BindlessSrv[] cathedralBloomMipSrvs = new BindlessSrv[BloomMipLevels];
     private readonly BindlessUav[] cathedralBloomMipUavs = new BindlessUav[BloomMipLevels];
     private readonly ResourceStates[] cathedralBloomMipStates = new ResourceStates[BloomMipLevels];
@@ -46,10 +46,10 @@ public sealed unsafe class FensalirSplashPass : IDisposable
     private ID3D12Resource? envMapTex;
     private ID3D12Resource? envMapUpload;
     private D3D12TrackedResource? envMapTracked;
-    private BindlessSrv envMapSrv;
+    private BindlessSrv envMapSrv = BindlessSrv.Invalid;
     private bool envMapDirty = true;
 
-    private BindlessSampler linearClampSampler;
+    private BindlessSampler linearClampSampler = BindlessSampler.Invalid;
     private ID3D12PipelineState? waterPso;
 
     private bool cathedralDirty = true;
@@ -76,6 +76,8 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         this.frameCount = Math.Max(1, frameCount);
         bloomBaseWidth = Math.Max(1u, this.width / 2u);
         bloomBaseHeight = Math.Max(1u, this.height / 2u);
+        Array.Fill(cathedralBloomMipSrvs, BindlessSrv.Invalid);
+        Array.Fill(cathedralBloomMipUavs, BindlessUav.Invalid);
 
         try
         {
@@ -553,7 +555,7 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         if (cathedralBloomSrv.IsValid)
         {
             bindless.Free(cathedralBloomSrv);
-            cathedralBloomSrv = default;
+            cathedralBloomSrv = BindlessSrv.Invalid;
         }
 
         for (var mip = 0; mip < BloomMipLevels; mip++)
@@ -561,13 +563,13 @@ public sealed unsafe class FensalirSplashPass : IDisposable
             if (cathedralBloomMipSrvs[mip].IsValid)
             {
                 bindless.Free(cathedralBloomMipSrvs[mip]);
-                cathedralBloomMipSrvs[mip] = default;
+                cathedralBloomMipSrvs[mip] = BindlessSrv.Invalid;
             }
 
             if (cathedralBloomMipUavs[mip].IsValid)
             {
                 bindless.Free(cathedralBloomMipUavs[mip]);
-                cathedralBloomMipUavs[mip] = default;
+                cathedralBloomMipUavs[mip] = BindlessUav.Invalid;
             }
         }
 
@@ -577,13 +579,13 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         if (linearClampSampler.IsValid)
         {
             bindless.Free(linearClampSampler);
-            linearClampSampler = default;
+            linearClampSampler = BindlessSampler.Invalid;
         }
 
         if (envMapSrv.IsValid)
         {
             bindless.Free(envMapSrv);
-            envMapSrv = default;
+            envMapSrv = BindlessSrv.Invalid;
         }
 
         envMapUpload?.Dispose();
@@ -595,7 +597,7 @@ public sealed unsafe class FensalirSplashPass : IDisposable
         if (cathedralSrv.IsValid)
         {
             bindless.Free(cathedralSrv);
-            cathedralSrv = default;
+            cathedralSrv = BindlessSrv.Invalid;
         }
 
         cathedralRtvHeap?.Dispose();

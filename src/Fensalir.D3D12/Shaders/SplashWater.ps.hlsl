@@ -238,14 +238,39 @@ float3 SampleCathedralBloom(Texture2D<float4> bloomTex, SamplerState smp, float2
     return sum * strength;
 }
 
+// Ultra-subtle dark smoky charcoal-teal upper-cathedral shroud (zero bright side-blobs, outer sky stays obsidian!)
+float4 EvaluateUpperShroud(float2 uv, float t)
+{
+    float dx = abs(uv.x - 0.5f);
+    // Smooth wide dome centered tightly around the cathedral silhouette (no twin blobs!)
+    float xMask = exp(-Sq(dx / 0.165f)) * smoothstep(0.35f, 0.18f, dx);
+    float yMask = smoothstep(0.58f, 0.34f, uv.y) * smoothstep(0.0f, 0.16f, uv.y);
+    float upperVeil = smoothstep(0.50f, 0.06f, uv.y) * smoothstep(0.34f, 0.08f, dx);
+
+    float n0 = Perlin2DGrad(float2(uv.x * 3.8f + t * 0.015f, uv.y * 5.2f - t * 0.010f)).x;
+    float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 8.6f - t * 0.022f, uv.y * 11.4f + t * 0.014f))).x;
+    float mist = saturate(0.46f + 0.62f * (n0 * 0.68f + n1 * 0.32f));
+    mist = smoothstep(0.22f, 0.94f, mist);
+
+    // Very dark smoky obsidian-teal (#030A0F - #07161E) — wraps spires gently without painting blue clouds
+    float3 fogCol = lerp(float3(0.0008f, 0.0022f, 0.0036f), float3(0.0026f, 0.0078f, 0.0112f), mist);
+
+    // Veil density softly dissolves upper/outer spire tips while keeping the razor central beam completely clear!
+    float beamClear = exp(-Sq(dx / 0.0048f));
+    float sideVeil = smoothstep(0.05f, 0.22f, dx);
+    float veilAlpha = saturate((upperVeil * (0.28f + 0.42f * sideVeil) * (0.68f + 0.45f * mist)) * (1.0f - beamClear));
+
+    return float4(fogCol * (xMask * yMask * (0.55f + 0.65f * mist)), veilAlpha);
+}
+
 // Cheap 2-octave scrolled Perlin drifting marsh fog hugging LOW along the waterline & spire bases
 float3 EvaluateMarshFog(float2 uv, float t)
 {
     float dx = abs(uv.x - 0.5f);
     float dyH = uv.y - gSplash.HorizonY;
 
-    float fogBand = exp(-Sq((dyH + 0.008f) / 0.048f));
-    float lowSkim = exp(-Sq((dyH - 0.004f) / 0.022f));
+    float fogBand = exp(-Sq((dyH + 0.012f) / 0.068f));
+    float lowSkim = exp(-Sq((dyH - 0.004f) / 0.024f));
     if (fogBand < 0.004f && lowSkim < 0.004f)
     {
         return 0.0f;
@@ -254,17 +279,17 @@ float3 EvaluateMarshFog(float2 uv, float t)
     float n0 = Perlin2DGrad(float2(uv.x * 5.4f + t * 0.032f, uv.y * 9.5f - t * 0.015f)).x;
     float n1 = Perlin2DGrad(mul(kOctRot, float2(uv.x * 11.8f - t * 0.048f, uv.y * 18.0f + t * 0.020f))).x;
     float wisp = saturate(0.45f + 0.85f * (n0 * 0.66f + n1 * 0.34f));
-    wisp = pow(smoothstep(0.20f, 0.92f, wisp), 1.65f);
+    wisp = pow(smoothstep(0.20f, 0.92f, wisp), 1.55f);
 
     float cyanZone = exp(-Sq(dx / 0.095f));
-    float magZone  = exp(-Sq((dx - 0.195f) / 0.085f));
-    float mistZone = exp(-Sq((dx - 0.35f) / 0.16f));
+    float magZone  = exp(-Sq((dx - 0.195f) / 0.088f));
+    float mistZone = exp(-Sq((dx - 0.37f) / 0.16f));
 
-    float3 fogCol = float3(0.038f, 0.066f, 0.132f) * mistZone * 0.85f
-        + float3(0.065f, 0.48f, 0.68f) * cyanZone * 0.42f
+    float3 fogCol = float3(0.032f, 0.062f, 0.118f) * mistZone * 0.96f
+        + float3(0.065f, 0.48f, 0.68f) * cyanZone * 0.40f
         + float3(0.76f, 0.14f, 0.42f) * magZone * 0.38f;
 
-    return fogCol * (fogBand * 0.80f + lowSkim * 0.62f) * wisp;
+    return fogCol * (fogBand * 0.88f + lowSkim * 0.64f) * wisp;
 }
 
 float3 VolumetricAtmosphere(float2 uv, float t)
@@ -276,10 +301,10 @@ float3 VolumetricAtmosphere(float2 uv, float t)
 
     float3 col = 0.0f;
 
-    // Soft teal-cyan cathedral radiance behind the crystalline diamond spine
-    float coreX = exp(-Sq(dx) / 0.0028f);
-    float coreY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.14f)) / 0.24f));
-    col += float3(0.024f, 0.34f, 0.48f) * (coreX * coreY * 0.44f * pulse);
+    // Soft teal-cyan cathedral radiance behind the crystalline diamond spine (tighter so obsidian spires pop!)
+    float coreX = exp(-Sq(dx) / 0.0018f);
+    float coreY = exp(-Sq((uv.y - (gSplash.HorizonY - 0.13f)) / 0.22f));
+    col += float3(0.018f, 0.28f, 0.40f) * (coreX * coreY * 0.36f * pulse);
 
     // Rich electric-cyan sanctuary glow inside the lower diamond stack
     float lowerX = exp(-Sq(dx) / 0.00090f);
@@ -304,10 +329,10 @@ float3 VolumetricAtmosphere(float2 uv, float t)
     col += float3(1.18f, 0.15f, 0.56f) * (magPoolA * magYLow * 0.50f * pulse);
     col += float3(0.42f, 0.07f, 0.30f) * (magPoolB * magYMid * 0.18f * pulse);
 
-    // Atmospheric slate-blue marsh mist hugging the outer horizon so black reeds silhouette cleanly
-    float mistX = exp(-Sq((dx - 0.36f) / 0.15f));
-    float mistY = exp(-Sq(aboveH) / 0.0082f);
-    col += float3(0.044f, 0.072f, 0.135f) * (mistX * mistY * 0.62f);
+    // Soft backlit dark slate-teal marsh mist behind the tall foreground curved reeds (stays obsidian above y=0.45!)
+    float mistX = exp(-Sq((dx - 0.39f) / 0.18f));
+    float mistY = exp(-Sq(aboveH) / 0.022f);
+    col += float3(0.018f, 0.038f, 0.062f) * (mistX * mistY * 0.72f);
 
     // Razor-sharp luminous horizon beam: white-cyan core -> rose-pink flanks -> misty fade
     float hLineTight = exp(-Sq(dyH) / 0.0000036f);
@@ -322,13 +347,36 @@ float3 VolumetricAtmosphere(float2 uv, float t)
     return col;
 }
 
+// Multi-frequency etched crystal striations, diagonal refraction caustics & weathered obsidian-glass depth
+// Strictly masked to lit cathedral pixels so the outer obsidian sky stays razor-clean pitch black!
 float3 EvaluateCrystalGrain(float2 uv, float3 baseCol)
 {
     float luma = dot(baseCol, float3(0.2126f, 0.7152f, 0.0722f));
-    float mask = smoothstep(0.006f, 0.065f, luma);
-    float n1 = Perlin2DGrad(uv * float2(105.0f, 36.0f)).x;
-    float grain = 0.90f + 0.26f * n1;
-    return baseCol * (mask * (grain - 1.0f));
+    float mask = smoothstep(0.006f, 0.060f, luma);
+    if (mask <= 0.001f)
+    {
+        return 0.0f;
+    }
+
+    // 1. High-frequency vertical fluted crystal-grain striations
+    float vFine = Perlin2DGrad(uv * float2(220.0f, 22.0f)).x;
+    float vMicro = Perlin2DGrad(uv * float2(480.0f, 11.0f)).x;
+    float striation = vFine * 0.24f + vMicro * 0.14f;
+
+    // 2. Subtle internal diagonal glass caustics / micro-etching
+    float2 dUv = mul(kOctRot, uv * float2(44.0f, 34.0f));
+    float c0 = Perlin2DGrad(dUv).x;
+    float c1 = Perlin2DGrad(dUv * 2.1f + float2(7.3f, -4.1f)).x;
+    float caustic = (1.0f - abs(c0 * 0.68f + c1 * 0.32f) * 2.0f);
+    caustic = smoothstep(0.26f, 0.90f, caustic) * 0.34f;
+
+    // 3. Organic smoky weathered-glass luminance variation (breaks flat vector gradients in D1/monoliths!)
+    float cloud = Perlin2DGrad(uv * float2(22.0f, 16.0f) + float2(3.1f, 9.7f)).x;
+    float depthMod = cloud * 0.42f;
+
+    // Keep razor-bright core highlights crisp while etching mid-tone glass richly
+    float midTone = 1.0f - smoothstep(0.75f, 1.85f, luma);
+    return baseCol * clamp(mask * midTone * (striation + caustic + depthMod), -0.58f, 0.72f);
 }
 
 float3 EvaluateMarshPads(float2 uv, float t)
@@ -399,13 +447,20 @@ float4 main(PsIn input) : SV_Target0
         float3 bloom = SampleCathedralBloom(bloomTex, smp, uv, gSplash.BloomStrength);
         float3 atmo = VolumetricAtmosphere(uv, t);
         float3 fog = EvaluateMarshFog(uv, t);
+        float4 shroud = EvaluateUpperShroud(uv, t);
 
-        float topFade = smoothstep(0.015f, 0.145f, uv.y) * 0.92f + 0.08f;
-        float needleKeep = exp(-Sq((uv.x - 0.5f) / 0.008f));
+        // Softly shroud upper spires as they retreat into misty obsidian; ONLY central beam pierces crisply to y=0!
+        float dxCenter = abs(uv.x - 0.5f);
+        float needleKeep = exp(-Sq(dxCenter / 0.0046f));
+        float topFade = smoothstep(0.015f, 0.24f, uv.y) * 0.88f + 0.12f;
         float skyMask = lerp(topFade, 1.0f, needleKeep);
 
-        float3 linearCol = baseCol * skyMask + bloom * skyMask + atmo + fog * 0.85f;
-        float3 mapped = LinearToSrgb(FilmTonemap(linearCol * 1.06f));
+        // Dampen outer/upper cathedral silhouettes under the smoky indigo veil while keeping the beam sharp
+        float3 spireCol = (baseCol * skyMask + bloom * skyMask);
+        spireCol = lerp(spireCol, shroud.rgb * 1.15f, shroud.a * 0.62f);
+
+        float3 linearCol = spireCol + atmo + fog * 0.90f + shroud.rgb;
+        float3 mapped = LinearToSrgb(FilmTonemap(linearCol * 1.08f));
         return float4(saturate(mapped), 1.0f);
     }
 

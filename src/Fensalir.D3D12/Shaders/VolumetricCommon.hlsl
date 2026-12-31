@@ -447,7 +447,8 @@ float3 BlackbodyRgb(float tempK)
 }
 
 // ============================================================================
-// Aetheria triNoise3d (dual-phase animated flow)
+// Verbatim Rust to Dust Tri3D Vector Curl, Gabor-LOD triNoise3dLod & blackbodyRamp
+// (volumetric_raymarch.glsl:100-170, 285-290, 363-373)
 // ============================================================================
 
 float tri(float x)
@@ -458,12 +459,101 @@ float tri(float x)
 float3 tri3(float3 p)
 {
     return float3(
-        tri(p.z + tri(p.y * 1.0f)),
-        tri(p.z + tri(p.x * 1.0f)),
-        tri(p.y + tri(p.x * 1.0f)));
+        tri(p.z + tri(p.y)),
+        tri(p.z + tri(p.x)),
+        tri(p.y + tri(p.x)));
 }
 
-float Tri3D(float3 p, float spd, float time)
+float triSmooth(float x)
+{
+    return 0.25f * cos(6.28318530718f * x);
+}
+
+float3 tri3Centered(float3 p)
+{
+    return float3(
+        triSmooth(p.z + triSmooth(p.y)),
+        triSmooth(p.z + triSmooth(p.x)),
+        triSmooth(p.y + triSmooth(p.x)));
+}
+
+float3 safeNorm(float3 v)
+{
+    float l2 = dot(v, v);
+    return l2 > 1e-8f ? v * rsqrt(l2) : float3(0.0f, 1.0f, 0.0f);
+}
+
+float3 safeNormSmooth(float3 v)
+{
+    return v * rsqrt(dot(v, v) + 0.04f);
+}
+
+float3 Tri3D(float3 P, float3 PGolden)
+{
+    float3 t1 = safeNormSmooth(tri3Centered(P));
+    float3 t2 = safeNormSmooth(tri3Centered(PGolden));
+    return cross(t1, t2);
+}
+
+float triNoise3dLod(float3 p, float flowTime, float worldFreqPerMeter, float coneWidth)
+{
+    float z = 1.4f;
+    float rz = 0.001f;
+    float3 bp = p;
+    for (int i = 0; i < 2; i++)
+    {
+        z *= 1.5f;
+        float f_i = worldFreqPerMeter * (i == 0 ? 1.4f : 2.52f);
+        float wF = coneWidth * f_i;
+        float g_i = exp(-4.934802f * wF * wF);
+        float octMean = 0.25f / z;
+        if (g_i < 0.04f)
+        {
+            rz += octMean;
+            if (i == 0)
+            {
+                rz += 0.25f / (z * 1.5f);
+                break;
+            }
+            continue;
+        }
+        float3 dg = tri3(bp * 2.0f);
+        p += dg + flowTime;
+        bp *= 1.8f;
+        p *= 1.2f;
+        float octVal = tri(p.z + tri(p.x + tri(p.y))) / z;
+        bp += 0.14f;
+        rz += lerp(octMean, octVal, g_i);
+    }
+    return rz;
+}
+
+float3 aetheriaFlow(float3 pos, float flowScale, float scrollSpeed, float time)
+{
+    float3 field = pos / max(0.5f, flowScale);
+    float s1 = time * scrollSpeed;
+    float s2 = time * scrollSpeed * 1.61803398875f;
+    float3 fl = Tri3D(field - float3(0.0f, s1, 0.0f), field * 1.61803398875f - float3(0.0f, s2, 0.0f));
+    fl.y *= 0.5f;
+    return fl;
+}
+
+float3 blackbodyRamp(float temp)
+{
+    // Tuned for AgX (TonemapAgxWhite=6.0) + GlowHdrThreshold=1.0: blazing white-gold cores -> molten orange-red edges
+    float3 c0 = float3(0.55f, 0.04f, 0.003f);
+    float3 c1 = float3(1.85f, 0.28f, 0.015f);
+    float3 c2 = float3(3.60f, 0.92f, 0.075f);
+    float3 c3 = float3(5.60f, 2.35f, 0.34f);
+    float3 c4 = float3(7.60f, 4.45f, 1.35f);
+    if (temp < 0.35f) return lerp(c0, c1, smoothstep(0.10f, 0.35f, temp));
+    if (temp < 0.72f) return lerp(c1, c2, (temp - 0.35f) / 0.37f);
+    if (temp < 1.10f) return lerp(c2, c3, (temp - 0.72f) / 0.38f);
+    return lerp(c3, c4, clamp((temp - 1.10f) / 0.50f, 0.0f, 1.0f));
+}
+
+// Legacy scalar FBM retained strictly for height-fog nebula modulation.
+float Tri3DFogScalar(float3 p, float spd, float time)
 {
     float z = 1.4f;
     float rz = 0.0f;
@@ -490,12 +580,12 @@ float triNoise3d(float3 worldPos, HeightFogParams fog)
     float blend = abs(phase0 * 2.0f - 1.0f);
 
     float3 flowBase = worldPos * max(fog.FlowScale, 1e-4f);
-    float flow0 = Tri3D(flowBase + float3(phase0 * fog.FlowScroll, 0.0f, phase0 * fog.FlowScroll * 0.7f), 0.18f, phase0 * fog.FlowCycle);
-    float flow1 = Tri3D(flowBase + float3(phase1 * fog.FlowScroll, 0.0f, phase1 * fog.FlowScroll * 0.7f), 0.18f, phase1 * fog.FlowCycle);
+    float flow0 = Tri3DFogScalar(flowBase + float3(phase0 * fog.FlowScroll, 0.0f, phase0 * fog.FlowScroll * 0.7f), 0.18f, phase0 * fog.FlowCycle);
+    float flow1 = Tri3DFogScalar(flowBase + float3(phase1 * fog.FlowScroll, 0.0f, phase1 * fog.FlowScroll * 0.7f), 0.18f, phase1 * fog.FlowCycle);
     float flowOffset = lerp(flow0, flow1, blend) * fog.FlowAmplitude;
 
     float3 p = worldPos * max(fog.NoiseScale, 1e-4f) + float3(flowOffset, flowOffset * 0.5f, -flowOffset * 0.7f);
-    float n = Tri3D(p, 0.12f, fog.NoiseTime * 0.25f);
+    float n = Tri3DFogScalar(p, 0.12f, fog.NoiseTime * 0.25f);
     return pow(saturate(n * 1.45f), max(fog.NoiseExponent, 0.05f));
 }
 
@@ -605,6 +695,7 @@ void SampleBrickmapMedium(
     float3 worldPos,
     float3 viewDir,
     VolumetricFrameParams params,
+    float coneWidth,
     out float3 sigmaS,
     out float3 sigmaT,
     out float3 emission,
@@ -623,17 +714,19 @@ void SampleBrickmapMedium(
         return;
     }
 
-    // Compute curl-turbulence displacement FIRST and look up indirection at displacedPos
-    // so wisps curl smoothly across 2m brick boundaries without hard cell clipping.
-    // Tri3D has range [0, ~0.503] with mean ~0.25.
-    float3 curlP = worldPos * 0.68f - float3(0.0f, params.TimeSeconds * 0.65f, 0.0f);
-    float3 curlVec = float3(
-        Tri3D(curlP + float3(0.0f, 0.0f, 0.0f), 0.35f, params.TimeSeconds * 0.4f) - 0.25f,
-        Tri3D(curlP + float3(11.3f, 5.7f, 2.1f), 0.35f, params.TimeSeconds * 0.4f) - 0.25f,
-        Tri3D(curlP + float3(-7.9f, 13.1f, 8.3f), 0.35f, params.TimeSeconds * 0.4f) - 0.25f);
-    float3 displacedPos = worldPos + curlVec * 0.95f;
+    float elapsed = params.TimeSeconds;
+    float effectiveRadius = max(0.55f, min(params.BrickWorldSize, 1.0f) * 0.85f);
 
-    float3 rel = (displacedPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
+    // Gabor-attenuated verbatim RtD Tri3D vector curl advection (volumetric_raymarch.glsl:759-779).
+    float curlW = coneWidth * 0.154f;
+    float curlLod = exp(-4.934802f * curlW * curlW);
+    float3 stepCurl = (curlLod < 0.06f)
+        ? float3(0.0f, 0.0f, 0.0f)
+        : aetheriaFlow(worldPos, 8.5f, 0.11f, elapsed) * curlLod;
+    float curlScale = 0.24f;
+    float3 evalPos = worldPos + stepCurl * curlScale;
+
+    float3 rel = (evalPos - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
     if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
     {
         return;
@@ -667,48 +760,68 @@ void SampleBrickmapMedium(
         return;
     }
 
-    // High-frequency wispy erosion at pixel resolution so edges shred into sharp tendrils.
-    float wispDetail = Tri3D(displacedPos * 1.45f - float3(0.0f, params.TimeSeconds * 0.8f, 0.0f), 0.25f, params.TimeSeconds * 0.35f);
-    float wispMask = smoothstep(0.18f, 0.62f, wispDetail + baseDensity * 0.26f);
-    float density = baseDensity * lerp(0.28f, 1.38f, wispMask);
-    if (density <= 1e-5f)
+    // Radius-scaled two-octave Gabor-LOD triNoise3dLod (volumetric_raymarch.glsl:789-802).
+    // Replaces hardcoded high-frequency noise so small braziers and hero fireballs both scale smoothly.
+    float invNoiseScale = 0.32f / effectiveRadius;
+    float3 nCoord = evalPos * invNoiseScale;
+    float n1 = triNoise3dLod(nCoord, elapsed * 0.32f, invNoiseScale, coneWidth);
+    float s2 = invNoiseScale * 3.6f;
+    float wFN2 = coneWidth * (s2 * 1.4f);
+    float gN2 = exp(-4.934802f * wFN2 * wFN2);
+    float n2 = (gN2 < 0.14f) ? 0.20f : triNoise3dLod(nCoord * 3.6f, elapsed * 0.52f, s2, coneWidth);
+    float disp = ((n1 - 0.45f * n2) - 0.11f) * 0.88f;
+    float stepNoise = saturate((n1 - 0.45f * n2) * 2.5f + 0.25f);
+
+    // Verbatim RtD gradient-offset warping (volumetric_raymarch.glsl:799-810):
+    // offset the normalized radial SDF proxy so dark soot crevices carve into billowing lobes.
+    const float refDensity = 2.2f;
+    float distNorm = saturate(1.0f - baseDensity / refDensity);
+    float dispAmp = 0.55f + 0.65f * distNorm;
+    float warpedDist = clamp(distNorm - disp * 1.25f * dispAmp, 0.0f, 1.2f);
+    if (warpedDist >= 1.0f)
+    {
+        return;
+    }
+
+    float profile = 1.0f - smoothstep(0.06f, 1.0f, warpedDist);
+    float rawDens = profile * refDensity;
+    if (rawDens <= 0.002f)
     {
         return;
     }
 
     float4 cSample = colorAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
-    float3 albedo = cSample.rgb;
+    float3 albedo = max(cSample.rgb, float3(0.24f, 0.23f, 0.22f));
     float omega0 = saturate(cSample.a);
 
     float tempK = dSample.y;
     phaseG = clamp(dSample.z, -0.85f, 0.85f);
     float emissiveBoost = max(dSample.w, 0.0f);
 
-    sigmaT = float3(density, density, density);
+    // Layer 1 & 2: Verbatim RtD inverse-density velvety charcoal soot contour (volumetric_raymarch.glsl:838-851).
+    // Dense interiors stay deep charcoal soot; rimBoost (1.65) applies strictly to thin outer sunlit vapor edges.
+    float sootContour = 1.0f / (1.0f + 4.6f * rawDens);
+    float rimFactor = 1.0f + 0.65f * smoothstep(0.25f, 0.72f, sootContour);
+    float vaporEdgeFade = smoothstep(0.0f, 0.08f, rawDens);
+    float3 sootAlbedo = albedo * (sootContour * vaporEdgeFade * rimFactor);
+
+    sigmaT = float3(rawDens, rawDens, rawDens);
+    sigmaS = sootAlbedo * (rawDens * omega0);
+
+    // Layer 3: Sharp turbulent core-only combustion peeking through dark soot crevices (volumetric_raymarch.glsl:821, 853-866).
     if (emissiveBoost > 0.0f && tempK > 650.0f)
     {
-        // Upward-stretched turbulent curl for cohesive flickering flame tongues (no granular spark noise).
-        float3 tongueP = float3(displacedPos.x * 1.35f, displacedPos.y * 0.65f - params.TimeSeconds * 1.9f, displacedPos.z * 1.35f);
-        float tongueNoise = Tri3D(tongueP, 0.38f, params.TimeSeconds * 0.65f);
-        float fuelSignal = baseDensity * lerp(0.72f, 1.32f, saturate(tongueNoise * 1.85f));
-        float flameMask = smoothstep(0.18f, 0.72f, fuelSignal);
-        float coreMask = smoothstep(0.65f, 1.45f, fuelSignal);
-
-        // Temperature stratification: golden-yellow core (~2600K) -> rich amber mid-licks (~2000K) -> deep orange-red tips (1300K).
-        float coreTemp = lerp(1300.0f, min(max(tempK, 1950.0f), 2450.0f), flameMask);
-        coreTemp = lerp(coreTemp, min(max(tempK * 1.12f, 2550.0f), 2950.0f), coreMask);
-
-        float soot = 1.0f / (1.0f + 1.15f * density);
-        sigmaS = albedo * (density * omega0 * soot);
-        float smokeFade = 1.0f - flameMask;
-        sigmaT = float3(density, density, density) * lerp(0.65f, 1.15f, smokeFade);
-        emission = BlackbodyRgb(coreTemp) * emissiveBoost * density * flameMask * lerp(0.75f, 1.35f, coreMask);
-    }
-    else
-    {
-        // Soot-contour self-darkening on dense smoke/dust for crisp billowing volume.
-        float soot = 1.0f / (1.0f + 3.5f * density);
-        sigmaS = albedo * (density * omega0 * (0.42f + 0.58f * soot));
+        float coreRadial = pow(clamp(1.0f - warpedDist, 0.0f, 1.0f), 1.90f);
+        float baseTempNorm = saturate((tempK - 700.0f) / 2400.0f) * 1.45f;
+        float coreTemp = baseTempNorm * coreRadial;
+        float coreSignal = coreTemp * (0.85f + 0.30f * stepNoise);
+        float coreGate = smoothstep(0.58f, 1.08f, coreSignal);
+        if (coreGate > 0.001f)
+        {
+            float coreGlow = pow(clamp(rawDens, 0.0f, 1.4f), 1.75f) * coreGate;
+            float3 bb = blackbodyRamp(coreTemp);
+            emission = bb * (coreGlow * 2.4f) * max(emissiveBoost * 0.20f, 0.45f);
+        }
     }
 }
 
@@ -855,7 +968,8 @@ MediumSample EvaluateUnifiedMedium(
     bool includeHeightFog,
     bool includeAtmosphere,
     VolumetricFrameParams params,
-    float sunVisibility)
+    float sunVisibility,
+    float coneWidth)
 {
     MediumSample result;
     result.SigmaS = 0.0f;
@@ -870,13 +984,13 @@ MediumSample EvaluateUnifiedMedium(
     {
         float3 bS, bT, bE;
         float bG;
-        SampleBrickmapMedium(worldPos, viewDir, params, bS, bT, bE, bG);
+        SampleBrickmapMedium(worldPos, viewDir, params, coneWidth, bS, bT, bE, bG);
         if (any(bT > 0.0f))
         {
             float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * sunVisibility;
             float phase = HenyeyGreensteinPhase(cosTheta, bG);
             float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
-            float3 ambient = float3(0.09f, 0.11f, 0.15f);
+            float3 ambient = float3(0.18f, 0.21f, 0.26f);
             result.SigmaS += bS;
             result.SigmaT += bT;
             result.InScatter += bS * (sunL * phase + ambient);

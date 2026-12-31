@@ -313,7 +313,7 @@ public sealed class Cut7RestirAndSssTests
             return;
         }
 
-        var repoRoot = @"F:\aeth-wt\fensalir-cut7";
+        var repoRoot = @"F:\aeth-wt\fensalir-cut7b";
         var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
         var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
         var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
@@ -321,7 +321,7 @@ public sealed class Cut7RestirAndSssTests
         Assert.True(File.Exists(fontPath), $"No font found at {fontPath}");
         Assert.True(File.Exists(irrPath) && File.Exists(pmremPath), $"IBL DDS files not found at {irrPath} / {pmremPath}");
 
-        var outPath = @"F:\aeth-wt\fensalir-cut7\artifacts\fensalir-cut7\sponza_c7.png";
+        var outPath = @"F:\aeth-wt\fensalir-cut7b\artifacts\fensalir-cut7b\sponza_c7b.png";
 
         using var device = FensalirDevice.CreateHeadless(ProofWidth, ProofHeight, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
@@ -355,8 +355,8 @@ public sealed class Cut7RestirAndSssTests
         ConfigureHud(
             thingPass,
             "fensalir.cut7",
-            "FENSALIR v2 // SPONZA CUT 7",
-            "RESTIR DI (64 VPLs) | BRAZIER FIRE | SCREEN-SPACE SHADOWS");
+            "FENSALIR v2 // SPONZA CUT 7b",
+            "RESTIR DI (64 VPLs) | VERBATIM RtD TRI3D + SOOT + BLACKBODY");
 
         var camPos = new Vector3(-7.2f, 2.2f, -0.4f);
         var target = new Vector3(7.0f, 3.2f, 0.1f);
@@ -566,6 +566,279 @@ public sealed class Cut7RestirAndSssTests
         Assert.True(meanDelta > 0.01f, $"Expected ReSTIR DI + brazier delta > 0.01, got {meanDelta:F4}");
     }
 
+    [Fact]
+    public void Cut7bHeroFireball_VerbatimRtdShadingProof()
+    {
+        var repoRoot = @"F:\aeth-wt\fensalir-cut7b";
+        var fontPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Fonts", "UbuntuSans[wdth,wght].ttf");
+        var irrPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_irradiance.dds");
+        var pmremPath = Path.Combine(repoRoot, "src", "Fensalir.Host", "Assets", "Textures", "studio3_pmrem.dds");
+
+        Assert.True(File.Exists(fontPath), $"No font found at {fontPath}");
+        Assert.True(File.Exists(irrPath) && File.Exists(pmremPath), $"IBL DDS files not found at {irrPath} / {pmremPath}");
+
+        var outPath = @"F:\aeth-wt\fensalir-cut7b\artifacts\fensalir-cut7b\fireball_c7b.png";
+        var tempGlb = Path.Combine(Path.GetTempPath(), $"fensalir-cut7b-ground-{Guid.NewGuid():N}.glb");
+
+        try
+        {
+            WriteGroundPlaneGlb(tempGlb);
+
+            using var device = FensalirDevice.CreateHeadless(ProofWidth, ProofHeight, enableDebugLayer: true, enableGpuBasedValidation: true);
+            using var bindless = new BindlessHeap(device.Device);
+            using var frameRing = new FrameRing(device.Device);
+            using var asyncCompute = new AsyncComputeQueue(
+                device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
+            using var blueNoise = new BlueNoiseResource(device, bindless);
+
+            using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
+            using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
+            using var pbrPass = new PbrMeshPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
+            using var gtaoPass = new GtaoPass(device, bindless, ProofWidth, ProofHeight);
+            using var contactShadowPass = new ContactShadowPass(device, bindless, ProofWidth, ProofHeight, frameCount: frameRing.FrameCount);
+
+            // Dusk/alpine low sun angle for warm rim lighting on the dark charcoal soot plume.
+            var sunDir = Vector3.Normalize(new Vector3(0.68f, 0.28f, -0.68f));
+            var sunColor = new Vector3(1.0f, 0.72f, 0.48f);
+            using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
+            using var skyPass = new SkyPass(device, bindless);
+            using var volumetricPass = new VolumetricPass(
+                device, bindless, ProofWidth, ProofHeight,
+                marchScale: VolumetricMarchScale.Half,
+                sharedBlueNoise: blueNoise,
+                frameCount: frameRing.FrameCount);
+            using var restirPass = new RestirDiPass(
+                device, bindless, ProofWidth, ProofHeight,
+                sharedBlueNoise: blueNoise,
+                frameCount: frameRing.FrameCount);
+            using var taaPass = new TaaPass(device, bindless, ProofWidth, ProofHeight);
+            using var postPass = new PostPass(device, bindless, ProofWidth, ProofHeight);
+            using var thingPass = new ThingOverlayPass(device, bindless, ProofWidth, ProofHeight, "fensalir.cut7b", fontPath, frameCount: frameRing.FrameCount);
+            using var ground = GltfMeshLoader.LoadFromFile(device, bindless, tempGlb);
+
+            ConfigureHud(
+                thingPass,
+                "fensalir.cut7b",
+                "FENSALIR v2 // CUT 7b HERO FIREBALL",
+                "VERBATIM RtD TRI3D + SOOT + BLACKBODY");
+
+            var camPos = new Vector3(0.0f, 3.8f, 14.5f);
+            var target = new Vector3(0.0f, 5.0f, 0.0f);
+            var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
+            const float zNear = 0.2f;
+            const float zFar = 180.0f;
+            var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(50f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, zFar);
+            var viewProjUnjittered = view * projUnjittered;
+            Assert.True(Matrix4x4.Invert(viewProjUnjittered, out var invViewProjUnjittered));
+
+            var heightFog = HeightFogParamsGpu.FromValleyFog(
+                density: 0.004f, baseY: 0.0f, heightFalloff: 0.14f, maxDistance: 160f,
+                albedo: new Vector3(0.76f, 0.68f, 0.66f), phaseG: 0.62f, noiseAmplitude: 0.25f);
+            var clouds = CloudParamsGpu.Cumulus(cover: 0.58f, lowCover: 0.65f, highCover: 0.30f, elapsedTime: 6.5f);
+
+            // Hero 3.5m fireball + rising velvety dark charcoal smoke skirt and dust collar.
+            var brickCfg = new VolumetricBrickmapConfig(new Vector3(-16f, -1f, -16f), 1.0f);
+            var emitters = new[]
+            {
+                // Primary blazing 3.5m fireball core
+                VolumetricEmitterGpu.CreateFireball(
+                    center: new Vector3(0.0f, 4.0f, 0.0f),
+                    radius: 3.5f,
+                    tempK: 2700f,
+                    density: 2.25f,
+                    emissiveBoost: 4.2f,
+                    tint: new Vector3(0.38f, 0.35f, 0.33f),
+                    phaseG: 0.45f),
+                // Secondary molten lobe slightly offset for asymmetric billowing silhouette
+                VolumetricEmitterGpu.CreateFireball(
+                    center: new Vector3(1.1f, 5.4f, -0.4f),
+                    radius: 2.4f,
+                    tempK: 2450f,
+                    density: 1.95f,
+                    emissiveBoost: 3.6f,
+                    tint: new Vector3(0.36f, 0.33f, 0.31f),
+                    phaseG: 0.45f),
+                // Outer dark soot skirt enveloping the lower fireball flanks
+                VolumetricEmitterGpu.CreateSmoke(
+                    posA: new Vector3(-2.6f, 2.2f, 0.6f),
+                    posB: new Vector3(-3.2f, 5.8f, -0.4f),
+                    radiusA: 2.1f,
+                    radiusB: 2.6f,
+                    density: 1.55f,
+                    tint: new Vector3(0.36f, 0.34f, 0.33f)),
+                VolumetricEmitterGpu.CreateSmoke(
+                    posA: new Vector3(2.4f, 2.0f, 0.5f),
+                    posB: new Vector3(3.1f, 6.2f, -0.6f),
+                    radiusA: 2.2f,
+                    radiusB: 2.8f,
+                    density: 1.65f,
+                    tint: new Vector3(0.35f, 0.33f, 0.32f)),
+                // Rising dark charcoal mushroom column
+                VolumetricEmitterGpu.CreateSmoke(
+                    posA: new Vector3(0.0f, 5.8f, 0.0f),
+                    posB: new Vector3(-0.6f, 11.4f, -0.8f),
+                    radiusA: 3.1f,
+                    radiusB: 4.2f,
+                    density: 1.45f,
+                    tint: new Vector3(0.40f, 0.38f, 0.37f)),
+                // Ground shock dust skirt
+                VolumetricEmitterGpu.CreateSmoke(
+                    posA: new Vector3(-3.8f, 0.7f, 0.8f),
+                    posB: new Vector3(3.8f, 0.7f, -0.4f),
+                    radiusA: 1.4f,
+                    radiusB: 1.6f,
+                    density: 0.95f,
+                    tint: new Vector3(0.48f, 0.42f, 0.36f)),
+            };
+
+            // Warm fireball bounce light on the ground plane via ReSTIR DI.
+            var fireballLights = new RestirLightGpu[16];
+            for (var i = 0; i < 16; i++)
+            {
+                var ang = i * (MathF.Tau / 16f);
+                var r = 1.6f + (i % 3) * 0.7f;
+                var y = 2.6f + (i % 4) * 0.9f;
+                fireballLights[i] = RestirLightGpu.CreatePoint(
+                    new Vector3(MathF.Cos(ang) * r, y, MathF.Sin(ang) * r),
+                    range: 28.0f,
+                    color: Vector3.Lerp(new Vector3(1.0f, 0.40f, 0.08f), new Vector3(1.0f, 0.78f, 0.30f), (i % 4) / 3f),
+                    intensity: 18.0f,
+                    radius: 0.8f);
+            }
+
+            var drawItems = new[] { new PbrMeshPass.DrawItem(ground, Matrix4x4.Identity) };
+            var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, ProofWidth, ProofHeight, out var hdrSize);
+            using var hdrReadback = CreateReadback(device.Device, hdrSize);
+
+            taaPass.ResetHistory();
+            restirPass.ResetHistory();
+            var prevJitterNdc = Vector2.Zero;
+            ulong completedFrameId = 0;
+
+            for (uint frameIndex = 0; frameIndex < 8; frameIndex++)
+            {
+                var frameId = (ulong)(frameIndex + 1);
+                var slot = frameRing.BeginFrame();
+                if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < frameId)
+                {
+                    completedFrameId = frameRing.CompletedFrameId;
+                }
+                var jitterPx = TaaPass.GetJitterPixels((int)frameIndex);
+                var jitterNdc = TaaPass.JitterPixelsToNdc(jitterPx, ProofWidth, ProofHeight);
+                var projJittered = TaaPass.ApplyProjectionJitter(projUnjittered, jitterPx, ProofWidth, ProofHeight);
+                var viewProjJittered = view * projJittered;
+                Assert.True(Matrix4x4.Invert(projJittered, out var invProjJittered));
+
+                using var cmdPre = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+                var shadowSrv = shadowPass.Record(cmdPre, slot.Index, camPos, target, Vector3.UnitY, 50f * (MathF.PI / 180f), (float)ProofWidth / ProofHeight, zNear, 80f, sunDir, sunColor, 14f, 0.85f, drawItems);
+                pbrPass.RecordDepthPrepass(cmdPre, slot.Index, viewProjJittered, drawItems, transitionForComputeRead: true);
+                var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProjUnjittered, viewProjUnjittered, viewProjJittered, camPos, jitterNdc, prevJitterNdc);
+                cmdPre.Close();
+                device.DirectQueue.ExecuteCommandList(cmdPre);
+
+                var preToken = asyncCompute.SignalFromDirectQueue();
+                var computeToken = asyncCompute.SubmitAfterDirect(slot, bindless, preToken, computeCmd =>
+                {
+                    gtaoPass.RecordCompute(computeCmd, pbrPass.DepthSrv, invProjJittered, radius: 1.5f, intensity: 0.9f, power: 1.5f, falloffRange: 3.0f, depthSigma: 0.008f);
+                    contactShadowPass.RecordComputeScreenSpace(computeCmd, slot.Index, pbrPass.DepthSrv, view, projJittered, invProjJittered, sunDir, blueNoiseSrv: blueNoise.Srv, frameIndex: frameIndex);
+                    atmospherePass.RecordComputeIfDirty(computeCmd, slot.Index);
+                    volumetricPass.RecordAsyncCompute(
+                        computeCmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                        heightFog, clouds, emitters,
+                        sunDir, sunIntensity: 14f, sunColor: sunColor,
+                        brickmapConfig: brickCfg,
+                        shadowDataSrv: shadowSrv,
+                        frameIndex: frameIndex,
+                        timeSeconds: 1.25f + frameIndex * 0.04f);
+                });
+                asyncCompute.WaitOnDirectQueue(computeToken);
+
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+                gtaoPass.AoFinal.Transition(cmd, ResourceStates.PixelShaderResource);
+                contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.PixelShaderResource);
+
+                pbrPass.Record(
+                    cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
+                    usedDepthPrepass: true, aoSrv: gtaoPass.AoSrv, contactShadowSrv: contactShadowPass.ContactShadowSrv,
+                    prevViewProj: viewProjUnjittered,
+                    viewProjJittered: viewProjJittered,
+                    jitterNdc: jitterNdc,
+                    prevJitterNdc: prevJitterNdc);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 14f, 1.15f, sunColor);
+                restirPass.Record(cmd, slot.Index, camSrv, pbrPass, fireballLights, frameIndex, zNear: zNear, zFar: zFar);
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+
+                if (frameIndex == 7)
+                {
+                    CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
+                }
+
+                taaPass.Record(
+                    cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
+                    pbrPass.DepthTarget, pbrPass.DepthSrv, pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                    frameIndex);
+
+                gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
+                contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
+
+                var rtv = device.GetCurrentRtv();
+                postPass.Record(cmd, taaPass.OutputHdr, taaPass.OutputSrv, rtv, exposure: 1.0f, bloomIntensity: 0.30f);
+                thingPass.StepCompileAndRecord(cmd, slot.Index, nowMs: (long)(frameId * 16), frameId: frameId, completedFrameId: completedFrameId, dstRtv: rtv, scale: 1.0f);
+
+                if (frameIndex == 7)
+                {
+                    device.RecordCopyHeadlessToReadback(cmd);
+                }
+
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+                prevJitterNdc = jitterNdc;
+            }
+
+            device.WaitForIdle();
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors in Cut 7b Hero Fireball proof, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+            var bgra = device.ReadHeadlessBgraPixels();
+            PngImageWriter.WriteBgra(outPath, (int)ProofWidth, (int)ProofHeight, bgra);
+            Assert.True(File.Exists(outPath));
+            AssertHudTextPresent(bgra, (int)ProofWidth, (int)ProofHeight);
+
+            var px = ReadRgba16f(hdrReadback, hdrFootprint, ProofWidth, ProofHeight);
+            for (var i = 0; i < px.Length; i++)
+            {
+                Assert.True(float.IsFinite(px[i].X) && float.IsFinite(px[i].Y) && float.IsFinite(px[i].Z), "Found non-finite HDR pixel in hero fireball.");
+            }
+
+            // Sample central fireball core vs surrounding dark soot skirt.
+            var coreAvg = AverageRegionColor(px, ProofWidth, x0: 590, y0: 360, x1: 690, y1: 450);
+            var coreLuma = Luma(coreAvg);
+            Assert.True(coreAvg.X > coreAvg.Z * 1.5f, $"Expected warm fireball core (R > B * 1.5), got R={coreAvg.X:F3}, G={coreAvg.Y:F3}, B={coreAvg.Z:F3}");
+            Assert.True(coreLuma > 0.5f, $"Expected bright fireball core luma > 0.5, got {coreLuma:F3}");
+
+            // Confirm dark soot skirt contrast around the upper/side plume (darker than the blazing core).
+            var minSootLuma = float.MaxValue;
+            for (var y = 170; y < 440; y += 8)
+            {
+                for (var x = 440; x < 840; x += 8)
+                {
+                    var l = Luma(px[y * (int)ProofWidth + x]);
+                    if (l < minSootLuma) minSootLuma = l;
+                }
+            }
+            Assert.True(minSootLuma < coreLuma * 0.25f, $"Expected dark soot contrast (< 0.25 * coreLuma={coreLuma:F3}), got minSoot={minSootLuma:F3}");
+        }
+        finally
+        {
+            if (File.Exists(tempGlb))
+            {
+                File.Delete(tempGlb);
+            }
+        }
+    }
+
     // ========================================================================
     // Helpers
     // ========================================================================
@@ -720,6 +993,73 @@ public sealed class Cut7RestirAndSssTests
 
         var scene = model.UseScene("Default");
         var node = scene.CreateNode("Root");
+        node.Mesh = mesh;
+        model.SaveGLB(path);
+    }
+
+    private static Vector4 AverageRegionColor(Vector4[] px, uint w, int x0, int y0, int x1, int y1)
+    {
+        double r = 0.0, g = 0.0, b = 0.0;
+        var count = 0;
+        for (var y = y0; y < y1; y++)
+        {
+            for (var x = x0; x < x1; x++)
+            {
+                var c = px[y * (int)w + x];
+                r += c.X;
+                g += c.Y;
+                b += c.Z;
+                count++;
+            }
+        }
+        var inv = 1.0 / Math.Max(count, 1);
+        return new Vector4((float)(r * inv), (float)(g * inv), (float)(b * inv), 1f);
+    }
+
+    private static void WriteGroundPlaneGlb(string path)
+    {
+        var model = ModelRoot.CreateModel();
+        var mat = model.CreateMaterial("AlpineGround");
+        mat.InitializePBRMetallicRoughness();
+        var baseColor = mat.FindChannel("BaseColor")!.Value;
+        baseColor.Color = new Vector4(0.30f, 0.26f, 0.22f, 1.0f);
+        var mr = mat.FindChannel("MetallicRoughness")!.Value;
+        mr.Parameters[0].Value = 0.0f;
+        mr.Parameters[1].Value = 0.90f;
+
+        var positions = new[]
+        {
+            new Vector3(-120f, 0f, -120f),
+            new Vector3( 120f, 0f, -120f),
+            new Vector3( 120f, 0f,  120f),
+            new Vector3(-120f, 0f,  120f),
+        };
+        var normals = new[] { Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY };
+        var uvs = new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(1, 1), new Vector2(0, 1) };
+        var indices = new uint[] { 0, 2, 1, 0, 3, 2 };
+
+        var mesh = model.CreateMesh("GroundPlane");
+        var prim = mesh.CreatePrimitive();
+        prim.Material = mat;
+
+        var posAcc = model.CreateAccessor();
+        posAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(positions.AsSpan()).ToArray()), 0, positions.Length, new AttributeFormat(DimensionType.VEC3, EncodingType.FLOAT, false));
+        prim.SetVertexAccessor("POSITION", posAcc);
+
+        var nrmAcc = model.CreateAccessor();
+        nrmAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(normals.AsSpan()).ToArray()), 0, normals.Length, new AttributeFormat(DimensionType.VEC3, EncodingType.FLOAT, false));
+        prim.SetVertexAccessor("NORMAL", nrmAcc);
+
+        var uvAcc = model.CreateAccessor();
+        uvAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(uvs.AsSpan()).ToArray()), 0, uvs.Length, new AttributeFormat(DimensionType.VEC2, EncodingType.FLOAT, false));
+        prim.SetVertexAccessor("TEXCOORD_0", uvAcc);
+
+        var idxAcc = model.CreateAccessor();
+        idxAcc.SetData(model.UseBufferView(MemoryMarshal.AsBytes(indices.AsSpan()).ToArray()), 0, indices.Length, new AttributeFormat(DimensionType.SCALAR, EncodingType.UNSIGNED_INT, false));
+        prim.SetIndexAccessor(idxAcc);
+
+        var scene = model.UseScene("Default");
+        var node = scene.CreateNode("Ground");
         node.Mesh = mesh;
         model.SaveGLB(path);
     }

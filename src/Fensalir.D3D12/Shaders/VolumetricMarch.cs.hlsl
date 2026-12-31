@@ -104,6 +104,7 @@ void AccumulateNearStep(
     float viewZStep,
     float3 rayDir,
     float stepWorldLen,
+    float coneWidth,
     bool includeBrickmap,
     bool includeFog,
     bool hasShadow,
@@ -114,7 +115,7 @@ void AccumulateNearStep(
     inout float3 T_near)
 {
     float sunVis = hasShadow ? SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx) : 1.0f;
-    MediumSample m = EvaluateUnifiedMedium(worldPos, rayDir, includeBrickmap, false, includeFog, false, params, sunVis);
+    MediumSample m = EvaluateUnifiedMedium(worldPos, rayDir, includeBrickmap, false, includeFog, false, params, sunVis, coneWidth);
 
     if (any(m.SigmaT > 0.0f) || any(m.Emission > 0.0f))
     {
@@ -215,6 +216,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float4 cFarH = mul(float4(0.0f, 0.0f, 0.0f, 1.0f), cam.InvViewProjUnjittered);
     float3 camFwd = normalize((cFarH.xyz / max(cFarH.w, 1e-6f)) - (cNearH.xyz / max(cNearH.w, 1e-6f)));
 
+    // Derive exact vertical pixel cone angle from InvViewProjUnjittered for Gabor-LOD anti-aliasing.
+    float4 cTopNear = mul(float4(0.0f, 1.0f, 1.0f, 1.0f), cam.InvViewProjUnjittered);
+    float4 cTopFar = mul(float4(0.0f, 1.0f, 0.0f, 1.0f), cam.InvViewProjUnjittered);
+    float3 topRayDir = normalize((cTopFar.xyz / max(cTopFar.w, 1e-6f)) - (cTopNear.xyz / max(cTopNear.w, 1e-6f)));
+    float tanHalfFovY = length(topRayDir - camFwd * dot(topRayDir, camFwd)) / max(dot(topRayDir, camFwd), 1e-4f);
+    float pixelAngle = (2.0f * tanHalfFovY) / max(float(params.MarchHeight), 1.0f);
+
     bool isSky = rawDepth <= 0.0f;
     float viewZ = isSky ? 50000.0f : max(ReconstructViewZ(ndc, rawDepth, cam, camFwd), params.ZNear);
     float cosFwd = max(dot(rayDir, camFwd), 1e-4f);
@@ -277,7 +285,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     float dMid = dNearStart + (float(i) + jitter) * preDs;
                     bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
                     if (!includeFog) break;
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, preDs,
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, preDs, dMid * pixelAngle,
                         false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                     if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
                 }
@@ -293,7 +301,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 {
                     float dMid = dBrickEnter + (float(i) + jitter) * brickDs;
                     bool includeFog = hasFog && (params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance);
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, brickDs,
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, brickDs, dMid * pixelAngle,
                         true, includeFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                     if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
                 }
@@ -313,7 +321,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     float dMid = dCur + jitter * ds;
                     bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
                     if (!includeFog) break;
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds,
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds, dMid * pixelAngle,
                         false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                     if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
                     dCur = dNext;
@@ -333,7 +341,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float dMid = dCur + jitter * ds;
                 bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
                 if (!includeFog) break;
-                AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds,
+                AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds, dMid * pixelAngle,
                     false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                 if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
                 dCur = dNext;
@@ -392,7 +400,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // Midpoint aerial perspective integral up to cloud entry.
             float entryDist = min(tStart, 12000.0f);
             float3 entryMid = cam.CameraPos + rayDir * (0.5f * entryDist);
-            MediumSample atmoM = EvaluateUnifiedMedium(entryMid, rayDir, false, false, false, true, params, 1.0f);
+            MediumSample atmoM = EvaluateUnifiedMedium(entryMid, rayDir, false, false, false, true, params, 1.0f, (0.5f * entryDist) * pixelAngle);
             IntegrateStep(atmoM, entryDist, L_atmo_to_cloud, T_atmo_to_cloud);
 
             const int steps = 20;
@@ -401,7 +409,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             {
                 float t = tStart + (float(i) + jitter) * ds;
                 float3 wp = cam.CameraPos + rayDir * t;
-                MediumSample m = EvaluateUnifiedMedium(wp, rayDir, false, true, false, false, params, 1.0f);
+                MediumSample m = EvaluateUnifiedMedium(wp, rayDir, false, true, false, false, params, 1.0f, t * pixelAngle);
                 if (any(m.SigmaT > 0.0f))
                 {
                     IntegrateStep(m, ds, L_cloud, T_cloud);
@@ -460,7 +468,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 : farDist;
             float marchDist = min(clampedFarDist, 2000.0f);
             float3 farMid = cam.CameraPos + rayDir * (params.ZFar + marchDist * 0.5f);
-            MediumSample fm = EvaluateUnifiedMedium(farMid, rayDir, false, false, true, false, params, 1.0f);
+            MediumSample fm = EvaluateUnifiedMedium(farMid, rayDir, false, false, true, false, params, 1.0f, (params.ZFar + marchDist * 0.5f) * pixelAngle);
             IntegrateStep(fm, marchDist, L_far, T_far);
         }
         float farT = (T_far.x + T_far.y + T_far.z) * (1.0f / 3.0f);

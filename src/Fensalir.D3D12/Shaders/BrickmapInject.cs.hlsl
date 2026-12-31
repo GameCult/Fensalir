@@ -1,4 +1,5 @@
-// Sparse 32x16x32 brickmap indirection clear & emitter capsule injection.
+// 3-cascade nested 32x16x32 sparse brickmap indirection clear, coarse fallback,
+// and coarse-to-fine (L2 -> L1 -> L0) emitter capsule injection with automatic LOD demotion.
 // Each allocated physical brick is 8^3 voxels inside a 64^3 atlas:
 // voxels 1..6 are the interior and voxels 0 & 7 form a 1-voxel apron for seamless HW trilinear.
 
@@ -9,7 +10,7 @@ struct InjectRootConstants
     uint ParamsSrv;
     uint EmitterSrv;
     uint EmitterCount;
-    uint Pad;
+    uint CascadeIndex;
 };
 
 ConstantBuffer<InjectRootConstants> gRoot : register(b0);
@@ -53,83 +54,13 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     return DistanceToAabb(p1, boxMin, boxMax) <= r1 * 1.5f + 0.20f;
 }
 
-[numthreads(4, 4, 4)]
-void ClearIndirection(uint3 dtid : SV_DispatchThreadID)
+void EvaluateSmoothEmitterAt(
+    float3 worldPos,
+    StructuredBuffer<VolumetricEmitter> emitters,
+    uint emitterCount,
+    out float4 dOut,
+    out float4 cOut)
 {
-    if (dtid.x >= BRICK_GRID_X || dtid.y >= BRICK_GRID_Y || dtid.z >= BRICK_GRID_Z)
-    {
-        return;
-    }
-
-    StructuredBuffer<VolumetricFrameParams> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
-    VolumetricFrameParams params = paramsBuf[0];
-    RWTexture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionUav];
-    indirection[dtid] = INVALID_VOL_SRV;
-}
-
-[numthreads(8, 8, 8)]
-void InjectEmitters(
-    uint3 groupId : SV_GroupID,
-    uint3 gtId : SV_GroupThreadID,
-    uint gIdx : SV_GroupIndex)
-{
-    StructuredBuffer<VolumetricFrameParams> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
-    VolumetricFrameParams params = paramsBuf[0];
-
-    if (gRoot.EmitterCount == 0u || params.BrickEnabled == 0u)
-    {
-        return;
-    }
-
-    StructuredBuffer<VolumetricEmitter> emitters = ResourceDescriptorHeap[gRoot.EmitterSrv];
-    float brickSize = max(params.BrickWorldSize, 1e-4f);
-    float apronWorld = brickSize / 6.0f;
-    float3 boxMin = params.BrickOrigin + float3(groupId) * brickSize - apronWorld;
-    float3 boxMax = boxMin + brickSize + apronWorld * 2.0f;
-
-    if (gIdx == 0u)
-    {
-        gHasOverlap = 0u;
-        gBrickIdx = INVALID_VOL_SRV;
-
-        for (uint i = 0u; i < gRoot.EmitterCount; i++)
-        {
-            if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax))
-            {
-                gHasOverlap = 1u;
-                break;
-            }
-        }
-
-        if (gHasOverlap != 0u)
-        {
-            RWByteAddressBuffer allocCounter = ResourceDescriptorHeap[params.BrickAllocUav];
-            uint allocated = 0u;
-            allocCounter.InterlockedAdd(0u, 1u, allocated);
-            if (allocated < BRICK_MAX_COUNT)
-            {
-                gBrickIdx = allocated;
-                RWTexture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionUav];
-                indirection[groupId] = allocated;
-            }
-            else
-            {
-                gHasOverlap = 0u;
-            }
-        }
-    }
-
-    GroupMemoryBarrierWithGroupSync();
-
-    if (gHasOverlap == 0u || gBrickIdx >= BRICK_MAX_COUNT)
-    {
-        return;
-    }
-
-    // Exact 1-voxel apron mapping: v=0 -> -1/12, v=1 -> +1/12, v=6 -> 11/12, v=7 -> 13/12.
-    float3 brickLocal = (float3(gtId) - 0.5f) / 6.0f;
-    float3 worldPos = params.BrickOrigin + (float3(groupId) + brickLocal) * brickSize;
-
     // Smooth noise-free capsule SDF accumulation (single-pass RtD displacement runs at march time).
     // Also track the nearest active emitter across all distances so outer/apron voxels inside
     // an allocated brick never snap emitterRadius to 0.45f or cause an invNoiseScale shear spike.
@@ -148,7 +79,7 @@ void InjectEmitters(
     float3 nearestAlbedo = float3(0.5f, 0.5f, 0.5f);
     float nearestBoost = 0.0f;
 
-    for (uint i = 0u; i < gRoot.EmitterCount; i++)
+    for (uint i = 0u; i < emitterCount; i++)
     {
         VolumetricEmitter e = emitters[i];
         float t = ClosestPointOnSegmentT(worldPos, e.PosA, e.PosB);
@@ -161,6 +92,12 @@ void InjectEmitters(
         if (e.TypeAndFlags == 2u) // RetroPlume taper along capsule
         {
             coreDensity *= (1.0f - 0.25f * t);
+        }
+
+        // Ignore zero-density emitters before tracking nearest active emitter (Soul Cut 7c note).
+        if (coreDensity <= 1e-5f)
+        {
+            continue;
         }
 
         if (distNorm < nearestDistNorm)
@@ -180,11 +117,6 @@ void InjectEmitters(
 
         minDistNorm = min(minDistNorm, distNorm);
 
-        if (coreDensity <= 1e-5f)
-        {
-            continue;
-        }
-
         float prox = saturate(1.5f - distNorm);
         float w = coreDensity * prox * prox;
         if (w <= 1e-5f)
@@ -200,6 +132,154 @@ void InjectEmitters(
         weightedColor += e.Tint * w;
     }
 
+    if (wSum > 1e-5f)
+    {
+        float invW = 1.0f / wSum;
+        dOut = float4(
+            weightedDensity * invW,
+            weightedTemp * invW,
+            weightedRadius * invW,
+            min(1.5f, minDistNorm));
+        cOut = float4(
+            saturate(weightedColor * invW),
+            saturate((weightedBoost * invW) / 12.0f));
+    }
+    else
+    {
+        dOut = float4(
+            nearestDensity,
+            nearestTempK,
+            nearestRadius,
+            min(2.0f, nearestDistNorm));
+        cOut = float4(
+            nearestAlbedo,
+            saturate(nearestBoost / 12.0f));
+    }
+}
+
+[numthreads(4, 4, 4)]
+void ClearIndirection(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= BRICK_GRID_X || dtid.y >= BRICK_GRID_Y || dtid.z >= BRICK_GRID_Z)
+    {
+        return;
+    }
+
+    StructuredBuffer<VolumetricFrameParams> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
+    VolumetricFrameParams params = paramsBuf[0];
+
+    RWTexture3D<uint> ind0 = ResourceDescriptorHeap[params.IndirectionUav0];
+    RWTexture3D<uint> ind1 = ResourceDescriptorHeap[params.IndirectionUav1];
+    RWTexture3D<uint> ind2 = ResourceDescriptorHeap[params.IndirectionUav2];
+    ind0[dtid] = INVALID_VOL_SRV;
+    ind1[dtid] = INVALID_VOL_SRV;
+    ind2[dtid] = INVALID_VOL_SRV;
+
+    RWTexture3D<float4> coarseDensity = ResourceDescriptorHeap[params.CoarseDensityUav];
+    RWTexture3D<float4> coarseColor = ResourceDescriptorHeap[params.CoarseColorUav];
+    coarseDensity[dtid] = float4(0.0f, 0.0f, 1.0f, 2.0f);
+    coarseColor[dtid] = float4(0.5f, 0.5f, 0.5f, 0.0f);
+}
+
+[numthreads(8, 8, 8)]
+void InjectEmitters(
+    uint3 groupId : SV_GroupID,
+    uint3 gtId : SV_GroupThreadID,
+    uint gIdx : SV_GroupIndex)
+{
+    StructuredBuffer<VolumetricFrameParams> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
+    VolumetricFrameParams params = paramsBuf[0];
+
+    if (gRoot.EmitterCount == 0u || params.BrickEnabled == 0u)
+    {
+        return;
+    }
+
+    uint cascadeIdx = min(gRoot.CascadeIndex, 2u);
+    float3 cascadeOrigin;
+    float brickSizeRaw;
+    uint indSrv;
+    uint indUav;
+    GetCascadeInfo(params, cascadeIdx, cascadeOrigin, brickSizeRaw, indSrv, indUav);
+
+    StructuredBuffer<VolumetricEmitter> emitters = ResourceDescriptorHeap[gRoot.EmitterSrv];
+    float brickSize = max(brickSizeRaw, 1e-4f);
+    float apronWorld = brickSize / 6.0f;
+    float3 boxMin = cascadeOrigin + float3(groupId) * brickSize - apronWorld;
+    float3 boxMax = boxMin + brickSize + apronWorld * 2.0f;
+
+    if (gIdx == 0u)
+    {
+        gHasOverlap = 0u;
+        gBrickIdx = INVALID_VOL_SRV;
+
+        for (uint i = 0u; i < gRoot.EmitterCount; i++)
+        {
+            if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax))
+            {
+                gHasOverlap = 1u;
+                break;
+            }
+        }
+
+        if (gHasOverlap != 0u)
+        {
+            // L2 ALWAYS writes the coarse fallback volume unconditionally so zero bricks are ever dropped.
+            if (cascadeIdx == 2u)
+            {
+                float3 cellCenter = cascadeOrigin + (float3(groupId) + 0.5f) * brickSize;
+                float4 coarseD;
+                float4 coarseC;
+                EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, coarseD, coarseC);
+                // Clamp coarse distance slightly so emitters overlapping a cell edge stay visible.
+                if (coarseD.a > 1.25f)
+                {
+                    coarseD.a = 0.90f;
+                }
+                RWTexture3D<float4> coarseDensity = ResourceDescriptorHeap[params.CoarseDensityUav];
+                RWTexture3D<float4> coarseColor = ResourceDescriptorHeap[params.CoarseColorUav];
+                coarseDensity[groupId] = coarseD;
+                coarseColor[groupId] = coarseC;
+            }
+
+            RWByteAddressBuffer allocCounter = ResourceDescriptorHeap[params.BrickAllocUav];
+            uint allocated = 0u;
+            allocCounter.InterlockedAdd(0u, 1u, allocated);
+            if (allocated < BRICK_MAX_COUNT)
+            {
+                gBrickIdx = allocated;
+                RWTexture3D<uint> indirection = ResourceDescriptorHeap[indUav];
+                indirection[groupId] = allocated;
+            }
+            else
+            {
+                if (cascadeIdx == 2u)
+                {
+                    // Demote L2 overflow brick to Coarse fallback (NOT dropped).
+                    RWTexture3D<uint> indirection = ResourceDescriptorHeap[indUav];
+                    indirection[groupId] = BRICK_COARSE_LOD_SENTINEL;
+                }
+                // For L1/L0 overflow, indirection remains INVALID_VOL_SRV so raymarch falls through to L2/Coarse.
+                gHasOverlap = 0u;
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gHasOverlap == 0u || gBrickIdx >= BRICK_MAX_COUNT)
+    {
+        return;
+    }
+
+    // Exact 1-voxel apron mapping: v=0 -> -1/12, v=1 -> +1/12, v=6 -> 11/12, v=7 -> 13/12.
+    float3 brickLocal = (float3(gtId) - 0.5f) / 6.0f;
+    float3 worldPos = cascadeOrigin + (float3(groupId) + brickLocal) * brickSize;
+
+    float4 dOut;
+    float4 cOut;
+    EvaluateSmoothEmitterAt(worldPos, emitters, gRoot.EmitterCount, dOut, cOut);
+
     uint3 atlasOrigin = uint3(
         (gBrickIdx & 7u) * 8u,
         ((gBrickIdx >> 3) & 7u) * 8u,
@@ -209,27 +289,6 @@ void InjectEmitters(
     RWTexture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensityUav];
     RWTexture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorUav];
 
-    if (wSum > 1e-5f)
-    {
-        float invW = 1.0f / wSum;
-        densityAtlas[dst] = float4(
-            weightedDensity * invW,
-            weightedTemp * invW,
-            weightedRadius * invW,
-            min(1.5f, minDistNorm));
-        colorAtlas[dst] = float4(
-            saturate(weightedColor * invW),
-            saturate((weightedBoost * invW) / 12.0f));
-    }
-    else
-    {
-        densityAtlas[dst] = float4(
-            nearestDensity,
-            nearestTempK,
-            nearestRadius,
-            min(2.0f, nearestDistNorm));
-        colorAtlas[dst] = float4(
-            nearestAlbedo,
-            saturate(nearestBoost / 12.0f));
-    }
+    densityAtlas[dst] = dOut;
+    colorAtlas[dst] = cOut;
 }

@@ -222,6 +222,7 @@ float3 SampleSkyViewLut(
 // ============================================================================
 
 static const uint INVALID_VOL_SRV = 0xFFFFFFFFu;
+static const uint BRICK_COARSE_LOD_SENTINEL = 0xFFFFFFFEu;
 static const uint BRICK_GRID_X = 32u;
 static const uint BRICK_GRID_Y = 16u;
 static const uint BRICK_GRID_Z = 32u;
@@ -326,18 +327,29 @@ struct VolumetricFrameParams
     CloudParams Clouds;
     AtmosphereParams Atmosphere;
 
-    float3 BrickOrigin;
-    float BrickWorldSize;
+    float4 CascadeOriginSize0;
+    float4 CascadeOriginSize1;
+    float4 CascadeOriginSize2;
 
-    uint IndirectionSrv;
-    uint BrickDensitySrv;
-    uint BrickColorSrv;
+    uint IndirectionSrv0;
+    uint IndirectionSrv1;
+    uint IndirectionSrv2;
     uint BrickEnabled;
 
-    uint IndirectionUav;
+    uint IndirectionUav0;
+    uint IndirectionUav1;
+    uint IndirectionUav2;
+    uint BrickAllocUav;
+
+    uint BrickDensitySrv;
+    uint BrickColorSrv;
     uint BrickDensityUav;
     uint BrickColorUav;
-    uint BrickAllocUav;
+
+    uint CoarseDensitySrv;
+    uint CoarseColorSrv;
+    uint CoarseDensityUav;
+    uint CoarseColorUav;
 
     uint MarchWidth;
     uint MarchHeight;
@@ -688,8 +700,142 @@ void EvalHeightFogMedium(
 }
 
 // ============================================================================
-// Sparse Brickmap (32x16x32 indirection, 512 8^3 bricks with 6^3 interior + 1 apron)
+// 3-Cascade Multiresolution Sparse Brickmap (L0 -> L1 -> L2 -> Coarse)
 // ============================================================================
+
+void GetCascadeInfo(
+    VolumetricFrameParams params,
+    uint cascadeIdx,
+    out float3 origin,
+    out float brickSize,
+    out uint indSrv,
+    out uint indUav)
+{
+    if (cascadeIdx == 0u)
+    {
+        origin = params.CascadeOriginSize0.xyz;
+        brickSize = params.CascadeOriginSize0.w;
+        indSrv = params.IndirectionSrv0;
+        indUav = params.IndirectionUav0;
+    }
+    else if (cascadeIdx == 1u)
+    {
+        origin = params.CascadeOriginSize1.xyz;
+        brickSize = params.CascadeOriginSize1.w;
+        indSrv = params.IndirectionSrv1;
+        indUav = params.IndirectionUav1;
+    }
+    else
+    {
+        origin = params.CascadeOriginSize2.xyz;
+        brickSize = params.CascadeOriginSize2.w;
+        indSrv = params.IndirectionSrv2;
+        indUav = params.IndirectionUav2;
+    }
+}
+
+bool TrySampleAtlasBrick(
+    float3 worldPos,
+    float3 origin,
+    float brickSize,
+    uint indSrv,
+    uint cascadeIdx,
+    VolumetricFrameParams params,
+    SamplerState clampSamp,
+    out float4 dSample,
+    out float4 cSample,
+    out uint hitCascade)
+{
+    dSample = float4(0.0f, 0.0f, 1.0f, 2.0f);
+    cSample = float4(0.5f, 0.5f, 0.5f, 0.0f);
+    hitCascade = INVALID_VOL_SRV;
+
+    if (indSrv == INVALID_VOL_SRV)
+    {
+        return false;
+    }
+
+    float3 rel = (worldPos - origin) / max(brickSize, 1e-4f);
+    if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    {
+        return false;
+    }
+
+    Texture3D<uint> indirection = ResourceDescriptorHeap[indSrv];
+    uint3 brickCoord = uint3(floor(rel));
+    uint brickIdx = indirection.Load(int4(brickCoord, 0));
+    if (brickIdx == INVALID_VOL_SRV)
+    {
+        return false;
+    }
+
+    if (brickIdx < BRICK_MAX_COUNT)
+    {
+        Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
+        Texture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorSrv];
+
+        float3 brickLocal = frac(rel);
+        uint3 atlasOrigin = uint3(
+            (brickIdx & 7u) * 8u,
+            ((brickIdx >> 3) & 7u) * 8u,
+            ((brickIdx >> 6) & 7u) * 8u);
+        // 6^3 interior + 1-voxel apron inside 8^3 physical brick for seamless HW trilinear filtering.
+        float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
+        dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
+        cSample = colorAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
+        hitCascade = cascadeIdx;
+        return true;
+    }
+
+    if (cascadeIdx == 2u && brickIdx == BRICK_COARSE_LOD_SENTINEL &&
+        params.CoarseDensitySrv != INVALID_VOL_SRV &&
+        params.CoarseColorSrv != INVALID_VOL_SRV)
+    {
+        Texture3D<float4> coarseDensity = ResourceDescriptorHeap[params.CoarseDensitySrv];
+        Texture3D<float4> coarseColor = ResourceDescriptorHeap[params.CoarseColorSrv];
+        float3 coarseUv = rel / float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z);
+        dSample = coarseDensity.SampleLevel(clampSamp, coarseUv, 0.0f);
+        cSample = coarseColor.SampleLevel(clampSamp, coarseUv, 0.0f);
+        hitCascade = 3u;
+        return true;
+    }
+
+    return false;
+}
+
+bool SampleMultiresBrickAtlas(
+    float3 worldPos,
+    VolumetricFrameParams params,
+    out float4 dSample,
+    out float4 cSample,
+    out uint hitCascade)
+{
+    dSample = float4(0.0f, 0.0f, 1.0f, 2.0f);
+    cSample = float4(0.5f, 0.5f, 0.5f, 0.0f);
+    hitCascade = INVALID_VOL_SRV;
+
+    if (params.BrickDensitySrv == INVALID_VOL_SRV || params.BrickColorSrv == INVALID_VOL_SRV)
+    {
+        return false;
+    }
+
+    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
+
+    if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize0.xyz, params.CascadeOriginSize0.w, params.IndirectionSrv0, 0u, params, clampSamp, dSample, cSample, hitCascade))
+    {
+        return true;
+    }
+    if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w, params.IndirectionSrv1, 1u, params, clampSamp, dSample, cSample, hitCascade))
+    {
+        return true;
+    }
+    if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize2.xyz, params.CascadeOriginSize2.w, params.IndirectionSrv2, 2u, params, clampSamp, dSample, cSample, hitCascade))
+    {
+        return true;
+    }
+
+    return false;
+}
 
 void SampleBrickmapMedium(
     float3 worldPos,
@@ -707,7 +853,6 @@ void SampleBrickmapMedium(
     phaseG = 0.45f;
 
     if (params.BrickEnabled == 0u ||
-        params.IndirectionSrv == INVALID_VOL_SRV ||
         params.BrickDensitySrv == INVALID_VOL_SRV ||
         params.BrickColorSrv == INVALID_VOL_SRV)
     {
@@ -715,33 +860,16 @@ void SampleBrickmapMedium(
     }
 
     float elapsed = params.TimeSeconds;
-    float brickSize = max(params.BrickWorldSize, 1e-4f);
 
     // Smooth-SDF probe at worldPos to recover the actual emitterRadius in meters.
-    float3 relProbe = (worldPos - params.BrickOrigin) / brickSize;
-    if (any(relProbe < 0.0f) || any(relProbe >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    float4 dProbe;
+    float4 cProbe;
+    uint probeCascade;
+    if (!SampleMultiresBrickAtlas(worldPos, params, dProbe, cProbe, probeCascade))
     {
         return;
     }
 
-    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
-    uint probeBrickIdx = indirection.Load(int4(uint3(floor(relProbe)), 0));
-    if (probeBrickIdx == INVALID_VOL_SRV || probeBrickIdx >= BRICK_MAX_COUNT)
-    {
-        return;
-    }
-
-    Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
-    Texture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorSrv];
-    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
-
-    float3 probeLocal = frac(relProbe);
-    uint3 probeAtlasOrigin = uint3(
-        (probeBrickIdx & 7u) * 8u,
-        ((probeBrickIdx >> 3) & 7u) * 8u,
-        ((probeBrickIdx >> 6) & 7u) * 8u);
-    float3 probeAtlasUv = (float3(probeAtlasOrigin) + (1.0f + probeLocal * 6.0f)) / BRICK_ATLAS_DIM;
-    float4 dProbe = densityAtlas.SampleLevel(clampSamp, probeAtlasUv, 0.0f);
     float emitterRadius = max(dProbe.b, 0.25f);
 
     // Gabor-attenuated verbatim RtD Tri3D vector curl advection scaled by actual emitterRadius.
@@ -753,29 +881,14 @@ void SampleBrickmapMedium(
         : aetheriaFlow(worldPos, max(2.2f, emitterRadius * 2.4f), 0.11f, elapsed) * (curlLod * curlScale);
     float3 evalPos = worldPos - curlOffset;
 
-    float3 rel = (evalPos - params.BrickOrigin) / brickSize;
-    if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+    float4 dSample;
+    float4 cSample;
+    uint hitCascade;
+    if (!SampleMultiresBrickAtlas(evalPos, params, dSample, cSample, hitCascade))
     {
         return;
     }
 
-    uint3 brickCoord = uint3(floor(rel));
-    uint brickIdx = indirection.Load(int4(brickCoord, 0));
-    if (brickIdx == INVALID_VOL_SRV || brickIdx >= BRICK_MAX_COUNT)
-    {
-        return;
-    }
-
-    float3 brickLocal = frac(rel);
-    uint3 atlasOrigin = uint3(
-        (brickIdx & 7u) * 8u,
-        ((brickIdx >> 3) & 7u) * 8u,
-        ((brickIdx >> 6) & 7u) * 8u);
-
-    // 6^3 interior + 1-voxel apron inside 8^3 physical brick for seamless HW trilinear filtering.
-    float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
-
-    float4 dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
     float peakDensity = max(dSample.r, 0.0f);
     float smoothDistNorm = dSample.a;
     if (peakDensity <= 1e-5f || smoothDistNorm >= 1.49f)
@@ -809,7 +922,6 @@ void SampleBrickmapMedium(
         return;
     }
 
-    float4 cSample = colorAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
     float3 albedo = max(cSample.rgb, float3(0.24f, 0.23f, 0.22f));
     float emissiveBoost = max(cSample.a * 12.0f, 0.0f);
     float omega0 = (emissiveBoost > 0.1f) ? 0.50f : 0.72f;
@@ -843,11 +955,10 @@ void SampleBrickmapMedium(
     }
 }
 
-// 4-tap Beer-Lambert sun shadow march through the sparse brickmap (O(1) empty skip).
+// 4-tap Beer-Lambert sun shadow march through the multiresolution sparse brickmap (O(1) empty skip).
 float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams params)
 {
     if (params.BrickEnabled == 0u ||
-        params.IndirectionSrv == INVALID_VOL_SRV ||
         params.BrickDensitySrv == INVALID_VOL_SRV)
     {
         return 1.0f;
@@ -856,34 +967,18 @@ float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams pa
     static const float stepDists[4] = { 0.5f, 1.0f, 2.0f, 4.0f };
     static const float stepLengths[4] = { 0.5f, 0.75f, 1.5f, 2.5f };
 
-    Texture3D<uint> indirection = ResourceDescriptorHeap[params.IndirectionSrv];
-    Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
-    SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
-
     float tau = 0.0f;
     [unroll]
     for (int i = 0; i < 4; i++)
     {
         float3 p = worldPos + sunDir * stepDists[i];
-        float3 rel = (p - params.BrickOrigin) / max(params.BrickWorldSize, 1e-4f);
-        if (any(rel < 0.0f) || any(rel >= float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z)))
+        float4 dSample;
+        float4 cSample;
+        uint hitCascade;
+        if (!SampleMultiresBrickAtlas(p, params, dSample, cSample, hitCascade))
         {
             continue;
         }
-        uint3 brickCoord = uint3(floor(rel));
-        uint brickIdx = indirection.Load(int4(brickCoord, 0));
-        if (brickIdx == INVALID_VOL_SRV || brickIdx >= BRICK_MAX_COUNT)
-        {
-            continue;
-        }
-
-        float3 brickLocal = frac(rel);
-        uint3 atlasOrigin = uint3(
-            (brickIdx & 7u) * 8u,
-            ((brickIdx >> 3) & 7u) * 8u,
-            ((brickIdx >> 6) & 7u) * 8u);
-        float3 atlasUv = (float3(atlasOrigin) + (1.0f + brickLocal * 6.0f)) / BRICK_ATLAS_DIM;
-        float4 dSample = densityAtlas.SampleLevel(clampSamp, atlasUv, 0.0f);
         float d = max(dSample.r, 0.0f) * smoothstep(1.0f, 0.15f, dSample.a);
         tau += d * stepLengths[i];
     }

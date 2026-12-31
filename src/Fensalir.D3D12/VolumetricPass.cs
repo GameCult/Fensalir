@@ -56,10 +56,18 @@ public sealed unsafe class VolumetricPass : IDisposable
     private BindlessSrv weatherMapSrv = BindlessSrv.Invalid;
     private BindlessUav weatherMapUav = BindlessUav.Invalid;
 
-    // Sparse brickmap resources
-    private D3D12TrackedResource? indirectionGrid;
-    private BindlessSrv indirectionSrv = BindlessSrv.Invalid;
-    private BindlessUav indirectionUav = BindlessUav.Invalid;
+    // 3-cascade nested sparse brickmap (L0 fine, L1 mid, L2 far) + coarse fallback (Common)
+    private readonly D3D12TrackedResource?[] indirectionGrids = new D3D12TrackedResource?[VolumetricBrickmapConfig.CascadeCount];
+    private readonly BindlessSrv[] indirectionSrvs = new BindlessSrv[VolumetricBrickmapConfig.CascadeCount];
+    private readonly BindlessUav[] indirectionUavs = new BindlessUav[VolumetricBrickmapConfig.CascadeCount];
+
+    private D3D12TrackedResource? coarseDensityTex;
+    private BindlessSrv coarseDensitySrv = BindlessSrv.Invalid;
+    private BindlessUav coarseDensityUav = BindlessUav.Invalid;
+
+    private D3D12TrackedResource? coarseColorTex;
+    private BindlessSrv coarseColorSrv = BindlessSrv.Invalid;
+    private BindlessUav coarseColorUav = BindlessUav.Invalid;
 
     private D3D12TrackedResource? brickDensityAtlas;
     private BindlessSrv brickDensitySrv = BindlessSrv.Invalid;
@@ -122,6 +130,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         emitterSrvs = new BindlessSrv[frameCount];
         Array.Fill(paramsSrvs, BindlessSrv.Invalid);
         Array.Fill(emitterSrvs, BindlessSrv.Invalid);
+        Array.Fill(indirectionSrvs, BindlessSrv.Invalid);
+        Array.Fill(indirectionUavs, BindlessUav.Invalid);
 
         try
         {
@@ -166,13 +176,28 @@ public sealed unsafe class VolumetricPass : IDisposable
             (weatherMapTex, weatherMapSrv, weatherMapUav) = CreateTex2D(
                 device, Format.R8G8B8A8_UNorm, WeatherMapDim, WeatherMapDim, "Fensalir.CloudWeatherMap2D");
 
-            // Sparse brickmap (Common)
-            (indirectionGrid, indirectionSrv, indirectionUav) = CreateTex3D(
-                device, Format.R32_UInt,
+            // 3-cascade sparse brickmap indirection grids + coarse fallback volume (Common)
+            for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+            {
+                (indirectionGrids[c], indirectionSrvs[c], indirectionUavs[c]) = CreateTex3D(
+                    device, Format.R32_UInt,
+                    VolumetricBrickmapConfig.GridX,
+                    VolumetricBrickmapConfig.GridY,
+                    VolumetricBrickmapConfig.GridZ,
+                    $"Fensalir.BrickIndirectionGrid_L{c}");
+            }
+            (coarseDensityTex, coarseDensitySrv, coarseDensityUav) = CreateTex3D(
+                device, Format.R16G16B16A16_Float,
                 VolumetricBrickmapConfig.GridX,
                 VolumetricBrickmapConfig.GridY,
                 VolumetricBrickmapConfig.GridZ,
-                "Fensalir.BrickIndirectionGrid");
+                "Fensalir.BrickCoarseDensity");
+            (coarseColorTex, coarseColorSrv, coarseColorUav) = CreateTex3D(
+                device, Format.R8G8B8A8_UNorm,
+                VolumetricBrickmapConfig.GridX,
+                VolumetricBrickmapConfig.GridY,
+                VolumetricBrickmapConfig.GridZ,
+                "Fensalir.BrickCoarseColor");
             (brickDensityAtlas, brickDensitySrv, brickDensityUav) = CreateTex3D(
                 device, Format.R16G16B16A16_Float,
                 VolumetricBrickmapConfig.AtlasDim,
@@ -278,7 +303,10 @@ public sealed unsafe class VolumetricPass : IDisposable
     public uint MarchHeight { get; }
     public VolumetricMarchScale MarchScale { get; }
     public BlueNoiseResource BlueNoise => blueNoise;
-    public D3D12TrackedResource IndirectionGrid => indirectionGrid!;
+    public D3D12TrackedResource IndirectionGrid => indirectionGrids[1]!;
+    public D3D12TrackedResource GetIndirectionGrid(int cascade) => indirectionGrids[cascade]!;
+    public D3D12TrackedResource CoarseDensityTex => coarseDensityTex!;
+    public D3D12TrackedResource CoarseColorTex => coarseColorTex!;
     public D3D12TrackedResource BrickAllocCounter => brickAllocCounter!;
     public BindlessSrv ShapeNoiseSrv => shapeNoiseSrv;
     public BindlessSrv DetailNoiseSrv => detailNoiseSrv;
@@ -307,7 +335,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         BindlessSrv? lightBufferSrv = null,
         uint lightCount = 0,
         uint frameIndex = 0,
-        float timeSeconds = 0f)
+        float timeSeconds = 0f,
+        Vector3? cameraPos = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(atmospherePass);
@@ -327,16 +356,25 @@ public sealed unsafe class VolumetricPass : IDisposable
             HeightFog = heightFog,
             Clouds = clouds,
             Atmosphere = atmospherePass.Params,
-            BrickOrigin = cfg.Origin,
-            BrickWorldSize = cfg.BrickWorldSize,
-            IndirectionSrv = indirectionSrv.Index,
+            CascadeOriginSize0 = cfg.GetCascadeOriginSize(0, cameraPos),
+            CascadeOriginSize1 = cfg.GetCascadeOriginSize(1, cameraPos),
+            CascadeOriginSize2 = cfg.GetCascadeOriginSize(2, cameraPos),
+            IndirectionSrv0 = indirectionSrvs[0].Index,
+            IndirectionSrv1 = indirectionSrvs[1].Index,
+            IndirectionSrv2 = indirectionSrvs[2].Index,
+            BrickEnabled = emitterCount > 0 ? 1u : 0u,
+            IndirectionUav0 = indirectionUavs[0].Index,
+            IndirectionUav1 = indirectionUavs[1].Index,
+            IndirectionUav2 = indirectionUavs[2].Index,
+            BrickAllocUav = brickAllocUav.Index,
             BrickDensitySrv = brickDensitySrv.Index,
             BrickColorSrv = brickColorSrv.Index,
-            BrickEnabled = emitterCount > 0 ? 1u : 0u,
-            IndirectionUav = indirectionUav.Index,
             BrickDensityUav = brickDensityUav.Index,
             BrickColorUav = brickColorUav.Index,
-            BrickAllocUav = brickAllocUav.Index,
+            CoarseDensitySrv = coarseDensitySrv.Index,
+            CoarseColorSrv = coarseColorSrv.Index,
+            CoarseDensityUav = coarseDensityUav.Index,
+            CoarseColorUav = coarseColorUav.Index,
             MarchWidth = MarchWidth,
             MarchHeight = MarchHeight,
             MarchScale = (uint)MarchScale,
@@ -416,12 +454,18 @@ public sealed unsafe class VolumetricPass : IDisposable
             weatherMapTex.Transition(commandList, ResourceStates.Common);
         }
 
-        // 3. Clear brickmap indirection & counter + inject emitters
+        // 3. Clear 3-cascade brickmap indirection, coarse fallback & counter + inject emitters coarse-to-fine (L2 -> L1 -> L0)
         brickAllocCounter!.Transition(commandList, ResourceStates.CopyDest);
         commandList.CopyBufferRegion(brickAllocCounter.Resource, 0, zeroCounterUpload!, 0, 4);
         brickAllocCounter.Transition(commandList, ResourceStates.UnorderedAccess);
 
-        indirectionGrid!.Transition(commandList, ResourceStates.UnorderedAccess);
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+        {
+            indirectionGrids[c]!.Transition(commandList, ResourceStates.UnorderedAccess);
+        }
+        coarseDensityTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+        coarseColorTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+
         commandList.SetPipelineState(clearIndirectionPso!);
         var rcBrick = new FourUints
         {
@@ -436,23 +480,46 @@ public sealed unsafe class VolumetricPass : IDisposable
             (VolumetricBrickmapConfig.GridY + 3u) / 4u,
             (VolumetricBrickmapConfig.GridZ + 3u) / 4u);
 
-        commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(indirectionGrid.Resource)));
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+        {
+            commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(indirectionGrids[c]!.Resource)));
+        }
+        commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(coarseDensityTex.Resource)));
+        commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(coarseColorTex.Resource)));
 
         if (emitterCount > 0)
         {
             brickDensityAtlas!.Transition(commandList, ResourceStates.UnorderedAccess);
             brickColorAtlas!.Transition(commandList, ResourceStates.UnorderedAccess);
             commandList.SetPipelineState(injectEmittersPso!);
-            commandList.SetComputeRoot32BitConstants(0, 4, &rcBrick, 0);
-            commandList.Dispatch(
-                VolumetricBrickmapConfig.GridX,
-                VolumetricBrickmapConfig.GridY,
-                VolumetricBrickmapConfig.GridZ);
+
+            // Dispatch coarse-to-fine: L2 (256 m + unconditional coarse write) -> L1 (64 m) -> L0 (16 m).
+            for (var c = VolumetricBrickmapConfig.CascadeCount - 1; c >= 0; c--)
+            {
+                rcBrick.D = (uint)c;
+                commandList.SetComputeRoot32BitConstants(0, 4, &rcBrick, 0);
+                commandList.Dispatch(
+                    VolumetricBrickmapConfig.GridX,
+                    VolumetricBrickmapConfig.GridY,
+                    VolumetricBrickmapConfig.GridZ);
+
+                if (c > 0)
+                {
+                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickAllocCounter.Resource)));
+                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickDensityAtlas.Resource)));
+                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickColorAtlas.Resource)));
+                }
+            }
 
             brickDensityAtlas.Transition(commandList, ResourceStates.NonPixelShaderResource);
             brickColorAtlas.Transition(commandList, ResourceStates.NonPixelShaderResource);
         }
-        indirectionGrid.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+        {
+            indirectionGrids[c]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        }
+        coarseDensityTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        coarseColorTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
 
         // 4. Unified per-pixel raymarch (Full or Half resolution)
         shapeNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -489,7 +556,12 @@ public sealed unsafe class VolumetricPass : IDisposable
             brickDensityAtlas!.Transition(commandList, ResourceStates.Common);
             brickColorAtlas!.Transition(commandList, ResourceStates.Common);
         }
-        indirectionGrid.Transition(commandList, ResourceStates.Common);
+        coarseColorTex.Transition(commandList, ResourceStates.Common);
+        coarseDensityTex.Transition(commandList, ResourceStates.Common);
+        for (var c = VolumetricBrickmapConfig.CascadeCount - 1; c >= 0; c--)
+        {
+            indirectionGrids[c]!.Transition(commandList, ResourceStates.Common);
+        }
         brickAllocCounter.Transition(commandList, ResourceStates.Common);
     }
 
@@ -660,10 +732,23 @@ public sealed unsafe class VolumetricPass : IDisposable
         brickDensityAtlas?.Dispose();
         brickDensityAtlas = null;
 
-        if (indirectionUav.IsValid) { bindless.Free(indirectionUav); indirectionUav = BindlessUav.Invalid; }
-        if (indirectionSrv.IsValid) { bindless.Free(indirectionSrv); indirectionSrv = BindlessSrv.Invalid; }
-        indirectionGrid?.Dispose();
-        indirectionGrid = null;
+        if (coarseColorUav.IsValid) { bindless.Free(coarseColorUav); coarseColorUav = BindlessUav.Invalid; }
+        if (coarseColorSrv.IsValid) { bindless.Free(coarseColorSrv); coarseColorSrv = BindlessSrv.Invalid; }
+        coarseColorTex?.Dispose();
+        coarseColorTex = null;
+
+        if (coarseDensityUav.IsValid) { bindless.Free(coarseDensityUav); coarseDensityUav = BindlessUav.Invalid; }
+        if (coarseDensitySrv.IsValid) { bindless.Free(coarseDensitySrv); coarseDensitySrv = BindlessSrv.Invalid; }
+        coarseDensityTex?.Dispose();
+        coarseDensityTex = null;
+
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+        {
+            if (indirectionUavs[c].IsValid) { bindless.Free(indirectionUavs[c]); indirectionUavs[c] = BindlessUav.Invalid; }
+            if (indirectionSrvs[c].IsValid) { bindless.Free(indirectionSrvs[c]); indirectionSrvs[c] = BindlessSrv.Invalid; }
+            indirectionGrids[c]?.Dispose();
+            indirectionGrids[c] = null;
+        }
 
         if (weatherMapUav.IsValid) { bindless.Free(weatherMapUav); weatherMapUav = BindlessUav.Invalid; }
         if (weatherMapSrv.IsValid) { bindless.Free(weatherMapSrv); weatherMapSrv = BindlessSrv.Invalid; }

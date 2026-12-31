@@ -241,7 +241,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     bool hasFog = params.HeightFog.Enabled != 0u &&
         (params.HeightFog.Density > 0.0f || params.HeightFog.FillDensity > 0.0f || params.HeightFog.PatchDensity > 0.0f);
-    bool hasBricks = params.BrickEnabled != 0u && params.IndirectionSrv != INVALID_VOL_SRV;
+    bool hasBricks = params.BrickEnabled != 0u && params.IndirectionSrv2 != INVALID_VOL_SRV;
 
     if (hasFog || hasBricks)
     {
@@ -256,14 +256,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
             sd = sdBuf[0];
         }
 
-        // Intersect ray with the sparse brickmap AABB so no emitter inside the volume is ever dropped.
+        // Intersect ray with the outermost L2 cascade AABB (256 x 128 x 256 m default)
+        // so both close L0 hand-torches and distant L2 horizon explosions are marched cleanly.
         float dBrickEnter = 0.0f;
         float dBrickExit = 0.0f;
         bool hitBrickAabb = false;
         if (hasBricks)
         {
-            float3 boxMin = params.BrickOrigin;
-            float3 boxMax = boxMin + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * params.BrickWorldSize;
+            float3 boxMin = params.CascadeOriginSize2.xyz;
+            float3 boxMax = boxMin + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize2.w, 1e-4f);
             if (RayAabbIntersect(cam.CameraPos, rayDir, boxMin, boxMax, dBrickEnter, dBrickExit))
             {
                 dBrickEnter = max(dBrickEnter, dNearStart);
@@ -291,22 +292,45 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 }
             }
 
-            // (b) Dense march guaranteed to span 100% of [dBrickEnter, dBrickExit].
+            // (b) Adaptive-step march guaranteed to span [dBrickEnter, dBrickExit]:
+            // tightens automatically inside L0 (~0.14 m), L1 (~0.35 m), and L2 (~1.2 m).
             if (max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
-                float brickLen = dBrickExit - dBrickEnter;
-                float targetStep = (params.BrickWorldSize <= 1.25f) ? 0.28f : max(0.28f, params.BrickWorldSize * 0.30f);
-                int minSteps = (params.BrickWorldSize <= 1.25f) ? 12 : 8;
-                int maxSteps = (params.BrickWorldSize <= 1.25f) ? 96 : 64;
-                int brickSteps = clamp(int(ceil(brickLen / targetStep)), minSteps, maxSteps);
-                float brickDs = brickLen / float(brickSteps);
-                for (int i = 0; i < brickSteps; i++)
+                float3 l0Min = params.CascadeOriginSize0.xyz;
+                float3 l0Max = l0Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize0.w, 1e-4f);
+                float3 l1Min = params.CascadeOriginSize1.xyz;
+                float3 l1Max = l1Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize1.w, 1e-4f);
+
+                float l0Step = clamp(params.CascadeOriginSize0.w * 0.28f, 0.06f, 0.20f);
+                float l1Step = clamp(params.CascadeOriginSize1.w * 0.175f, 0.20f, 0.50f);
+                float l2Step = clamp(params.CascadeOriginSize2.w * 0.15f, 0.75f, 1.50f);
+
+                float dCur = dBrickEnter;
+                for (int i = 0; i < 384 && dCur < dBrickExit; i++)
                 {
-                    float dMid = dBrickEnter + (float(i) + jitter) * brickDs;
+                    float3 probePos = cam.CameraPos + rayDir * dCur;
+                    float ds;
+                    if (all(probePos >= l0Min) && all(probePos <= l0Max))
+                    {
+                        ds = l0Step;
+                    }
+                    else if (all(probePos >= l1Min) && all(probePos <= l1Max))
+                    {
+                        ds = l1Step;
+                    }
+                    else
+                    {
+                        ds = l2Step;
+                    }
+
+                    float dNext = min(dCur + ds, dBrickExit);
+                    float stepLen = max(dNext - dCur, 1e-4f);
+                    float dMid = dCur + jitter * stepLen;
                     bool includeFog = hasFog && (params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance);
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, brickDs, dMid * pixelAngle,
+                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, stepLen, dMid * pixelAngle,
                         true, includeFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                     if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
+                    dCur = dNext;
                 }
             }
 

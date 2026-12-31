@@ -49,7 +49,9 @@ public sealed class Cut6UnifiedVolumetricsTests
         using var hdrZeroVol = CreateReadback(device.Device, hdrSize);
         using var hdrEmitters = CreateReadback(device.Device, hdrSize);
         using var counterReadback = CreateReadback(device.Device, 4);
-        using var indReadback = CreateReadback(device.Device, indTotalSize);
+        using var indReadback0 = CreateReadback(device.Device, indTotalSize);
+        using var indReadback1 = CreateReadback(device.Device, indTotalSize);
+        using var indReadback2 = CreateReadback(device.Device, indTotalSize);
 
         // 1. Clear-sky zero double-counting check: HeightFog.None + Clouds.None + 0 emitters.
         {
@@ -111,13 +113,18 @@ public sealed class Cut6UnifiedVolumetricsTests
             cmd.CopyBufferRegion(counterReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
             volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.Common);
 
-            volumetricPass.IndirectionGrid.Transition(cmd, ResourceStates.CopySource);
-            cmd.CopyTextureRegion(
-                new TextureCopyLocation(indReadback, indFootprint),
-                0, 0, 0,
-                new TextureCopyLocation(volumetricPass.IndirectionGrid.Resource, 0),
-                null);
-            volumetricPass.IndirectionGrid.Transition(cmd, ResourceStates.Common);
+            var readbacks = new[] { indReadback0, indReadback1, indReadback2 };
+            for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+            {
+                var grid = volumetricPass.GetIndirectionGrid(c);
+                grid.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyTextureRegion(
+                    new TextureCopyLocation(readbacks[c], indFootprint),
+                    0, 0, 0,
+                    new TextureCopyLocation(grid.Resource, 0),
+                    null);
+                grid.Transition(cmd, ResourceStates.Common);
+            }
 
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
@@ -291,38 +298,42 @@ public sealed class Cut6UnifiedVolumetricsTests
             allocatedBricks > 0 && allocatedBricks < 1638,
             $"Expected 0 < allocatedBricks < 1638 (<10% of 16,384), got {allocatedBricks}");
 
-        var indSpan = indReadback.Map<byte>(0, (int)indTotalSize);
-        var nonEmptyBricks = 0;
-        var emptyBricks = 0;
-        try
+        var readbackArr = new[] { indReadback0, indReadback1, indReadback2 };
+        var totalNonEmptyBricks = 0;
+        var emptyBricksL1 = 0;
+        var slicePitch = (int)(indFootprint.Footprint.RowPitch * VolumetricBrickmapConfig.GridY);
+        for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
         {
-            var slicePitch = (int)(indFootprint.Footprint.RowPitch * VolumetricBrickmapConfig.GridY);
-            for (uint z = 0; z < VolumetricBrickmapConfig.GridZ; z++)
+            var indSpan = readbackArr[c].Map<byte>(0, (int)indTotalSize);
+            try
             {
-                for (uint y = 0; y < VolumetricBrickmapConfig.GridY; y++)
+                for (uint z = 0; z < VolumetricBrickmapConfig.GridZ; z++)
                 {
-                    var row = MemoryMarshal.Cast<byte, uint>(
-                        indSpan.Slice((int)(z * slicePitch + y * indFootprint.Footprint.RowPitch), (int)(VolumetricBrickmapConfig.GridX * 4)));
-                    for (var x = 0; x < VolumetricBrickmapConfig.GridX; x++)
+                    for (uint y = 0; y < VolumetricBrickmapConfig.GridY; y++)
                     {
-                        if (row[x] == VolumetricBrickmapConfig.EmptyBrick)
+                        var row = MemoryMarshal.Cast<byte, uint>(
+                            indSpan.Slice((int)(z * slicePitch + y * indFootprint.Footprint.RowPitch), (int)(VolumetricBrickmapConfig.GridX * 4)));
+                        for (var x = 0; x < VolumetricBrickmapConfig.GridX; x++)
                         {
-                            emptyBricks++;
-                        }
-                        else
-                        {
-                            nonEmptyBricks++;
+                            if (row[x] == VolumetricBrickmapConfig.EmptyBrick)
+                            {
+                                if (c == 1) emptyBricksL1++;
+                            }
+                            else
+                            {
+                                totalNonEmptyBricks++;
+                            }
                         }
                     }
                 }
             }
+            finally
+            {
+                readbackArr[c].Unmap(0, null);
+            }
         }
-        finally
-        {
-            indReadback.Unmap(0, null);
-        }
-        Assert.True(nonEmptyBricks == (int)allocatedBricks, $"Indirection non-empty count {nonEmptyBricks} != alloc counter {allocatedBricks}");
-        Assert.True(emptyBricks > 14746, $"Expected >90% exact 0xFFFFFFFF empty skip (>14746), got {emptyBricks}");
+        Assert.True(totalNonEmptyBricks == (int)allocatedBricks, $"Indirection non-empty count {totalNonEmptyBricks} != alloc counter {allocatedBricks}");
+        Assert.True(emptyBricksL1 > 14746, $"Expected >90% exact 0xFFFFFFFF empty skip on L1 (>14746), got {emptyBricksL1}");
 
         // Verify fireball warm blackbody emission & smoke Beer-Lambert attenuation.
         var emPx = ReadRgba16f(hdrEmitters, hdrFootprint, w, h);

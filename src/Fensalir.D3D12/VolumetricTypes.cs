@@ -425,11 +425,17 @@ public struct VolumetricEmitterGpu
 }
 
 /// <summary>
-/// Configuration for the 32x16x32 sparse brickmap volume (512 pooled 8^3 physical bricks
-/// with 6^3 interior + 1-voxel apron inside a 64^3 atlas).
+/// Configuration for the 3-cascade nested 32x16x32 sparse brickmap volume
+/// (L0 fine, L1 mid, L2 far) sharing a single 512-slot 8^3 physical brick atlas
+/// (6^3 interior + 1-voxel apron inside a 64^3 atlas) plus a 32x16x32 coarse fallback
+/// covering the full L2 span unconditionally.
 /// </summary>
-public readonly record struct VolumetricBrickmapConfig(Vector3 Origin, float BrickWorldSize)
+public readonly record struct VolumetricBrickmapConfig(
+    Vector3 Origin,
+    float BrickWorldSize,
+    bool SnapToCamera = true)
 {
+    public const int CascadeCount = 3;
     public const uint GridX = 32;
     public const uint GridY = 16;
     public const uint GridZ = 32;
@@ -438,8 +444,66 @@ public readonly record struct VolumetricBrickmapConfig(Vector3 Origin, float Bri
     public const uint BrickInteriorSize = 6;
     public const uint AtlasDim = 64;
     public const uint EmptyBrick = 0xFFFFFFFFu;
+    public const uint CoarseLodSentinel = 0xFFFFFFFEu;
 
-    public static VolumetricBrickmapConfig Default => new(new Vector3(-32f, -4f, -32f), 2.0f);
+    public const float DefaultL0BrickSize = 0.5f;
+    public const float DefaultL1BrickSize = 2.0f;
+    public const float DefaultL2BrickSize = 8.0f;
+
+    /// <summary>
+    /// Backward-compatible constructor mapping L1 = <paramref name="brickWorldSize"/>,
+    /// L0 = <paramref name="brickWorldSize"/> * 0.25f, and L2 = <paramref name="brickWorldSize"/> * 4.0f
+    /// anchored deterministically on the same volume center (<see cref="SnapToCamera"/> = false).
+    /// </summary>
+    public VolumetricBrickmapConfig(Vector3 origin, float brickWorldSize)
+        : this(origin, brickWorldSize, SnapToCamera: false)
+    {
+    }
+
+    public float L0BrickSize => BrickWorldSize * 0.25f;
+    public float L1BrickSize => BrickWorldSize;
+    public float L2BrickSize => BrickWorldSize * 4.0f;
+
+    public float GetCascadeBrickSize(int cascade) => cascade switch
+    {
+        0 => L0BrickSize,
+        1 => L1BrickSize,
+        2 => L2BrickSize,
+        _ => throw new ArgumentOutOfRangeException(nameof(cascade), cascade, "Cascade must be 0, 1, or 2."),
+    };
+
+    public Vector3 Center => Origin + new Vector3(
+        GridX * 0.5f * BrickWorldSize,
+        GridY * 0.5f * BrickWorldSize,
+        GridZ * 0.5f * BrickWorldSize);
+
+    public Vector4 GetCascadeOriginSize(int cascade, Vector3? cameraPos = null)
+    {
+        var brickSize = GetCascadeBrickSize(cascade);
+        var halfSpan = new Vector3(
+            GridX * 0.5f * brickSize,
+            GridY * 0.5f * brickSize,
+            GridZ * 0.5f * brickSize);
+
+        Vector3 center;
+        if (SnapToCamera && cameraPos.HasValue)
+        {
+            var c = cameraPos.Value;
+            center = new Vector3(
+                MathF.Floor(c.X / brickSize + 0.5f) * brickSize,
+                MathF.Floor(c.Y / brickSize + 0.5f) * brickSize,
+                MathF.Floor(c.Z / brickSize + 0.5f) * brickSize);
+        }
+        else
+        {
+            center = Center;
+        }
+
+        var origin = center - halfSpan;
+        return new Vector4(origin, brickSize);
+    }
+
+    public static VolumetricBrickmapConfig Default => new(new Vector3(-32f, -4f, -32f), DefaultL1BrickSize, SnapToCamera: true);
 }
 
 /// <summary>
@@ -461,18 +525,29 @@ public struct VolumetricFrameParamsGpu
     public CloudParamsGpu Clouds;
     public AtmosphereParamsGpu Atmosphere;
 
-    public Vector3 BrickOrigin;
-    public float BrickWorldSize;
+    public Vector4 CascadeOriginSize0;
+    public Vector4 CascadeOriginSize1;
+    public Vector4 CascadeOriginSize2;
 
-    public uint IndirectionSrv;
-    public uint BrickDensitySrv;
-    public uint BrickColorSrv;
+    public uint IndirectionSrv0;
+    public uint IndirectionSrv1;
+    public uint IndirectionSrv2;
     public uint BrickEnabled;
 
-    public uint IndirectionUav;
+    public uint IndirectionUav0;
+    public uint IndirectionUav1;
+    public uint IndirectionUav2;
+    public uint BrickAllocUav;
+
+    public uint BrickDensitySrv;
+    public uint BrickColorSrv;
     public uint BrickDensityUav;
     public uint BrickColorUav;
-    public uint BrickAllocUav;
+
+    public uint CoarseDensitySrv;
+    public uint CoarseColorSrv;
+    public uint CoarseDensityUav;
+    public uint CoarseColorUav;
 
     public uint MarchWidth;
     public uint MarchHeight;

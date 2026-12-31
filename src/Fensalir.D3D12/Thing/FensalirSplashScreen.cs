@@ -633,9 +633,9 @@ public static class FensalirSplashScreen
         var cx = w * 0.5;
         root.Children.Add(PlaceAbsolute(
             "fg-text-scrim", 0.0, 0.0, w, h,
-            BuildRadialGlow(cx, h * 0.945, 128.0 * unit,
-                new GradientStop(0.0, Rgba(0, 1, 3, 190)),
-                new GradientStop(0.65, Rgba(0, 1, 3, 76)),
+            BuildRadialGlow(cx, h * 0.948, 92.0 * unit,
+                new GradientStop(0.0, Rgba(0, 1, 3, 118)),
+                new GradientStop(0.60, Rgba(0, 1, 3, 44)),
                 new GradientStop(1.0, Rgba(0, 1, 3, 0)))));
 
         var titleW = 360.0 * unit;

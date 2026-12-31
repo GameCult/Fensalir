@@ -160,7 +160,7 @@ public sealed unsafe class FensalirSplashPass : IDisposable
     public uint LastInstanceCount => (cathedralThingPass?.LastInstanceCount ?? 0u) + (foregroundThingPass?.LastInstanceCount ?? 0u);
     public List<string> LastDiagnostics { get; } = [];
 
-    public float BloomStrength { get; set; } = 0.44f;
+    public float BloomStrength { get; set; } = 0.58f;
 
     public void Record(
         ID3D12GraphicsCommandList commandList,

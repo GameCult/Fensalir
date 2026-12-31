@@ -272,6 +272,7 @@ public enum VolumetricEmitterType : uint
     PlasmaBurst = 3,
     ThermalPool = 4,
     Dust = 5,
+    Flame = 6,
 }
 
 /// <summary>
@@ -421,6 +422,29 @@ public struct VolumetricEmitterGpu
         TypeAndFlags = (uint)VolumetricEmitterType.Dust,
         Tint = tint ?? new Vector3(0.76f, 0.64f, 0.48f),
         EmissiveBoost = 0f,
+    };
+
+    public static VolumetricEmitterGpu CreateBrazierFlame(
+        Vector3 basePos,
+        Vector3 tipPos,
+        float baseRadius = 0.34f,
+        float tipRadius = 0.14f,
+        float tempK = 2600f,
+        float density = 1.35f,
+        float emissiveBoost = 8.0f,
+        Vector3? tint = null,
+        float phaseG = 0.25f) => new()
+    {
+        PosA = basePos,
+        RadiusA = baseRadius,
+        PosB = tipPos,
+        TempK = tempK,
+        Density = density,
+        RadiusB = tipRadius,
+        PhaseG = phaseG,
+        TypeAndFlags = (uint)VolumetricEmitterType.Flame,
+        Tint = tint ?? new Vector3(1.0f, 0.55f, 0.06f),
+        EmissiveBoost = emissiveBoost,
     };
 }
 

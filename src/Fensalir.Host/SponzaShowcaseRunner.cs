@@ -295,7 +295,7 @@ public static class SponzaShowcaseRunner
                     new Vector3(3.90f, 1.55f,  1.15f),
                 };
 
-                var sponzaBrickCfg = new VolumetricBrickmapConfig(new Vector3(-16f, -1f, -16f), 1.0f);
+                var sponzaBrickCfg = VolumetricBrickmapConfig.Default;
                 var emitters = BuildEmitters(freestandingBrazierBases, distantCourtyardBowls);
                 var drawItems = new[]
                 {
@@ -602,7 +602,8 @@ public static class SponzaShowcaseRunner
                                     brickmapConfig: sponzaBrickCfg,
                                     shadowDataSrv: shadowSrv,
                                     frameIndex: frameIndex,
-                                    timeSeconds: elapsedAnimTime);
+                                    timeSeconds: elapsedAnimTime,
+                                    cameraPos: camPos);
                             }
                         });
                         asyncCompute.WaitOnDirectQueue(computeToken);
@@ -753,44 +754,38 @@ public static class SponzaShowcaseRunner
             MathF.Sin(yaw) * cosPitch));
     }
 
-    private static VolumetricEmitterGpu[] BuildEmitters(Vector3[] freestandingBrazierBases, Vector3[] distantCourtyardBowls)
+    public static VolumetricEmitterGpu[] BuildEmitters(Vector3[] freestandingBrazierBases, Vector3[] distantCourtyardBowls)
     {
         var emitters = new List<VolumetricEmitterGpu>(8);
         foreach (var basePos in freestandingBrazierBases)
         {
-            var bowl = basePos + new Vector3(0f, 0.68f, 0f);
-            emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
+            var bowl = basePos + new Vector3(0f, 0.72f, 0f);
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 bowl,
-                bowl + new Vector3(0f, 1.05f, 0f),
-                nozzleRadius: 0.36f,
-                endRadius: 0.20f,
-                tempK: 2900f,
-                density: 2.65f,
-                emissiveBoost: 8.5f));
-            emitters.Add(VolumetricEmitterGpu.CreateSmoke(
-                bowl + new Vector3(0f, 0.85f, 0f),
-                bowl + new Vector3(0.14f, 2.75f, 0.06f),
-                radiusA: 0.28f,
-                radiusB: 0.70f,
-                density: 0.70f));
+                bowl + new Vector3(0f, 1.18f, 0f),
+                baseRadius: 0.29f,
+                tipRadius: 0.15f,
+                tempK: 2600f,
+                density: 1.35f,
+                emissiveBoost: 8.0f));
         }
 
         foreach (var center in distantCourtyardBowls)
         {
-            emitters.Add(VolumetricEmitterGpu.CreateRetroPlume(
-                center + new Vector3(0f, 0.05f, 0f),
-                center + new Vector3(0f, 0.78f, 0f),
-                nozzleRadius: 0.35f,
-                endRadius: 0.18f,
-                tempK: 2650f,
-                density: 2.1f,
-                emissiveBoost: 5.5f));
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                center + new Vector3(0f, 0.04f, 0f),
+                center + new Vector3(0f, 0.85f, 0f),
+                baseRadius: 0.32f,
+                tipRadius: 0.13f,
+                tempK: 2500f,
+                density: 1.25f,
+                emissiveBoost: 6.5f));
         }
 
         return emitters.ToArray();
     }
 
-    private static RestirLightGpu[] BuildBrazierVpls(Vector3[] freestandingBrazierBases, Vector3[] distantCourtyardBowls, float timeSeconds)
+    public static RestirLightGpu[] BuildBrazierVpls(Vector3[] freestandingBrazierBases, Vector3[] distantCourtyardBowls, float timeSeconds)
     {
         var vpls = new RestirLightGpu[64];
         var idx = 0;
@@ -1087,7 +1082,7 @@ public static class SponzaShowcaseRunner
         public byte[] ToArray() => buf.ToArray();
     }
 
-    private static void WriteBrazierBasketGlb(string path)
+    public static void WriteBrazierBasketGlb(string path)
     {
         var model = ModelRoot.CreateModel();
 

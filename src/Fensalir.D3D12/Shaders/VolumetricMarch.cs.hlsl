@@ -301,7 +301,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float3 l1Min = params.CascadeOriginSize1.xyz;
                 float3 l1Max = l1Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize1.w, 1e-4f);
 
-                float l0Step = clamp(params.CascadeOriginSize0.w * 0.28f, 0.06f, 0.20f);
+                float l0Step = clamp(params.CascadeOriginSize0.w * 0.12f, 0.04f, 0.08f);
                 float l1Step = clamp(params.CascadeOriginSize1.w * 0.175f, 0.20f, 0.50f);
                 float l2Step = clamp(params.CascadeOriginSize2.w * 0.15f, 0.75f, 1.50f);
 

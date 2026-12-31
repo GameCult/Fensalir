@@ -69,6 +69,7 @@ void EvaluateSmoothEmitterAt(
     float weightedTemp = 0.0f;
     float weightedRadius = 0.0f;
     float weightedBoost = 0.0f;
+    float weightedFlame = 0.0f;
     float3 weightedColor = 0.0f;
     float minDistNorm = 1.5f;
 
@@ -78,6 +79,7 @@ void EvaluateSmoothEmitterAt(
     float nearestRadius = 1.0f;
     float3 nearestAlbedo = float3(0.5f, 0.5f, 0.5f);
     float nearestBoost = 0.0f;
+    uint nearestType = 0u;
 
     for (uint i = 0u; i < emitterCount; i++)
     {
@@ -108,6 +110,7 @@ void EvaluateSmoothEmitterAt(
             nearestRadius = radius;
             nearestAlbedo = saturate(e.Tint);
             nearestBoost = e.EmissiveBoost;
+            nearestType = e.TypeAndFlags;
         }
 
         if (distNorm >= 1.5f)
@@ -129,12 +132,15 @@ void EvaluateSmoothEmitterAt(
         weightedTemp += e.TempK * w;
         weightedRadius += radius * w;
         weightedBoost += e.EmissiveBoost * w;
+        weightedFlame += (e.TypeAndFlags == 6u ? w : 0.0f);
         weightedColor += e.Tint * w;
     }
 
     if (wSum > 1e-5f)
     {
         float invW = 1.0f / wSum;
+        float normBoost = saturate((weightedBoost * invW) / 12.0f);
+        bool isFlame = (weightedFlame * invW) >= 0.5f;
         dOut = float4(
             weightedDensity * invW,
             weightedTemp * invW,
@@ -142,10 +148,12 @@ void EvaluateSmoothEmitterAt(
             min(1.5f, minDistNorm));
         cOut = float4(
             saturate(weightedColor * invW),
-            saturate((weightedBoost * invW) / 12.0f));
+            isFlame ? (0.5f + 0.5f * normBoost) : (0.5f * normBoost));
     }
     else
     {
+        float normBoost = saturate(nearestBoost / 12.0f);
+        bool isFlame = nearestType == 6u;
         dOut = float4(
             nearestDensity,
             nearestTempK,
@@ -153,7 +161,7 @@ void EvaluateSmoothEmitterAt(
             min(2.0f, nearestDistNorm));
         cOut = float4(
             nearestAlbedo,
-            saturate(nearestBoost / 12.0f));
+            isFlame ? (0.5f + 0.5f * normBoost) : (0.5f * normBoost));
     }
 }
 

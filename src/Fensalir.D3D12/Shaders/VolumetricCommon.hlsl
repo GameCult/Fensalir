@@ -871,21 +871,102 @@ void SampleBrickmapMedium(
     }
 
     float emitterRadius = max(dProbe.b, 0.25f);
+    bool isWoodFlame = cProbe.a > 0.52f;
 
-    // Gabor-attenuated verbatim RtD Tri3D vector curl advection scaled by actual emitterRadius.
-    float curlW = coneWidth * 0.154f;
-    float curlLod = exp(-4.934802f * curlW * curlW);
-    float curlScale = clamp(emitterRadius * 0.22f, 0.08f, 0.85f);
-    float3 curlOffset = (curlLod < 0.06f)
-        ? float3(0.0f, 0.0f, 0.0f)
-        : aetheriaFlow(worldPos, max(2.2f, emitterRadius * 2.4f), 0.11f, elapsed) * (curlLod * curlScale);
-    float3 evalPos = worldPos - curlOffset;
+    float3 evalPos;
+    float heightFrac = 0.0f;
+
+    [branch]
+    if (isWoodFlame)
+    {
+        float flameR = max(dProbe.b, 0.14f);
+        heightFrac = saturate((0.30f - flameR) / 0.16f);
+
+        float swayPhase = elapsed * 5.2f - worldPos.y * 3.1f;
+        float2 bulkSway = float2(
+            sin(swayPhase) * 0.55f + sin(swayPhase * 1.73f + 1.9f) * 0.45f,
+            cos(swayPhase * 1.18f + 0.7f) * 0.55f + sin(swayPhase * 2.11f) * 0.45f);
+
+        float3 flameCoord = worldPos * float3(1.85f, 0.92f, 1.85f);
+        float3 advectCoord = flameCoord - float3(0.0f, elapsed * 3.6f, 0.0f);
+        float3 curl1 = Tri3D(advectCoord * 1.25f, advectCoord * 2.02f + float3(3.1f, -elapsed * 2.2f, 1.7f));
+        float3 curl2 = Tri3D(advectCoord * 2.55f + float3(5.3f, 2.1f, -3.7f), advectCoord * 4.12f - float3(1.2f, elapsed * 3.1f, 4.4f));
+
+        float whipCurve = pow(heightFrac, 1.15f);
+        float3 lateralWarp = (curl1 * 0.65f + curl2 * 0.35f) * lerp(0.03f, 0.46f, whipCurve);
+        lateralWarp.xz += bulkSway * lerp(0.01f, 0.18f, whipCurve);
+        lateralWarp.y = 0.0f;
+        evalPos = worldPos - lateralWarp;
+    }
+    else
+    {
+        // Gabor-attenuated verbatim RtD Tri3D vector curl advection scaled by actual emitterRadius.
+        float curlW = coneWidth * 0.154f;
+        float curlLod = exp(-4.934802f * curlW * curlW);
+        float curlScale = clamp(emitterRadius * 0.22f, 0.08f, 0.85f);
+        float3 curlOffset = (curlLod < 0.06f)
+            ? float3(0.0f, 0.0f, 0.0f)
+            : aetheriaFlow(worldPos, max(2.2f, emitterRadius * 2.4f), 0.11f, elapsed) * (curlLod * curlScale);
+        evalPos = worldPos - curlOffset;
+    }
 
     float4 dSample;
     float4 cSample;
     uint hitCascade;
     if (!SampleMultiresBrickAtlas(evalPos, params, dSample, cSample, hitCascade))
     {
+        return;
+    }
+
+    [branch]
+    if (isWoodFlame)
+    {
+        float smoothDist = dSample.a;
+        if (smoothDist >= 1.49f || cSample.a <= 0.52f)
+        {
+            return;
+        }
+
+        float flameBoost = max((cSample.a - 0.5f) * 24.0f, 0.5f);
+
+        float3 nCoord = (evalPos * float3(2.35f, 0.96f, 2.35f)) - float3(0.0f, elapsed * 4.5f, 0.0f);
+        float3 rVecA = Tri3D(nCoord * 1.10f, nCoord * 1.78f + float3(0.0f, -elapsed * 2.1f, 2.4f));
+        float3 rVecB = Tri3D(nCoord * 1.85f + rVecA * 0.65f, nCoord * 2.98f - float3(1.7f, elapsed * 2.9f, 0.9f));
+        float ribbonSignal = (rVecA.x * 0.56f + rVecA.z * 0.28f + rVecB.y * 0.38f);
+
+        // Stronger taper & carving near the top so upper plume breaks into sharp smooth licking tongues.
+        float carveAmp = lerp(0.42f, 1.12f, heightFrac);
+        float taperBias = lerp(0.04f, 0.44f, heightFrac * heightFrac);
+        float warpedDist = clamp(smoothDist + taperBias - ribbonSignal * carveAmp, 0.0f, 1.5f);
+
+        // Liquid-smooth razor-crisp photographic flame silhouette (no fuzzy cotton halo, no sandy grain).
+        float flameMask = smoothstep(0.75f, 0.66f, warpedDist);
+        if (flameMask <= 0.005f)
+        {
+            return;
+        }
+
+        // Temperature: hot white-yellow ONLY inside the core at the logs; vivid blazing gold body; fiery orange tips.
+        float coreDist = saturate(1.0f - warpedDist * 1.30f);
+        float baseBias = lerp(1.0f, 0.22f, heightFrac);
+        float heat = saturate(coreDist * (0.42f + 0.74f * baseBias) + rVecA.y * 0.14f);
+
+        // Saturated luminous wood-fire ramp calibrated for ACES 2.0 (exposure ~1.35):
+        // High R/G golden ratio + near-zero B prevents peach washout even at blazing HDR radiance.
+        float3 tipCol  = float3(3.8f, 0.28f, 0.001f);
+        float3 midCol  = float3(5.6f, 2.60f, 0.015f);
+        float3 coreCol = float3(10.5f, 8.6f, 1.30f);
+        float3 flameRgb = heat < 0.58f
+            ? lerp(tipCol, midCol, smoothstep(0.04f, 0.58f, heat))
+            : lerp(midCol, coreCol, smoothstep(0.58f, 0.94f, heat));
+
+        // Radiant, opaque flame sheets that pop vividly against the twilight stone archway.
+        float intensityScale = max(dSample.r, 0.2f) * (flameBoost * 0.22f);
+        emission = flameRgb * (flameMask * intensityScale);
+        float optExt = flameMask * 0.85f;
+        sigmaT = float3(optExt, optExt, optExt);
+        sigmaS = 0.0f;
+        phaseG = 0.25f;
         return;
     }
 
@@ -923,7 +1004,7 @@ void SampleBrickmapMedium(
     }
 
     float3 albedo = max(cSample.rgb, float3(0.24f, 0.23f, 0.22f));
-    float emissiveBoost = max(cSample.a * 12.0f, 0.0f);
+    float emissiveBoost = max(cSample.a * 24.0f, 0.0f);
     float omega0 = (emissiveBoost > 0.1f) ? 0.50f : 0.72f;
     float stepNoise = saturate((n1 - 0.45f * n2) * 2.5f + 0.25f);
     phaseG = 0.45f;
@@ -978,6 +1059,10 @@ float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams pa
         if (!SampleMultiresBrickAtlas(p, params, dSample, cSample, hitCascade))
         {
             continue;
+        }
+        if (cSample.a > 0.52f)
+        {
+            continue; // Clean wood flame emits light without casting charcoal soot shadows.
         }
         float d = max(dSample.r, 0.0f) * smoothstep(1.0f, 0.15f, dSample.a);
         tau += d * stepLengths[i];

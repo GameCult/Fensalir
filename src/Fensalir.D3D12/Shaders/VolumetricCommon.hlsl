@@ -373,14 +373,22 @@ struct VolumetricFrameParams
 
     uint ClampSamplerIdx;
     uint EmitterCount;
-    uint Pad0;
-    uint Pad1;
+    uint BrickAllocListUav;
+    uint BrickIndirectArgsUav;
 
     float3 SunDir;
     float SunIntensity;
 
     float3 SunColor;
     float TimeSeconds;
+
+    float4 ActiveBoundsMin;
+    float4 ActiveBoundsMax;
+
+    uint BrickAllocSrv;
+    uint PadAlloc0;
+    uint PadAlloc1;
+    uint PadAlloc2;
 };
 
 float SampleBlueNoise(uint2 pixel, uint frameIndex, uint srvIdx)
@@ -564,14 +572,14 @@ float3 blackbodyRamp(float temp)
     return lerp(c3, c4, clamp((temp - 1.10f) / 0.50f, 0.0f, 1.0f));
 }
 
-// Legacy scalar FBM retained strictly for height-fog nebula modulation.
+// Lightweight 2-octave scalar FBM for decoupled coarse height-fog modulation.
 float Tri3DFogScalar(float3 p, float spd, float time)
 {
     float z = 1.4f;
     float rz = 0.0f;
     float3 bp = p;
     [unroll]
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 2; i++)
     {
         float3 dg = tri3(bp * 2.0f);
         p += dg + time * spd;
@@ -586,17 +594,8 @@ float Tri3DFogScalar(float3 p, float spd, float time)
 
 float triNoise3d(float3 worldPos, HeightFogParams fog)
 {
-    float period = max(fog.FlowPeriod, 0.001f);
-    float phase0 = frac(fog.NoiseTime / period);
-    float phase1 = frac(phase0 + 0.5f);
-    float blend = abs(phase0 * 2.0f - 1.0f);
-
-    float3 flowBase = worldPos * max(fog.FlowScale, 1e-4f);
-    float flow0 = Tri3DFogScalar(flowBase + float3(phase0 * fog.FlowScroll, 0.0f, phase0 * fog.FlowScroll * 0.7f), 0.18f, phase0 * fog.FlowCycle);
-    float flow1 = Tri3DFogScalar(flowBase + float3(phase1 * fog.FlowScroll, 0.0f, phase1 * fog.FlowScroll * 0.7f), 0.18f, phase1 * fog.FlowCycle);
-    float flowOffset = lerp(flow0, flow1, blend) * fog.FlowAmplitude;
-
-    float3 p = worldPos * max(fog.NoiseScale, 1e-4f) + float3(flowOffset, flowOffset * 0.5f, -flowOffset * 0.7f);
+    // Single 2-octave evaluation for decoupled coarse height fog (scrolled smoothly by NoiseTime).
+    float3 p = worldPos * max(fog.NoiseScale, 1e-4f) + float3(fog.NoiseTime * fog.FlowScroll, 0.0f, -fog.NoiseTime * fog.FlowScroll * 0.7f);
     float n = Tri3DFogScalar(p, 0.12f, fog.NoiseTime * 0.25f);
     return pow(saturate(n * 1.45f), max(fog.NoiseExponent, 0.05f));
 }
@@ -803,6 +802,123 @@ bool TrySampleAtlasBrick(
     return false;
 }
 
+// Smooth border fade across outer 12.5% per side (~25% of cascade diameter: 4 bricks XZ, 2 bricks Y).
+float ComputeCascadeEdgeFade(float3 worldPos, float3 origin, float brickSize)
+{
+    float3 gridDim = float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z);
+    float3 rel = (worldPos - origin) / max(brickSize, 1e-4f);
+    float3 margin = gridDim * 0.125f;
+    float3 distToEdge = min(rel, gridDim - rel);
+    float3 fadeAxis = saturate(distToEdge / max(margin, 1e-4f));
+    float f = min(min(fadeAxis.x, fadeAxis.y), fadeAxis.z);
+    return smoothstep(0.0f, 1.0f, f);
+}
+
+// Fast occupancy query for 3D DDA empty-space skipping in VolumetricMarch.
+// Straight-line L0 -> L1 -> L2 checks (avoids unrolled loop + dynamic descriptor early-return).
+// When the 512-slot brick pool is NOT saturated, checks ONLY the finest cascade containing worldPos
+// so giant L2 bricks (8m) NEVER cause false-positive marching inside empty L0/L1 space.
+// When saturated (overflow), falls through to coarser cascades / coarse fallback so no emitter drops.
+bool IsBrickOccupied(
+    float3 worldPos,
+    VolumetricFrameParams params,
+    out uint hitCascade,
+    out float3 cellOrigin,
+    out float cellBrickSize)
+{
+    hitCascade = INVALID_VOL_SRV;
+    cellOrigin = params.CascadeOriginSize2.xyz;
+    cellBrickSize = max(params.CascadeOriginSize2.w, 1e-4f);
+
+    bool poolSaturated = false;
+    if (params.BrickAllocSrv != INVALID_VOL_SRV)
+    {
+        ByteAddressBuffer allocBuf = ResourceDescriptorHeap[params.BrickAllocSrv];
+        poolSaturated = allocBuf.Load(0u) >= BRICK_MAX_COUNT;
+    }
+
+    float3 gridDim = float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z);
+
+    // L0
+    if (params.IndirectionSrv0 != INVALID_VOL_SRV)
+    {
+        float bs0 = max(params.CascadeOriginSize0.w, 1e-4f);
+        float3 rel0 = (worldPos - params.CascadeOriginSize0.xyz) / bs0;
+        if (all(rel0 >= 0.0f) && all(rel0 < gridDim))
+        {
+            hitCascade = 0u;
+            cellOrigin = params.CascadeOriginSize0.xyz;
+            cellBrickSize = bs0;
+            Texture3D<uint> ind0 = ResourceDescriptorHeap[params.IndirectionSrv0];
+            uint b0 = ind0.Load(int4(uint3(floor(rel0)), 0));
+            if (b0 < BRICK_MAX_COUNT)
+            {
+                return true;
+            }
+            if (!poolSaturated)
+            {
+                return false;
+            }
+        }
+    }
+
+    // L1
+    if (params.IndirectionSrv1 != INVALID_VOL_SRV)
+    {
+        float bs1 = max(params.CascadeOriginSize1.w, 1e-4f);
+        float3 rel1 = (worldPos - params.CascadeOriginSize1.xyz) / bs1;
+        if (all(rel1 >= 0.0f) && all(rel1 < gridDim))
+        {
+            if (hitCascade == INVALID_VOL_SRV)
+            {
+                hitCascade = 1u;
+                cellOrigin = params.CascadeOriginSize1.xyz;
+                cellBrickSize = bs1;
+            }
+            Texture3D<uint> ind1 = ResourceDescriptorHeap[params.IndirectionSrv1];
+            uint b1 = ind1.Load(int4(uint3(floor(rel1)), 0));
+            if (b1 < BRICK_MAX_COUNT)
+            {
+                hitCascade = 1u;
+                cellOrigin = params.CascadeOriginSize1.xyz;
+                cellBrickSize = bs1;
+                return true;
+            }
+            if (!poolSaturated)
+            {
+                return false;
+            }
+        }
+    }
+
+    // L2
+    if (params.IndirectionSrv2 != INVALID_VOL_SRV)
+    {
+        float bs2 = max(params.CascadeOriginSize2.w, 1e-4f);
+        float3 rel2 = (worldPos - params.CascadeOriginSize2.xyz) / bs2;
+        if (all(rel2 >= 0.0f) && all(rel2 < gridDim))
+        {
+            if (hitCascade == INVALID_VOL_SRV)
+            {
+                hitCascade = 2u;
+                cellOrigin = params.CascadeOriginSize2.xyz;
+                cellBrickSize = bs2;
+            }
+            Texture3D<uint> ind2 = ResourceDescriptorHeap[params.IndirectionSrv2];
+            uint b2 = ind2.Load(int4(uint3(floor(rel2)), 0));
+            if (b2 < BRICK_MAX_COUNT || b2 == BRICK_COARSE_LOD_SENTINEL)
+            {
+                hitCascade = 2u;
+                cellOrigin = params.CascadeOriginSize2.xyz;
+                cellBrickSize = bs2;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 bool SampleMultiresBrickAtlas(
     float3 worldPos,
     VolumetricFrameParams params,
@@ -823,10 +939,34 @@ bool SampleMultiresBrickAtlas(
 
     if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize0.xyz, params.CascadeOriginSize0.w, params.IndirectionSrv0, 0u, params, clampSamp, dSample, cSample, hitCascade))
     {
+        float edgeFade = ComputeCascadeEdgeFade(worldPos, params.CascadeOriginSize0.xyz, params.CascadeOriginSize0.w);
+        if (edgeFade < 0.999f)
+        {
+            float4 d1, c1;
+            uint h1;
+            if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w, params.IndirectionSrv1, 1u, params, clampSamp, d1, c1, h1))
+            {
+                float blend = 1.0f - edgeFade;
+                dSample = lerp(dSample, d1, blend);
+                cSample = lerp(cSample, c1, blend);
+            }
+        }
         return true;
     }
     if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w, params.IndirectionSrv1, 1u, params, clampSamp, dSample, cSample, hitCascade))
     {
+        float edgeFade = ComputeCascadeEdgeFade(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w);
+        if (edgeFade < 0.999f)
+        {
+            float4 d2, c2;
+            uint h2;
+            if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize2.xyz, params.CascadeOriginSize2.w, params.IndirectionSrv2, 2u, params, clampSamp, d2, c2, h2))
+            {
+                float blend = 1.0f - edgeFade;
+                dSample = lerp(dSample, d2, blend);
+                cSample = lerp(cSample, c2, blend);
+            }
+        }
         return true;
     }
     if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize2.xyz, params.CascadeOriginSize2.w, params.IndirectionSrv2, 2u, params, clampSamp, dSample, cSample, hitCascade))
@@ -876,28 +1016,40 @@ void SampleBrickmapMedium(
     float3 evalPos;
     float heightFrac = 0.0f;
 
-    float3 flameCurl = float3(0.0f, 0.0f, 0.0f);
+    float3 flameCurl1 = float3(0.0f, 0.0f, 0.0f);
+    float3 flameCurl2 = float3(0.0f, 0.0f, 0.0f);
+    float flameG2 = 1.0f;
 
     [branch]
     if (isWoodFlame)
     {
         heightFrac = saturate(cProbe.r);
 
-        // Calm, natural buoyant sway (~1.1 m/s rise, no blowtorch roar).
-        float swayPhase = elapsed * 2.1f - worldPos.y * 2.2f;
+        // Gentle buoyant sway anchored at the logs.
+        float swayPhase = elapsed * 2.2f - worldPos.y * 2.6f;
         float2 bulkSway = float2(
             sin(swayPhase) * 0.55f + sin(swayPhase * 1.618f + 1.4f) * 0.45f,
             cos(swayPhase * 1.13f + 0.7f) * 0.55f + sin(swayPhase * 1.91f) * 0.45f);
 
-        // Single smooth low-frequency Tri3D curl displacing the SDF into broad liquid licks.
-        float3 flameCoord = worldPos * float3(1.15f, 0.55f, 1.15f);
-        float3 advectCoord = flameCoord - float3(0.0f, elapsed * 1.15f, 0.0f);
-        flameCurl = Tri3D(advectCoord, advectCoord * 1.61803398875f + float3(2.3f, -elapsed * 0.71f, 1.7f));
+        // Octave 1 (Primary Flame Tongues): vertically stretched to split column into 2-4 distinct rising tongues.
+        float3 coord1 = worldPos * float3(2.4f, 0.85f, 2.4f) - float3(0.0f, elapsed * 1.45f, 0.0f);
+        flameCurl1 = Tri3D(coord1, coord1 * 1.61803398875f + float3(2.3f, -elapsed * 0.89f, 1.7f));
 
-        float whipCurve = pow(max(heightFrac, 1e-5f), 1.25f);
-        float3 lateralWarp = flameCurl * lerp(0.04f, 0.36f, whipCurve);
-        lateralWarp.xz += bulkSway * lerp(0.01f, 0.11f, whipCurve);
-        lateralWarp.y *= 0.25f;
+        // Octave 2 (Secondary Curling Licks & Wisps, domain-warped by Octave 1), Gabor-LOD anti-aliased.
+        float wF2 = coneWidth * 5.2f;
+        flameG2 = exp(-4.934802f * wF2 * wF2);
+        if (flameG2 > 0.05f)
+        {
+            float3 coord2 = (worldPos + flameCurl1 * 0.14f) * float3(5.2f, 2.1f, 5.2f) - float3(0.0f, elapsed * 2.15f, 0.0f);
+            flameCurl2 = Tri3D(coord2, coord2 * 1.61803398875f + float3(-1.9f, -elapsed * 1.31f, 3.1f)) * flameG2;
+        }
+
+        // Base stays anchored to the logs; upper flame whips and separates into licking tips.
+        float whipCurve = pow(max(heightFrac, 1e-5f), 1.15f);
+        float3 lateralWarp = flameCurl1 * lerp(0.02f, 0.24f, whipCurve)
+            + flameCurl2 * lerp(0.01f, 0.10f, whipCurve);
+        lateralWarp.xz += bulkSway * lerp(0.005f, 0.075f, whipCurve);
+        lateralWarp.y *= 0.28f;
         evalPos = worldPos - lateralWarp;
     }
     else
@@ -932,36 +1084,35 @@ void SampleBrickmapMedium(
         heightFrac = saturate(cSample.r);
         float flameBoost = max(cSample.g * 12.0f, 0.5f);
 
-        // Pure low-frequency SDF displacement (zero high-frequency Swiss-cheese carving).
-        float lickOffset = flameCurl.y * lerp(0.06f, 0.24f, heightFrac);
-        float taperBias = lerp(0.02f, 0.36f, heightFrac * heightFrac);
-        float warpedDist = clamp(smoothDist + taperBias - lickOffset, 0.0f, 1.5f);
+        // Pure warped-SDF geometry ONLY: Tri3D was used strictly as the 3D vector domain warp on evalPos.
+        // Zero raw Tri3D/noise scalar values ever enter density, distance, color, or heat.
+        float taperBias = lerp(0.0f, 0.42f, heightFrac * heightFrac);
+        float warpedDist = clamp(smoothDist + taperBias, 0.0f, 1.5f);
 
-        // Smooth, liquid flame silhouette formed by SDF displacement.
-        float flameMask = smoothstep(0.86f, 0.56f, warpedDist);
+        // Crisp luminous flame edge (no fuzzy 0.30 peach halo).
+        float flameMask = smoothstep(0.84f, 0.64f, warpedDist);
         if (flameMask <= 0.005f)
         {
             return;
         }
 
-        // Temperature: white-yellow core at the logs -> vivid golden-amber body -> saturated orange-red tips.
-        float coreDist = saturate(1.0f - warpedDist * 1.25f);
-        float baseBias = lerp(1.0f, 0.20f, heightFrac);
-        float heat = saturate(coreDist * (0.45f + 0.72f * baseBias) + flameCurl.x * 0.10f);
+        // Pure warped-SDF temperature gradient: yellow-white inner core -> golden-amber body -> fiery crimson-orange rims.
+        float coreDist = saturate(1.0f - warpedDist * 1.28f);
+        float baseBias = lerp(1.0f, 0.16f, heightFrac);
+        float heat = saturate(coreDist * (0.42f + 0.78f * baseBias));
 
-        // Saturated luminous wood-fire ramp calibrated for ACES 2.0 (exposure ~1.35):
-        // High R/G golden ratio + near-zero B prevents peach washout even at blazing HDR radiance.
-        float3 tipCol  = float3(3.8f, 0.28f, 0.001f);
-        float3 midCol  = float3(5.6f, 2.60f, 0.015f);
-        float3 coreCol = float3(10.5f, 8.6f, 1.30f);
-        float3 flameRgb = heat < 0.58f
-            ? lerp(tipCol, midCol, smoothstep(0.04f, 0.58f, heat))
-            : lerp(midCol, coreCol, smoothstep(0.58f, 0.94f, heat));
+        // Saturated luminous wood-fire ramp: near-zero B keeps fiery depth without peach washout.
+        float3 tipCol  = float3(2.8f, 0.18f, 0.0005f);
+        float3 midCol  = float3(6.2f, 2.35f, 0.010f);
+        float3 coreCol = float3(12.0f, 9.2f, 1.15f);
+        float3 flameRgb = heat < 0.55f
+            ? lerp(tipCol, midCol, smoothstep(0.06f, 0.55f, heat))
+            : lerp(midCol, coreCol, smoothstep(0.55f, 0.92f, heat));
 
-        // Radiant, opaque flame sheets that pop vividly against the twilight stone archway.
-        float intensityScale = max(dSample.r, 0.2f) * (flameBoost * 0.22f);
+        // Higher optical extinction so foreground tongues visibly occlude background tongues with 3D depth.
+        float intensityScale = max(dSample.r, 0.2f) * (flameBoost * 0.26f);
         emission = flameRgb * (flameMask * intensityScale);
-        float optExt = flameMask * 0.85f;
+        float optExt = flameMask * 2.2f;
         sigmaT = float3(optExt, optExt, optExt);
         sigmaS = 0.0f;
         phaseG = 0.25f;
@@ -1219,11 +1370,10 @@ MediumSample EvaluateUnifiedMedium(
         float cD = SampleCloudDensity(worldPos, params.Clouds, params.WrapSamplerIdx);
         if (cD > 1e-5f)
         {
-            // Cheap 3-tap Beer-Powder sun lighting inside cloud layer.
-            float d0 = SampleCloudDensity(worldPos + sunDir * 120.0f, params.Clouds, params.WrapSamplerIdx);
-            float d1 = SampleCloudDensity(worldPos + sunDir * 320.0f, params.Clouds, params.WrapSamplerIdx);
-            float d2 = SampleCloudDensity(worldPos + sunDir * 680.0f, params.Clouds, params.WrapSamplerIdx);
-            float optDepth = d0 * 120.0f + d1 * 200.0f + d2 * 360.0f;
+            // Cheap 2-tap Beer-Powder sun lighting inside cloud layer.
+            float d0 = SampleCloudDensity(worldPos + sunDir * 180.0f, params.Clouds, params.WrapSamplerIdx);
+            float d1 = SampleCloudDensity(worldPos + sunDir * 520.0f, params.Clouds, params.WrapSamplerIdx);
+            float optDepth = d0 * 180.0f + d1 * 340.0f;
             float beer = exp(-optDepth * (1.0f + params.Clouds.PrecipAbs * 2.0f));
             float powder = 1.0f - exp(-optDepth * 2.0f);
             float energy = lerp(beer, beer * powder * 2.0f, 0.5f);

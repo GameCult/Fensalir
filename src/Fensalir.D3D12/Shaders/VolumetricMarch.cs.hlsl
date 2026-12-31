@@ -99,6 +99,26 @@ bool RayAabbIntersect(float3 origin, float3 dir, float3 boxMin, float3 boxMax, o
     return tExit >= max(tEnter, 0.0f);
 }
 
+// Compute the distance along ray (origin + dir * t) to the next exit face of the brick cell containing t.
+float AdvanceToNextBrickCell(float3 origin, float3 dir, float tCur, float3 cascadeOrigin, float brickSize)
+{
+    float bs = max(brickSize, 1e-4f);
+    float3 pos = origin + dir * tCur;
+    float3 rel = (pos - cascadeOrigin) / bs;
+    float3 cell = floor(rel);
+    float3 cellMin = cascadeOrigin + cell * bs;
+    float3 cellMax = cellMin + bs;
+
+    float3 invDir = 1.0f / select(abs(dir) > 1e-6f, dir, select(dir >= 0.0f, float3(1e-6f, 1e-6f, 1e-6f), float3(-1e-6f, -1e-6f, -1e-6f)));
+    float3 tTarget = select(dir >= 0.0f, cellMax, cellMin);
+    float3 tPlane = (tTarget - origin) * invDir;
+
+    // Ignore axes nearly parallel to the ray to avoid degenerate 0-length jumps.
+    tPlane = select(abs(dir) > 1e-6f, tPlane, float3(1e9f, 1e9f, 1e9f));
+    float tExit = min(min(tPlane.x, tPlane.y), tPlane.z);
+    return max(tExit, tCur) + 0.002f;
+}
+
 void AccumulateNearStep(
     float3 worldPos,
     float viewZStep,
@@ -153,6 +173,53 @@ void AccumulateNearStep(
         }
 
         IntegrateStep(m, stepWorldLen, L_near, T_near);
+    }
+}
+
+void MarchCoarseFogSegment(
+    float3 camPos,
+    float3 rayDir,
+    float cosFwd,
+    float pixelAngle,
+    float jitter,
+    float dStart,
+    float dEnd,
+    int maxSteps,
+    bool hasShadow,
+    ShadowDataGpu sd,
+    uint lightBufferSrv,
+    VolumetricFrameParams params,
+    inout float3 L_near,
+    inout float3 T_near)
+{
+    if (dEnd <= dStart || maxSteps <= 0 || max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+    {
+        return;
+    }
+
+    float clampedEnd = params.HeightFog.MaxDistance > 0.0f
+        ? min(dEnd, params.HeightFog.MaxDistance)
+        : dEnd;
+    if (clampedEnd <= dStart)
+    {
+        return;
+    }
+
+    float safeStart = max(dStart, 0.05f);
+    float ratio = pow(max(clampedEnd / safeStart, 1.0f), 1.0f / float(maxSteps));
+    float dCur = dStart;
+    for (int i = 0; i < maxSteps && dCur < clampedEnd; i++)
+    {
+        float dNext = (i == maxSteps - 1) ? clampedEnd : min(max(dCur, safeStart) * ratio, clampedEnd);
+        float ds = max(dNext - dCur, 1e-4f);
+        float dMid = dCur + jitter * ds;
+        AccumulateNearStep(camPos + rayDir * dMid, dMid * cosFwd, rayDir, ds, dMid * pixelAngle,
+            false, true, hasShadow, sd, lightBufferSrv, params, L_near, T_near);
+        if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+        {
+            break;
+        }
+        dCur = dNext;
     }
 }
 
@@ -256,16 +323,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
             sd = sdBuf[0];
         }
 
-        // Intersect ray with the outermost L2 cascade AABB (256 x 128 x 256 m default)
-        // so both close L0 hand-torches and distant L2 horizon explosions are marched cleanly.
+        // Intersect ray with tight ActiveBoundsMin..Max clamped to L2 cascade AABB.
+        // Pixels whose ray misses all active emitters do ZERO brickmap steps.
         float dBrickEnter = 0.0f;
         float dBrickExit = 0.0f;
         bool hitBrickAabb = false;
-        if (hasBricks)
+        if (hasBricks && all(params.ActiveBoundsMax.xyz >= params.ActiveBoundsMin.xyz))
         {
-            float3 boxMin = params.CascadeOriginSize2.xyz;
-            float3 boxMax = boxMin + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize2.w, 1e-4f);
-            if (RayAabbIntersect(cam.CameraPos, rayDir, boxMin, boxMax, dBrickEnter, dBrickExit))
+            float3 l2Min = params.CascadeOriginSize2.xyz;
+            float3 l2Max = l2Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize2.w, 1e-4f);
+            float3 boxMin = max(params.ActiveBoundsMin.xyz, l2Min);
+            float3 boxMax = min(params.ActiveBoundsMax.xyz, l2Max);
+            if (all(boxMax >= boxMin) && RayAabbIntersect(cam.CameraPos, rayDir, boxMin, boxMax, dBrickEnter, dBrickExit))
             {
                 dBrickEnter = max(dBrickEnter, dNearStart);
                 dBrickExit = min(dBrickExit, dNearEnd);
@@ -275,108 +344,70 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         if (hitBrickAabb)
         {
-            // (a) Fog segment before brickmap entry.
-            if (hasFog && dBrickEnter > dNearStart && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
+            // (a) Coarse height fog + PSSM godrays BEFORE active emitter bounds (<= 3 steps).
+            if (hasFog && dBrickEnter > dNearStart)
             {
-                float preLen = dBrickEnter - dNearStart;
-                int preSteps = clamp(int(ceil(preLen / 1.5f)), 1, 16);
-                float preDs = preLen / float(preSteps);
-                for (int i = 0; i < preSteps; i++)
-                {
-                    float dMid = dNearStart + (float(i) + jitter) * preDs;
-                    bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
-                    if (!includeFog) break;
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, preDs, dMid * pixelAngle,
-                        false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
-                }
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dNearStart, dBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
             }
 
-            // (b) Adaptive-step march guaranteed to span [dBrickEnter, dBrickExit]:
-            // tightens automatically inside L0 (~0.14 m), L1 (~0.35 m), and L2 (~1.2 m).
+            // (b) 3D DDA empty-space-skipping brickmap march inside [dBrickEnter, dBrickExit].
+            // Height fog is decoupled (evaluated coarsely, NEVER at 6 cm brickmap cadence).
             if (max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
-                float3 l0Min = params.CascadeOriginSize0.xyz;
-                float3 l0Max = l0Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize0.w, 1e-4f);
-                float3 l1Min = params.CascadeOriginSize1.xyz;
-                float3 l1Max = l1Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize1.w, 1e-4f);
-
-                float l0Step = clamp(params.CascadeOriginSize0.w * 0.12f, 0.04f, 0.08f);
-                float l1Step = clamp(params.CascadeOriginSize1.w * 0.175f, 0.20f, 0.50f);
-                float l2Step = clamp(params.CascadeOriginSize2.w * 0.15f, 0.75f, 1.50f);
+                float l0Step = clamp(params.CascadeOriginSize0.w * 0.11f, 0.045f, 0.07f);
+                float l1Step = clamp(params.CascadeOriginSize1.w * 0.16f, 0.15f, 0.25f);
+                float l2Step = clamp(params.CascadeOriginSize2.w * 0.14f, 0.75f, 1.25f);
 
                 float dCur = dBrickEnter;
-                for (uint i = 0u; i < 384u && dCur < dBrickExit; i++)
+                for (uint i = 0u; i < 128u && dCur < dBrickExit; i++)
                 {
                     float3 probePos = cam.CameraPos + rayDir * dCur;
-                    float ds;
-                    if (all(probePos >= l0Min) && all(probePos <= l0Max))
+                    uint hitCascade;
+                    float3 cellOrigin;
+                    float cellBrickSize;
+                    bool occupied = IsBrickOccupied(probePos, params, hitCascade, cellOrigin, cellBrickSize);
+
+                    if (!occupied)
                     {
-                        ds = l0Step;
-                    }
-                    else if (all(probePos >= l1Min) && all(probePos <= l1Max))
-                    {
-                        ds = l1Step;
-                    }
-                    else
-                    {
-                        ds = l2Step;
+                        float dJump = AdvanceToNextBrickCell(cam.CameraPos, rayDir, dCur, cellOrigin, cellBrickSize);
+                        dCur = min(dJump, dBrickExit);
+                        continue;
                     }
 
-                    // Guarantee remaining steps always cover 100% of [dBrickEnter, dBrickExit] on any diagonal ray.
-                    float minCoverStep = (dBrickExit - dCur) / max(float(384u - i), 1.0f);
-                    ds = max(ds, minCoverStep);
-
+                    float ds = (hitCascade == 0u) ? l0Step : ((hitCascade == 1u) ? l1Step : l2Step);
                     float dNext = min(dCur + ds, dBrickExit);
                     float stepLen = max(dNext - dCur, 1e-4f);
                     float dMid = dCur + jitter * stepLen;
-                    bool includeFog = hasFog && (params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance);
                     AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, stepLen, dMid * pixelAngle,
-                        true, includeFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
+                        true, false, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+                    {
+                        break;
+                    }
                     dCur = dNext;
                 }
             }
 
-            // (c) Remaining fog segment after brickmap exit.
-            if (hasFog && dNearEnd > dBrickExit && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
+            // (b2) Coarse fog across the active bounds span (<= 2 steps, strictly decoupled from fine brick steps).
+            if (hasFog)
             {
-                float postLen = dNearEnd - dBrickExit;
-                int postSteps = 12;
-                float ratio = pow(max(dNearEnd / max(dBrickExit, 0.25f), 1.0f), 1.0f / float(postSteps));
-                float dCur = dBrickExit;
-                for (int i = 0; i < postSteps && dCur < dNearEnd; i++)
-                {
-                    float dNext = (i == postSteps - 1) ? dNearEnd : min(dCur * ratio, dNearEnd);
-                    float ds = max(dNext - dCur, 1e-4f);
-                    float dMid = dCur + jitter * ds;
-                    bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
-                    if (!includeFog) break;
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds, dMid * pixelAngle,
-                        false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
-                    dCur = dNext;
-                }
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dBrickEnter, dBrickExit, 2, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+
+            // (c) Coarse height fog + PSSM godrays AFTER active emitter bounds (<= 3 steps).
+            if (hasFog && dNearEnd > dBrickExit)
+            {
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dBrickExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
             }
         }
         else if (hasFog)
         {
-            // No brickmap overlap: logarithmic steps spanning the full [dNearStart, dNearEnd] range.
-            const int fogSteps = 32;
-            float ratio = pow(max(dNearEnd / max(dNearStart, 0.05f), 1.0f), 1.0f / float(fogSteps));
-            float dCur = dNearStart;
-            for (int i = 0; i < fogSteps && dCur < dNearEnd; i++)
-            {
-                float dNext = (i == fogSteps - 1) ? dNearEnd : min(dCur * ratio, dNearEnd);
-                float ds = max(dNext - dCur, 1e-4f);
-                float dMid = dCur + jitter * ds;
-                bool includeFog = params.HeightFog.MaxDistance <= 0.0f || dMid <= params.HeightFog.MaxDistance;
-                if (!includeFog) break;
-                AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, ds, dMid * pixelAngle,
-                    false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f) break;
-                dCur = dNext;
-            }
+            // No active brickmap overlap: fast 8-step logarithmic coarse height fog + PSSM godray march.
+            MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                dNearStart, dNearEnd, 8, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
         }
     }
 
@@ -434,7 +465,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             MediumSample atmoM = EvaluateUnifiedMedium(entryMid, rayDir, false, false, false, true, params, 1.0f, (0.5f * entryDist) * pixelAngle);
             IntegrateStep(atmoM, entryDist, L_atmo_to_cloud, T_atmo_to_cloud);
 
-            const int steps = 20;
+            const int steps = 8;
             float ds = (tEnd - tStart) / float(steps);
             for (int i = 0; i < steps; i++)
             {

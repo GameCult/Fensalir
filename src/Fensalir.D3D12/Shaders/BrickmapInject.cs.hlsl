@@ -15,8 +15,22 @@ struct InjectRootConstants
 
 ConstantBuffer<InjectRootConstants> gRoot : register(b0);
 
-groupshared uint gHasOverlap;
-groupshared uint gBrickIdx;
+uint PackBrickEntry(uint cascadeIdx, uint3 brickCoord)
+{
+    return ((cascadeIdx & 0x3u) << 24)
+        | ((brickCoord.x & 0x3Fu) << 16)
+        | ((brickCoord.y & 0x1Fu) << 8)
+        | (brickCoord.z & 0x3Fu);
+}
+
+void UnpackBrickEntry(uint packed, out uint cascadeIdx, out uint3 brickCoord)
+{
+    cascadeIdx = (packed >> 24) & 0x3u;
+    brickCoord = uint3(
+        (packed >> 16) & 0x3Fu,
+        (packed >> 8) & 0x1Fu,
+        packed & 0x3Fu);
+}
 
 float ClosestPointOnSegmentT(float3 p, float3 a, float3 b)
 {
@@ -193,12 +207,17 @@ void ClearIndirection(uint3 dtid : SV_DispatchThreadID)
     coarseColor[dtid] = float4(0.5f, 0.5f, 0.5f, 0.0f);
 }
 
-[numthreads(8, 8, 8)]
-void InjectEmitters(
-    uint3 groupId : SV_GroupID,
-    uint3 gtId : SV_GroupThreadID,
-    uint gIdx : SV_GroupIndex)
+// Phase 1: Sparse overlap test & brick allocation (8x4x8 = 256 threadgroups of 4x4x4 threads = 16,384 threads/cascade).
+// Dispatched coarse-to-fine (L2 -> L1 -> L0) so L2 always has priority on the 512-slot atlas and writes
+// the unconditional coarse fallback volume. Appends allocated entries to BrickAllocList and bumps IndirectDispatchArgs.
+[numthreads(4, 4, 4)]
+void AllocateBricks(uint3 dtid : SV_DispatchThreadID)
 {
+    if (dtid.x >= BRICK_GRID_X || dtid.y >= BRICK_GRID_Y || dtid.z >= BRICK_GRID_Z)
+    {
+        return;
+    }
+
     StructuredBuffer<VolumetricFrameParams> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
     VolumetricFrameParams params = paramsBuf[0];
 
@@ -217,85 +236,112 @@ void InjectEmitters(
     StructuredBuffer<VolumetricEmitter> emitters = ResourceDescriptorHeap[gRoot.EmitterSrv];
     float brickSize = max(brickSizeRaw, 1e-4f);
     float apronWorld = brickSize / 6.0f;
-    float3 boxMin = cascadeOrigin + float3(groupId) * brickSize - apronWorld;
+    float3 boxMin = cascadeOrigin + float3(dtid) * brickSize - apronWorld;
     float3 boxMax = boxMin + brickSize + apronWorld * 2.0f;
 
-    if (gIdx == 0u)
+    bool hasOverlap = false;
+    for (uint i = 0u; i < gRoot.EmitterCount; i++)
     {
-        gHasOverlap = 0u;
-        gBrickIdx = INVALID_VOL_SRV;
-
-        for (uint i = 0u; i < gRoot.EmitterCount; i++)
+        if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax))
         {
-            if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax))
-            {
-                gHasOverlap = 1u;
-                break;
-            }
-        }
-
-        if (gHasOverlap != 0u)
-        {
-            // L2 ALWAYS writes the coarse fallback volume unconditionally so zero bricks are ever dropped.
-            if (cascadeIdx == 2u)
-            {
-                float3 cellCenter = cascadeOrigin + (float3(groupId) + 0.5f) * brickSize;
-                float4 coarseD;
-                float4 coarseC;
-                EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, coarseD, coarseC);
-                // Clamp coarse distance slightly so emitters overlapping a cell edge stay visible.
-                if (coarseD.a > 1.25f)
-                {
-                    coarseD.a = 0.90f;
-                }
-                RWTexture3D<float4> coarseDensity = ResourceDescriptorHeap[params.CoarseDensityUav];
-                RWTexture3D<float4> coarseColor = ResourceDescriptorHeap[params.CoarseColorUav];
-                coarseDensity[groupId] = coarseD;
-                coarseColor[groupId] = coarseC;
-            }
-
-            RWByteAddressBuffer allocCounter = ResourceDescriptorHeap[params.BrickAllocUav];
-            uint allocated = 0u;
-            allocCounter.InterlockedAdd(0u, 1u, allocated);
-            if (allocated < BRICK_MAX_COUNT)
-            {
-                gBrickIdx = allocated;
-                RWTexture3D<uint> indirection = ResourceDescriptorHeap[indUav];
-                indirection[groupId] = allocated;
-            }
-            else
-            {
-                if (cascadeIdx == 2u)
-                {
-                    // Demote L2 overflow brick to Coarse fallback (NOT dropped).
-                    RWTexture3D<uint> indirection = ResourceDescriptorHeap[indUav];
-                    indirection[groupId] = BRICK_COARSE_LOD_SENTINEL;
-                }
-                // For L1/L0 overflow, indirection remains INVALID_VOL_SRV so raymarch falls through to L2/Coarse.
-                gHasOverlap = 0u;
-            }
+            hasOverlap = true;
+            break;
         }
     }
 
-    GroupMemoryBarrierWithGroupSync();
-
-    if (gHasOverlap == 0u || gBrickIdx >= BRICK_MAX_COUNT)
+    if (!hasOverlap)
     {
         return;
     }
 
+    // L2 ALWAYS writes the coarse fallback volume unconditionally so zero bricks are ever dropped.
+    if (cascadeIdx == 2u)
+    {
+        float3 cellCenter = cascadeOrigin + (float3(dtid) + 0.5f) * brickSize;
+        float4 coarseD;
+        float4 coarseC;
+        EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, coarseD, coarseC);
+        // Clamp coarse distance slightly so emitters overlapping a cell edge stay visible.
+        if (coarseD.a > 1.25f)
+        {
+            coarseD.a = 0.90f;
+        }
+        RWTexture3D<float4> coarseDensity = ResourceDescriptorHeap[params.CoarseDensityUav];
+        RWTexture3D<float4> coarseColor = ResourceDescriptorHeap[params.CoarseColorUav];
+        coarseDensity[dtid] = coarseD;
+        coarseColor[dtid] = coarseC;
+    }
+
+    RWByteAddressBuffer allocCounter = ResourceDescriptorHeap[params.BrickAllocUav];
+    uint allocated = 0u;
+    allocCounter.InterlockedAdd(0u, 1u, allocated);
+    if (allocated < BRICK_MAX_COUNT)
+    {
+        RWTexture3D<uint> indirection = ResourceDescriptorHeap[indUav];
+        indirection[dtid] = allocated;
+
+        RWStructuredBuffer<uint2> allocList = ResourceDescriptorHeap[params.BrickAllocListUav];
+        allocList[allocated] = uint2(PackBrickEntry(cascadeIdx, dtid), allocated);
+
+        RWByteAddressBuffer indirectArgs = ResourceDescriptorHeap[params.BrickIndirectArgsUav];
+        uint prevGroups = 0u;
+        indirectArgs.InterlockedAdd(0u, 1u, prevGroups);
+    }
+    else if (cascadeIdx == 2u)
+    {
+        // Demote L2 overflow brick to Coarse fallback (NOT dropped).
+        RWTexture3D<uint> indirection = ResourceDescriptorHeap[indUav];
+        indirection[dtid] = BRICK_COARSE_LOD_SENTINEL;
+    }
+    // For L1/L0 overflow, indirection remains INVALID_VOL_SRV so raymarch falls through to L2/Coarse.
+}
+
+// Phase 2: Indirect dispatch of ONLY allocated bricks (N <= 512 threadgroups of 8x8x8 threads).
+[numthreads(8, 8, 8)]
+void FillAllocatedBricks(
+    uint3 groupId : SV_GroupID,
+    uint3 gtId : SV_GroupThreadID)
+{
+    StructuredBuffer<VolumetricFrameParams> paramsBuf = ResourceDescriptorHeap[gRoot.ParamsSrv];
+    VolumetricFrameParams params = paramsBuf[0];
+
+    if (gRoot.EmitterCount == 0u || params.BrickEnabled == 0u)
+    {
+        return;
+    }
+
+    RWStructuredBuffer<uint2> allocList = ResourceDescriptorHeap[params.BrickAllocListUav];
+    uint2 entry = allocList[groupId.x];
+    uint cascadeIdx;
+    uint3 brickCoord;
+    UnpackBrickEntry(entry.x, cascadeIdx, brickCoord);
+    uint brickIdx = entry.y;
+    if (brickIdx >= BRICK_MAX_COUNT)
+    {
+        return;
+    }
+
+    float3 cascadeOrigin;
+    float brickSizeRaw;
+    uint indSrv;
+    uint indUav;
+    GetCascadeInfo(params, cascadeIdx, cascadeOrigin, brickSizeRaw, indSrv, indUav);
+    float brickSize = max(brickSizeRaw, 1e-4f);
+
+    StructuredBuffer<VolumetricEmitter> emitters = ResourceDescriptorHeap[gRoot.EmitterSrv];
+
     // Exact 1-voxel apron mapping: v=0 -> -1/12, v=1 -> +1/12, v=6 -> 11/12, v=7 -> 13/12.
     float3 brickLocal = (float3(gtId) - 0.5f) / 6.0f;
-    float3 worldPos = cascadeOrigin + (float3(groupId) + brickLocal) * brickSize;
+    float3 worldPos = cascadeOrigin + (float3(brickCoord) + brickLocal) * brickSize;
 
     float4 dOut;
     float4 cOut;
     EvaluateSmoothEmitterAt(worldPos, emitters, gRoot.EmitterCount, dOut, cOut);
 
     uint3 atlasOrigin = uint3(
-        (gBrickIdx & 7u) * 8u,
-        ((gBrickIdx >> 3) & 7u) * 8u,
-        ((gBrickIdx >> 6) & 7u) * 8u);
+        (brickIdx & 7u) * 8u,
+        ((brickIdx >> 3) & 7u) * 8u,
+        ((brickIdx >> 6) & 7u) * 8u);
     uint3 dst = atlasOrigin + gtId;
 
     RWTexture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensityUav];

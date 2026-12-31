@@ -457,7 +457,9 @@ public struct VolumetricEmitterGpu
 public readonly record struct VolumetricBrickmapConfig(
     Vector3 Origin,
     float BrickWorldSize,
-    bool SnapToCamera = true)
+    bool SnapToCamera = true,
+    float L0BrickSizeOverride = 0f,
+    float L2BrickSizeOverride = 0f)
 {
     public const int CascadeCount = 3;
     public const uint GridX = 32;
@@ -471,7 +473,7 @@ public readonly record struct VolumetricBrickmapConfig(
     public const uint CoarseLodSentinel = 0xFFFFFFFEu;
 
     public const float DefaultL0BrickSize = 0.5f;
-    public const float DefaultL1BrickSize = 2.0f;
+    public const float DefaultL1BrickSize = 1.5f;
     public const float DefaultL2BrickSize = 8.0f;
 
     /// <summary>
@@ -484,9 +486,9 @@ public readonly record struct VolumetricBrickmapConfig(
     {
     }
 
-    public float L0BrickSize => BrickWorldSize * 0.25f;
+    public float L0BrickSize => L0BrickSizeOverride > 0f ? L0BrickSizeOverride : BrickWorldSize * 0.25f;
     public float L1BrickSize => BrickWorldSize;
-    public float L2BrickSize => BrickWorldSize * 4.0f;
+    public float L2BrickSize => L2BrickSizeOverride > 0f ? L2BrickSizeOverride : BrickWorldSize * 4.0f;
 
     public float GetCascadeBrickSize(int cascade) => cascade switch
     {
@@ -527,7 +529,12 @@ public readonly record struct VolumetricBrickmapConfig(
         return new Vector4(origin, brickSize);
     }
 
-    public static VolumetricBrickmapConfig Default => new(new Vector3(-32f, -4f, -32f), DefaultL1BrickSize, SnapToCamera: true);
+    public static VolumetricBrickmapConfig Default => new(
+        new Vector3(-32f, -4f, -32f),
+        DefaultL1BrickSize,
+        SnapToCamera: true,
+        L0BrickSizeOverride: DefaultL0BrickSize,
+        L2BrickSizeOverride: DefaultL2BrickSize);
 }
 
 /// <summary>
@@ -595,12 +602,20 @@ public struct VolumetricFrameParamsGpu
 
     public uint ClampSamplerIdx;
     public uint EmitterCount;
-    public uint Pad0;
-    public uint Pad1;
+    public uint BrickAllocListUav;
+    public uint BrickIndirectArgsUav;
 
     public Vector3 SunDir;
     public float SunIntensity;
 
     public Vector3 SunColor;
     public float TimeSeconds;
+
+    public Vector4 ActiveBoundsMin;
+    public Vector4 ActiveBoundsMax;
+
+    public uint BrickAllocSrv;
+    public uint PadAlloc0;
+    public uint PadAlloc1;
+    public uint PadAlloc2;
 }

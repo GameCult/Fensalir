@@ -36,9 +36,11 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly ID3D12PipelineState? cloudNoisePso;
     private readonly ID3D12PipelineState? weatherMapPso;
     private readonly ID3D12PipelineState? clearIndirectionPso;
-    private readonly ID3D12PipelineState? injectEmittersPso;
+    private readonly ID3D12PipelineState? allocateBricksPso;
+    private readonly ID3D12PipelineState? fillAllocatedBricksPso;
     private readonly ID3D12PipelineState? marchPso;
     private readonly ID3D12PipelineState? resolvePso;
+    private readonly ID3D12CommandSignature? dispatchIndirectSig;
 
     private BindlessSampler clampSampler = BindlessSampler.Invalid;
     private BindlessSampler wrapSampler = BindlessSampler.Invalid;
@@ -78,8 +80,16 @@ public sealed unsafe class VolumetricPass : IDisposable
     private BindlessUav brickColorUav = BindlessUav.Invalid;
 
     private D3D12TrackedResource? brickAllocCounter;
+    private BindlessSrv brickAllocSrv = BindlessSrv.Invalid;
     private BindlessUav brickAllocUav = BindlessUav.Invalid;
     private readonly ID3D12Resource? zeroCounterUpload;
+
+    private D3D12TrackedResource? brickAllocList;
+    private BindlessUav brickAllocListUav = BindlessUav.Invalid;
+
+    private D3D12TrackedResource? brickIndirectArgs;
+    private BindlessUav brickIndirectArgsUav = BindlessUav.Invalid;
+    private readonly ID3D12Resource? zeroIndirectArgsUpload;
 
     // Lightweight screen-proportional per-pixel raymarch output + linear viewZ depth
     private D3D12TrackedResource? marchResultTex;
@@ -153,9 +163,14 @@ public sealed unsafe class VolumetricPass : IDisposable
             cloudNoisePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "CloudNoiseBake.cs.hlsl"), "main", "Fensalir.CloudNoisePso");
             weatherMapPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "CloudWeatherMap.cs.hlsl"), "main", "Fensalir.CloudWeatherPso");
             clearIndirectionPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "ClearIndirection", "Fensalir.BrickClearPso");
-            injectEmittersPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "InjectEmitters", "Fensalir.BrickInjectPso");
+            allocateBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "AllocateBricks", "Fensalir.BrickAllocatePso");
+            fillAllocatedBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "FillAllocatedBricks", "Fensalir.BrickFillPso");
             marchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricMarch.cs.hlsl"), "main", "Fensalir.VolumetricMarchPso");
             resolvePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricResolve.cs.hlsl"), "main", "Fensalir.VolumetricResolvePso");
+
+            var indirectArgDesc = new IndirectArgumentDescription { Type = IndirectArgumentType.Dispatch };
+            dispatchIndirectSig = device.CreateCommandSignature<ID3D12CommandSignature>(new CommandSignatureDescription(12, new[] { indirectArgDesc }), null);
+            dispatchIndirectSig.Name = "Fensalir.BrickDispatchIndirectSig";
 
             clampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
             wrapSampler = bindless.AllocateSampler(new SamplerDescription
@@ -218,6 +233,18 @@ public sealed unsafe class VolumetricPass : IDisposable
                 ResourceStates.Common);
             counterRes.Name = "Fensalir.BrickAllocCounter";
             brickAllocCounter = new D3D12TrackedResource(counterRes, ResourceStates.Common, "Fensalir.BrickAllocCounter");
+            brickAllocSrv = bindless.AllocateSrv(counterRes, new ShaderResourceViewDescription
+            {
+                Format = Format.R32_Typeless,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = 1,
+                    Flags = BufferShaderResourceViewFlags.Raw,
+                },
+            });
             brickAllocUav = bindless.AllocateUav(counterRes, null, new UnorderedAccessViewDescription
             {
                 Format = Format.R32_Typeless,
@@ -239,6 +266,58 @@ public sealed unsafe class VolumetricPass : IDisposable
             zeroCounterUpload.Map(0, null, &zeroMapped);
             *(uint*)zeroMapped = 0u;
             zeroCounterUpload.Unmap(0);
+
+            // Sparse 2-phase brick allocation list (512 * uint2 = 4096 bytes)
+            const uint allocListStride = 8u;
+            var allocListRes = device.CreateCommittedResource(
+                HeapType.Default,
+                ResourceDescription.Buffer(allocListStride * VolumetricBrickmapConfig.MaxBricks, ResourceFlags.AllowUnorderedAccess),
+                ResourceStates.Common);
+            allocListRes.Name = "Fensalir.BrickAllocList";
+            brickAllocList = new D3D12TrackedResource(allocListRes, ResourceStates.Common, "Fensalir.BrickAllocList");
+            brickAllocListUav = bindless.AllocateUav(allocListRes, null, new UnorderedAccessViewDescription
+            {
+                Format = Format.Unknown,
+                ViewDimension = UnorderedAccessViewDimension.Buffer,
+                Buffer = new BufferUnorderedAccessView
+                {
+                    FirstElement = 0,
+                    NumElements = VolumetricBrickmapConfig.MaxBricks,
+                    StructureByteStride = allocListStride,
+                },
+            });
+
+            // Indirect dispatch arguments buffer (12 bytes: ThreadGroupCountX, Y, Z)
+            var indirectRes = device.CreateCommittedResource(
+                HeapType.Default,
+                ResourceDescription.Buffer(12, ResourceFlags.AllowUnorderedAccess),
+                ResourceStates.Common);
+            indirectRes.Name = "Fensalir.BrickIndirectArgs";
+            brickIndirectArgs = new D3D12TrackedResource(indirectRes, ResourceStates.Common, "Fensalir.BrickIndirectArgs");
+            brickIndirectArgsUav = bindless.AllocateUav(indirectRes, null, new UnorderedAccessViewDescription
+            {
+                Format = Format.R32_Typeless,
+                ViewDimension = UnorderedAccessViewDimension.Buffer,
+                Buffer = new BufferUnorderedAccessView
+                {
+                    FirstElement = 0,
+                    NumElements = 3,
+                    Flags = BufferUnorderedAccessViewFlags.Raw,
+                },
+            });
+
+            zeroIndirectArgsUpload = device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(12),
+                ResourceStates.GenericRead);
+            zeroIndirectArgsUpload.Name = "Fensalir.BrickIndirectArgsZeroUpload";
+            void* zeroIndMapped = null;
+            zeroIndirectArgsUpload.Map(0, null, &zeroIndMapped);
+            var zeroIndPtr = (uint*)zeroIndMapped;
+            zeroIndPtr[0] = 0u;
+            zeroIndPtr[1] = 1u;
+            zeroIndPtr[2] = 1u;
+            zeroIndirectArgsUpload.Unmap(0);
 
             // Screen-proportional per-pixel raymarch output + linear viewZ depth (Common)
             (marchResultTex, marchResultSrv, marchResultUav) = CreateTex2D(
@@ -351,6 +430,31 @@ public sealed unsafe class VolumetricPass : IDisposable
         clouds.DetailNoiseSrv = detailNoiseSrv.Index;
         clouds.WeatherMapSrv = weatherMapSrv.Index;
 
+        // Compute tight world-space bounding box enclosing all active emitters for empty-space ray skipping.
+        var hasActiveBounds = false;
+        var activeMin = new Vector3(float.MaxValue);
+        var activeMax = new Vector3(float.MinValue);
+        for (var i = 0; i < emitterCount; i++)
+        {
+            ref readonly var e = ref emitters[i];
+            if (e.Density <= 1e-5f)
+            {
+                continue;
+            }
+            var maxR = MathF.Max(e.RadiusA, e.RadiusB);
+            var pad = MathF.Max(maxR * 2.2f, 0.6f);
+            var eMin = Vector3.Min(e.PosA, e.PosB) - new Vector3(pad);
+            var eMax = Vector3.Max(e.PosA, e.PosB) + new Vector3(pad);
+            activeMin = Vector3.Min(activeMin, eMin);
+            activeMax = Vector3.Max(activeMax, eMax);
+            hasActiveBounds = true;
+        }
+        if (!hasActiveBounds)
+        {
+            activeMin = Vector3.One;
+            activeMax = -Vector3.One;
+        }
+
         var frameParams = new VolumetricFrameParamsGpu
         {
             HeightFog = heightFog,
@@ -393,10 +497,15 @@ public sealed unsafe class VolumetricPass : IDisposable
             FrameIndex = frameIndex,
             ClampSamplerIdx = clampSampler.Index,
             EmitterCount = (uint)emitterCount,
+            BrickAllocListUav = brickAllocListUav.Index,
+            BrickIndirectArgsUav = brickIndirectArgsUav.Index,
             SunDir = Vector3.Normalize(sunDir),
             SunIntensity = sunIntensity,
             SunColor = sunColor ?? new Vector3(1.0f, 0.97f, 0.92f),
             TimeSeconds = timeSeconds,
+            ActiveBoundsMin = new Vector4(activeMin, 0f),
+            ActiveBoundsMax = new Vector4(activeMax, 0f),
+            BrickAllocSrv = brickAllocSrv.Index,
         };
 
         void* pMapped = null;
@@ -454,10 +563,13 @@ public sealed unsafe class VolumetricPass : IDisposable
             weatherMapTex.Transition(commandList, ResourceStates.Common);
         }
 
-        // 3. Clear 3-cascade brickmap indirection, coarse fallback & counter + inject emitters coarse-to-fine (L2 -> L1 -> L0)
+        // 3. Clear 3-cascade brickmap indirection, coarse fallback & counters + 2-phase sparse injection
         brickAllocCounter!.Transition(commandList, ResourceStates.CopyDest);
+        brickIndirectArgs!.Transition(commandList, ResourceStates.CopyDest);
         commandList.CopyBufferRegion(brickAllocCounter.Resource, 0, zeroCounterUpload!, 0, 4);
+        commandList.CopyBufferRegion(brickIndirectArgs.Resource, 0, zeroIndirectArgsUpload!, 0, 12);
         brickAllocCounter.Transition(commandList, ResourceStates.UnorderedAccess);
+        brickIndirectArgs.Transition(commandList, ResourceStates.UnorderedAccess);
 
         for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
         {
@@ -489,30 +601,41 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         if (emitterCount > 0)
         {
+            brickAllocList!.Transition(commandList, ResourceStates.UnorderedAccess);
             brickDensityAtlas!.Transition(commandList, ResourceStates.UnorderedAccess);
             brickColorAtlas!.Transition(commandList, ResourceStates.UnorderedAccess);
-            commandList.SetPipelineState(injectEmittersPso!);
 
-            // Dispatch coarse-to-fine: L2 (256 m + unconditional coarse write) -> L1 (64 m) -> L0 (16 m).
+            // Phase 1: Sparse overlap check & allocation (8x4x8 = 256 groups of 4x4x4 = 16,384 threads/cascade).
+            // Coarse-to-fine: L2 (unconditional coarse write) -> L1 -> L0.
+            commandList.SetPipelineState(allocateBricksPso!);
             for (var c = VolumetricBrickmapConfig.CascadeCount - 1; c >= 0; c--)
             {
                 rcBrick.D = (uint)c;
                 commandList.SetComputeRoot32BitConstants(0, 4, &rcBrick, 0);
                 commandList.Dispatch(
-                    VolumetricBrickmapConfig.GridX,
-                    VolumetricBrickmapConfig.GridY,
-                    VolumetricBrickmapConfig.GridZ);
+                    (VolumetricBrickmapConfig.GridX + 3u) / 4u,
+                    (VolumetricBrickmapConfig.GridY + 3u) / 4u,
+                    (VolumetricBrickmapConfig.GridZ + 3u) / 4u);
 
                 if (c > 0)
                 {
                     commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickAllocCounter.Resource)));
-                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickDensityAtlas.Resource)));
-                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickColorAtlas.Resource)));
+                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickAllocList.Resource)));
+                    commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickIndirectArgs.Resource)));
                 }
             }
 
+            // Phase 2: ExecuteIndirect fills ONLY the allocated bricks (N <= 512 threadgroups of 8x8x8).
+            commandList.ResourceBarrier(new ResourceBarrier(new ResourceUnorderedAccessViewBarrier(brickAllocList.Resource)));
+            brickIndirectArgs.Transition(commandList, ResourceStates.IndirectArgument);
+            commandList.SetPipelineState(fillAllocatedBricksPso!);
+            rcBrick.D = 0u;
+            commandList.SetComputeRoot32BitConstants(0, 4, &rcBrick, 0);
+            commandList.ExecuteIndirect(dispatchIndirectSig!, 1, brickIndirectArgs.Resource, 0, null, 0);
+
             brickDensityAtlas.Transition(commandList, ResourceStates.NonPixelShaderResource);
             brickColorAtlas.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            brickAllocList.Transition(commandList, ResourceStates.Common);
         }
         for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
         {
@@ -520,6 +643,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         }
         coarseDensityTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
         coarseColorTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        brickAllocCounter.Transition(commandList, ResourceStates.NonPixelShaderResource);
 
         // 4. Unified per-pixel raymarch (Full or Half resolution)
         shapeNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -563,6 +687,7 @@ public sealed unsafe class VolumetricPass : IDisposable
             indirectionGrids[c]!.Transition(commandList, ResourceStates.Common);
         }
         brickAllocCounter.Transition(commandList, ResourceStates.Common);
+        brickIndirectArgs.Transition(commandList, ResourceStates.Common);
     }
 
     /// <summary>
@@ -717,8 +842,18 @@ public sealed unsafe class VolumetricPass : IDisposable
         marchResultTex?.Dispose();
         marchResultTex = null;
 
+        zeroIndirectArgsUpload?.Dispose();
+        if (brickIndirectArgsUav.IsValid) { bindless.Free(brickIndirectArgsUav); brickIndirectArgsUav = BindlessUav.Invalid; }
+        brickIndirectArgs?.Dispose();
+        brickIndirectArgs = null;
+
+        if (brickAllocListUav.IsValid) { bindless.Free(brickAllocListUav); brickAllocListUav = BindlessUav.Invalid; }
+        brickAllocList?.Dispose();
+        brickAllocList = null;
+
         zeroCounterUpload?.Dispose();
         if (brickAllocUav.IsValid) { bindless.Free(brickAllocUav); brickAllocUav = BindlessUav.Invalid; }
+        if (brickAllocSrv.IsValid) { bindless.Free(brickAllocSrv); brickAllocSrv = BindlessSrv.Invalid; }
         brickAllocCounter?.Dispose();
         brickAllocCounter = null;
 
@@ -768,9 +903,11 @@ public sealed unsafe class VolumetricPass : IDisposable
         if (wrapSampler.IsValid) { bindless.Free(wrapSampler); wrapSampler = BindlessSampler.Invalid; }
         if (clampSampler.IsValid) { bindless.Free(clampSampler); clampSampler = BindlessSampler.Invalid; }
 
+        dispatchIndirectSig?.Dispose();
         resolvePso?.Dispose();
         marchPso?.Dispose();
-        injectEmittersPso?.Dispose();
+        fillAllocatedBricksPso?.Dispose();
+        allocateBricksPso?.Dispose();
         clearIndirectionPso?.Dispose();
         weatherMapPso?.Dispose();
         cloudNoisePso?.Dispose();

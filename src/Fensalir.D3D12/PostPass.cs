@@ -180,8 +180,16 @@ public sealed unsafe class PostPass : IDisposable
         return (tracked, srv, uav);
     }
 
+    private bool disposed;
+
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
         bindless.Free(bloomASrv);
         bindless.Free(bloomAUav);
         bindless.Free(bloomBSrv);

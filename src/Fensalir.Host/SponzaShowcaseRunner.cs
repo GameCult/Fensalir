@@ -481,6 +481,16 @@ public static class SponzaShowcaseRunner
                             camPos += Vector3.Normalize(move) * (speed * dt);
                         }
                     }
+                    else
+                    {
+                        prevEsc = false;
+                        prev1 = false;
+                        prev2 = false;
+                        prevR = false;
+                        prevV = false;
+                        prevH = false;
+                        wasRightDown = false;
+                    }
 
                     if (!options.Headless)
                     {
@@ -853,6 +863,12 @@ public static class SponzaShowcaseRunner
 
     private static bool IsThingDllAvailable()
     {
+        var envDll = Environment.GetEnvironmentVariable("THING_FFI_DLL");
+        if (!string.IsNullOrWhiteSpace(envDll) && File.Exists(envDll))
+        {
+            return true;
+        }
+
         var baseDirDll = Path.Combine(AppContext.BaseDirectory, "thing_ffi.dll");
         return File.Exists(baseDirDll)
             || File.Exists(ThingNative.DefaultDevDllPath)

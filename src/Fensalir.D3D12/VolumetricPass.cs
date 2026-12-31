@@ -513,7 +513,14 @@ public sealed unsafe class VolumetricPass : IDisposable
         marchResultTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         marchDepthTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        pbrPass.HdrColor.Transition(commandList, ResourceStates.UnorderedAccess);
+        if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
+        {
+            commandList.ResourceBarrierUnorderedAccessView(pbrPass.HdrColor.Resource);
+        }
+        else
+        {
+            pbrPass.HdrColor.Transition(commandList, ResourceStates.UnorderedAccess);
+        }
 
         bindless.Bind(commandList);
         commandList.SetComputeRootSignature(bindless.RootSignature);

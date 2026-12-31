@@ -217,7 +217,7 @@ public struct ThingGpuBatch
 }
 
 /// <summary>
-/// 116 bytes, align 4, matching thing_ffi.h ABI v2 verbatim.
+/// 116 bytes, align 4, matching thing_ffi.h ABI v3 verbatim.
 /// Valid for HLSL StructuredBuffer&lt;ThingGpuInstance&gt;.
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -329,7 +329,7 @@ public unsafe struct ThingFrameView
 }
 
 /// <summary>
-/// Clean zero-Unity P/Invoke bindings for thing_ffi.dll (ABI v2).
+/// Clean zero-Unity P/Invoke bindings for thing_ffi.dll (ABI v3).
 /// Resolves thing_ffi.dll from THING_FFI_DLL env var, app output directory, or F:\Projects\Thing\target\release\thing_ffi.dll.
 /// </summary>
 public static unsafe class ThingNative

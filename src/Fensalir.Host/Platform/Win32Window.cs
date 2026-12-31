@@ -12,6 +12,7 @@ public sealed class Win32Window : IDisposable
     private const uint WM_KEYDOWN = 0x0100;
     private const uint WM_KEYUP = 0x0101;
     private const uint WM_CHAR = 0x0102;
+    private const uint WM_SYSCHAR = 0x0106;
     private const uint WM_MOUSEMOVE = 0x0200;
     private const uint WM_LBUTTONDOWN = 0x0201;
     private const uint WM_LBUTTONUP = 0x0202;
@@ -209,6 +210,12 @@ public sealed class Win32Window : IDisposable
                     case WM_CHAR:
                         AddTextInput(input, (UIntPtr)wParam);
                         return IntPtr.Zero;
+                    case WM_SYSCHAR:
+                        if (wParam.ToInt32() == VK_RETURN)
+                        {
+                            return IntPtr.Zero;
+                        }
+                        break;
                 }
 
                 return DefWindowProc(handle, message, wParam, lParam);

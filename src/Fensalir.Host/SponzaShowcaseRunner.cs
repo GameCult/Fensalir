@@ -296,215 +296,258 @@ public static class SponzaShowcaseRunner
 
             using var bindless = new BindlessHeap(device.Device);
             using var frameRing = new FrameRing(device.Device);
-            ThingOverlayPass? thingPass = thingAvailable
-                ? TryCreateThingPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
-                : null;
-
-            long splashVersion = 0;
-            ulong nextFrameId = 1;
-            ulong completedFrameId = 0;
-            void PresentSplash(string statusText)
-            {
-                if (isHeadless || thingPass is null)
-                {
-                    return;
-                }
-
-                splashVersion++;
-                FensalirSplashScreen.ApplyTo(thingPass, splashVersion, statusText);
-
-                var slot = frameRing.BeginFrame();
-                var fid = nextFrameId++;
-                if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < fid)
-                {
-                    completedFrameId = frameRing.CompletedFrameId;
-                }
-
-                using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
-                {
-                    var bb = device.GetCurrentRenderTargetResource();
-                    cmd.ResourceBarrierTransition(bb, ResourceStates.Present, ResourceStates.RenderTarget);
-                    var rtv = device.GetCurrentRtv();
-                    cmd.ClearRenderTargetView(rtv, new Color4(0.008f, 0.012f, 0.032f, 1.0f));
-                    thingPass.StepCompileAndRecord(
-                        cmd, slot.Index,
-                        nowMs: (long)(fid * 16),
-                        frameId: fid,
-                        completedFrameId: completedFrameId,
-                        dstRtv: rtv,
-                        scale: 1.0f);
-                    cmd.ResourceBarrierTransition(bb, ResourceStates.RenderTarget, ResourceStates.Present);
-                    cmd.Close();
-                    device.DirectQueue.ExecuteCommandList(cmd);
-                }
-
-                device.Present(0);
-                frameRing.EndFrame(device.DirectQueue);
-                window?.PumpMessages();
-            }
-
-            PresentSplash("Initializing D3D12 Bindless Pipeline...");
-
-            using var directProfiler = new GpuTimestampProfiler(device.Device, device.DirectQueue, maxScopes: 16, frameCount: frameRing.FrameCount, name: "Fensalir.DirectProfiler");
-            using var computeProfiler = new GpuTimestampProfiler(device.Device, device.ComputeQueue, maxScopes: 8, frameCount: frameRing.FrameCount, name: "Fensalir.ComputeProfiler");
-            using var asyncCompute = new AsyncComputeQueue(
-                device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
-            using var blueNoise = new BlueNoiseResource(device, bindless);
-
-            PresentSplash("Loading IBL & Atmosphere...");
-            using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
-            using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
-            using var skyPass = new SkyPass(device, bindless);
-
-            PresentSplash("Loading Sponza glTF...");
-            using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, options.SponzaPath);
-            using var brazier = GltfMeshLoader.LoadFromFile(device, bindless, brazierGlb);
-
-            var lightingMode = LightingMode.Twilight;
-            var restirEnabled = true;
-            var volEnabled = true;
-            var paused = false;
-            var marchScale = VolumetricMarchScale.Half;
-            string? toastMessage = null;
-            long toastUntilMs = 0;
-
-            var smoothedTimings = new Dictionary<string, double>(StringComparer.Ordinal);
-            var timingSums = new Dictionary<string, double>(StringComparer.Ordinal);
-            var timingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-            var slotHasTiming = new bool[frameRing.FrameCount];
-
-            void RecordProfilerResults(IReadOnlyDictionary<string, double> results)
-            {
-                foreach (var kv in results)
-                {
-                    if (smoothedTimings.TryGetValue(kv.Key, out var prev))
-                    {
-                        smoothedTimings[kv.Key] = prev * 0.85 + kv.Value * 0.15;
-                    }
-                    else
-                    {
-                        smoothedTimings[kv.Key] = kv.Value;
-                    }
-
-                    timingSums[kv.Key] = timingSums.GetValueOrDefault(kv.Key) + kv.Value;
-                    timingCounts[kv.Key] = timingCounts.GetValueOrDefault(kv.Key) + 1;
-                }
-            }
-
-            void ReadSlotTimings(int slotIdx)
-            {
-                if (!slotHasTiming[slotIdx])
-                {
-                    return;
-                }
-
-                if (directProfiler.TryReadResults(slotIdx, out var dMs))
-                {
-                    RecordProfilerResults(dMs);
-                }
-
-                if (computeProfiler.TryReadResults(slotIdx, out var cMs))
-                {
-                    RecordProfilerResults(cMs);
-                }
-
-                slotHasTiming[slotIdx] = false;
-            }
-
-            PresentSplash("Building D3D12 Render Passes...");
-            var preset = BuildPreset(lightingMode, elapsedTime: 2.0f);
-            using var atmospherePass = new AtmospherePass(device, bindless, preset.Atmosphere, frameCount: frameRing.FrameCount);
-
-            // Size-dependent passes (recreated on resize; VolumetricPass also recreated on Half/Full toggle).
-            PbrMeshPass pbrPass = new(device, bindless, width, height, frameCount: frameRing.FrameCount);
-            GtaoPass gtaoPass = new(device, bindless, width, height);
-            ContactShadowPass contactShadowPass = new(device, bindless, width, height, frameCount: frameRing.FrameCount);
-            VolumetricPass volumetricPass = new(
-                device, bindless, width, height,
-                marchScale: marchScale,
-                sharedBlueNoise: blueNoise,
-                frameCount: frameRing.FrameCount);
-            RestirDiPass restirPass = new(
-                device, bindless, width, height,
-                sharedBlueNoise: blueNoise,
-                frameCount: frameRing.FrameCount);
-            RestirDenoiserPass restirDenoiser = new(
-                device, bindless, width, height,
-                frameCount: frameRing.FrameCount);
-            TaaPass taaPass = new(device, bindless, width, height);
-            PostPass postPass = new(device, bindless, width, height);
-
-            long hudVersion = 0;
-            void UpdateHudText(float fps, float frameMs, long nowMs)
-            {
-                if (thingPass is null)
-                {
-                    return;
-                }
-
-                hudVersion++;
-                var volMs = smoothedTimings.GetValueOrDefault("Volumetrics") + smoothedTimings.GetValueOrDefault("VolResolve");
-                var restirMs = smoothedTimings.GetValueOrDefault("ReSTIR+Denoise");
-                var pbrMs = smoothedTimings.GetValueOrDefault("PBR+Sky");
-                var pauseTag = paused ? " | PAUSED" : string.Empty;
-                var title = $"FENSALIR v2 // SPONZA LIVE | FPS: {fps:0.0} ({frameMs:0.0}ms) | VOL: {volMs:0.0}ms | RESTIR: {restirMs:0.0}ms | PBR: {pbrMs:0.0}ms{pauseTag}";
-
-                string subtitle;
-                if (toastMessage is not null && nowMs < toastUntilMs)
-                {
-                    subtitle = toastMessage;
-                }
-                else
-                {
-                    toastMessage = null;
-                    var restirText = restirEnabled ? "ON (64 VPLs)" : "OFF";
-                    var volText = volEnabled ? (marchScale == VolumetricMarchScale.Half ? "HALF" : "FULL") : "OFF";
-                    subtitle = $"MODE: {preset.Label} | RESTIR: {restirText} | VOL: {volText} | WASD/QE FLY | RMB/ARROWS LOOK | 1/2 TIME | R/V/H | P PAUSE | F12 SHOT | CTRL+Q QUIT";
-                }
-
-                ConfigureHud(thingPass, "fensalir.sponza", hudVersion, title, subtitle, width);
-            }
+            ThingOverlayPass? thingPass = null;
+            PbrMeshPass? pbrPass = null;
+            GtaoPass? gtaoPass = null;
+            ContactShadowPass? contactShadowPass = null;
+            VolumetricPass? volumetricPass = null;
+            RestirDiPass? restirPass = null;
+            RestirDenoiserPass? restirDenoiser = null;
+            TaaPass? taaPass = null;
+            PostPass? postPass = null;
 
             void DisposeSizeDependentPasses()
             {
                 thingPass?.Dispose();
                 thingPass = null;
-                postPass.Dispose();
-                taaPass.Dispose();
-                restirDenoiser.Dispose();
-                restirPass.Dispose();
-                volumetricPass.Dispose();
-                contactShadowPass.Dispose();
-                gtaoPass.Dispose();
-                pbrPass.Dispose();
-            }
-
-            void RecreateSizeDependentPasses(uint newW, uint newH)
-            {
-                pbrPass = new PbrMeshPass(device, bindless, newW, newH, frameCount: frameRing.FrameCount);
-                gtaoPass = new GtaoPass(device, bindless, newW, newH);
-                contactShadowPass = new ContactShadowPass(device, bindless, newW, newH, frameCount: frameRing.FrameCount);
-                volumetricPass = new VolumetricPass(
-                    device, bindless, newW, newH,
-                    marchScale: marchScale,
-                    sharedBlueNoise: blueNoise,
-                    frameCount: frameRing.FrameCount);
-                restirPass = new RestirDiPass(
-                    device, bindless, newW, newH,
-                    sharedBlueNoise: blueNoise,
-                    frameCount: frameRing.FrameCount);
-                restirDenoiser = new RestirDenoiserPass(
-                    device, bindless, newW, newH,
-                    frameCount: frameRing.FrameCount);
-                taaPass = new TaaPass(device, bindless, newW, newH);
-                postPass = new PostPass(device, bindless, newW, newH);
-                thingPass = thingAvailable
-                    ? TryCreateThingPass(device, bindless, newW, newH, fontPath, frameRing.FrameCount)
-                    : null;
+                postPass?.Dispose();
+                postPass = null;
+                taaPass?.Dispose();
+                taaPass = null;
+                restirDenoiser?.Dispose();
+                restirDenoiser = null;
+                restirPass?.Dispose();
+                restirPass = null;
+                volumetricPass?.Dispose();
+                volumetricPass = null;
+                contactShadowPass?.Dispose();
+                contactShadowPass = null;
+                gtaoPass?.Dispose();
+                gtaoPass = null;
+                pbrPass?.Dispose();
+                pbrPass = null;
             }
 
             try
             {
+                thingPass = thingAvailable
+                    ? TryCreateThingPass(device, bindless, width, height, fontPath, frameRing.FrameCount)
+                    : null;
+
+                long splashVersion = 0;
+                ulong nextFrameId = 1;
+                ulong completedFrameId = 0;
+                bool PresentSplash(string statusText)
+                {
+                    if (isHeadless)
+                    {
+                        return true;
+                    }
+
+                    if (window is not null && !window.PumpMessages())
+                    {
+                        return false;
+                    }
+
+                    if (thingPass is null)
+                    {
+                        return true;
+                    }
+
+                    splashVersion++;
+                    FensalirSplashScreen.ApplyTo(thingPass, splashVersion, statusText);
+
+                    var slot = frameRing.BeginFrame();
+                    var fid = nextFrameId++;
+                    if (frameRing.CompletedFrameId > completedFrameId && frameRing.CompletedFrameId < fid)
+                    {
+                        completedFrameId = frameRing.CompletedFrameId;
+                    }
+
+                    using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+                    {
+                        var bb = device.GetCurrentRenderTargetResource();
+                        cmd.ResourceBarrierTransition(bb, ResourceStates.Present, ResourceStates.RenderTarget);
+                        var rtv = device.GetCurrentRtv();
+                        cmd.ClearRenderTargetView(rtv, new Color4(0.008f, 0.012f, 0.032f, 1.0f));
+                        thingPass.StepCompileAndRecord(
+                            cmd, slot.Index,
+                            nowMs: (long)(fid * 16),
+                            frameId: fid,
+                            completedFrameId: completedFrameId,
+                            dstRtv: rtv,
+                            scale: 1.0f);
+                        cmd.ResourceBarrierTransition(bb, ResourceStates.RenderTarget, ResourceStates.Present);
+                        cmd.Close();
+                        device.DirectQueue.ExecuteCommandList(cmd);
+                    }
+
+                    device.Present(0);
+                    frameRing.EndFrame(device.DirectQueue);
+                    return window is null || window.PumpMessages();
+                }
+
+                if (!PresentSplash("Initializing D3D12 Bindless Pipeline..."))
+                {
+                    return 0;
+                }
+
+                using var directProfiler = new GpuTimestampProfiler(device.Device, device.DirectQueue, maxScopes: 16, frameCount: frameRing.FrameCount, name: "Fensalir.DirectProfiler");
+                using var computeProfiler = new GpuTimestampProfiler(device.Device, device.ComputeQueue, maxScopes: 8, frameCount: frameRing.FrameCount, name: "Fensalir.ComputeProfiler");
+                using var asyncCompute = new AsyncComputeQueue(
+                    device.Device, device.ComputeQueue, device.DirectQueue, frameRing.CurrentSlot.ComputeAllocator);
+                using var blueNoise = new BlueNoiseResource(device, bindless);
+
+                if (!PresentSplash("Loading IBL & Atmosphere..."))
+                {
+                    return 0;
+                }
+
+                using var ibl = IblResources.LoadAndBake(device, bindless, irrPath, pmremPath);
+                using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
+                using var skyPass = new SkyPass(device, bindless);
+
+                if (!PresentSplash("Loading Sponza glTF..."))
+                {
+                    return 0;
+                }
+
+                using var sponza = GltfMeshLoader.LoadFromFile(device, bindless, options.SponzaPath);
+                using var brazier = GltfMeshLoader.LoadFromFile(device, bindless, brazierGlb);
+
+                var lightingMode = LightingMode.Twilight;
+                var restirEnabled = true;
+                var volEnabled = true;
+                var paused = false;
+                var marchScale = VolumetricMarchScale.Half;
+                string? toastMessage = null;
+                long toastUntilMs = 0;
+
+                var smoothedTimings = new Dictionary<string, double>(StringComparer.Ordinal);
+                var timingSums = new Dictionary<string, double>(StringComparer.Ordinal);
+                var timingCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                var slotHasTiming = new bool[frameRing.FrameCount];
+
+                void RecordProfilerResults(IReadOnlyDictionary<string, double> results)
+                {
+                    foreach (var kv in results)
+                    {
+                        if (smoothedTimings.TryGetValue(kv.Key, out var prev))
+                        {
+                            smoothedTimings[kv.Key] = prev * 0.85 + kv.Value * 0.15;
+                        }
+                        else
+                        {
+                            smoothedTimings[kv.Key] = kv.Value;
+                        }
+
+                        timingSums[kv.Key] = timingSums.GetValueOrDefault(kv.Key) + kv.Value;
+                        timingCounts[kv.Key] = timingCounts.GetValueOrDefault(kv.Key) + 1;
+                    }
+                }
+
+                void ReadSlotTimings(int slotIdx)
+                {
+                    if (!slotHasTiming[slotIdx])
+                    {
+                        return;
+                    }
+
+                    if (directProfiler.TryReadResults(slotIdx, out var dMs))
+                    {
+                        RecordProfilerResults(dMs);
+                    }
+
+                    if (computeProfiler.TryReadResults(slotIdx, out var cMs))
+                    {
+                        RecordProfilerResults(cMs);
+                    }
+
+                    slotHasTiming[slotIdx] = false;
+                }
+
+                if (!PresentSplash("Building D3D12 Render Passes..."))
+                {
+                    return 0;
+                }
+
+                var preset = BuildPreset(lightingMode, elapsedTime: 2.0f);
+                using var atmospherePass = new AtmospherePass(device, bindless, preset.Atmosphere, frameCount: frameRing.FrameCount);
+
+                // Size-dependent passes (recreated on resize; VolumetricPass also recreated on Half/Full toggle).
+                pbrPass = new(device, bindless, width, height, frameCount: frameRing.FrameCount);
+                gtaoPass = new(device, bindless, width, height);
+                contactShadowPass = new(device, bindless, width, height, frameCount: frameRing.FrameCount);
+                volumetricPass = new(
+                    device, bindless, width, height,
+                    marchScale: marchScale,
+                    sharedBlueNoise: blueNoise,
+                    frameCount: frameRing.FrameCount);
+                restirPass = new(
+                    device, bindless, width, height,
+                    sharedBlueNoise: blueNoise,
+                    frameCount: frameRing.FrameCount);
+                restirDenoiser = new(
+                    device, bindless, width, height,
+                    frameCount: frameRing.FrameCount);
+                taaPass = new(device, bindless, width, height);
+                postPass = new(device, bindless, width, height);
+
+                long hudVersion = 0;
+                void UpdateHudText(float fps, float frameMs, long nowMs)
+                {
+                    if (thingPass is null)
+                    {
+                        return;
+                    }
+
+                    hudVersion++;
+                    var volMs = smoothedTimings.GetValueOrDefault("Volumetrics") + smoothedTimings.GetValueOrDefault("VolResolve");
+                    var restirMs = smoothedTimings.GetValueOrDefault("ReSTIR+Denoise");
+                    var pbrMs = smoothedTimings.GetValueOrDefault("PBR+Sky");
+                    var pauseTag = paused ? " | PAUSED" : string.Empty;
+                    var title = $"FENSALIR v2 // SPONZA LIVE | FPS: {fps:0.0} ({frameMs:0.0}ms) | VOL: {volMs:0.0}ms | RESTIR: {restirMs:0.0}ms | PBR: {pbrMs:0.0}ms{pauseTag}";
+
+                    string subtitle;
+                    if (toastMessage is not null && nowMs < toastUntilMs)
+                    {
+                        subtitle = toastMessage;
+                    }
+                    else
+                    {
+                        toastMessage = null;
+                        var restirText = restirEnabled ? "ON (64 VPLs)" : "OFF";
+                        var volText = volEnabled ? (marchScale == VolumetricMarchScale.Half ? "HALF" : "FULL") : "OFF";
+                        subtitle = $"MODE: {preset.Label} | RESTIR: {restirText} | VOL: {volText} | WASD/QE FLY | RMB/ARROWS LOOK | 1/2 TIME | R/V/H | P PAUSE | F12 SHOT | CTRL+Q QUIT";
+                    }
+
+                    ConfigureHud(thingPass, "fensalir.sponza", hudVersion, title, subtitle, width);
+                }
+
+                void RecreateSizeDependentPasses(uint newW, uint newH)
+                {
+                    pbrPass = new PbrMeshPass(device, bindless, newW, newH, frameCount: frameRing.FrameCount);
+                    gtaoPass = new GtaoPass(device, bindless, newW, newH);
+                    contactShadowPass = new ContactShadowPass(device, bindless, newW, newH, frameCount: frameRing.FrameCount);
+                    volumetricPass = new VolumetricPass(
+                        device, bindless, newW, newH,
+                        marchScale: marchScale,
+                        sharedBlueNoise: blueNoise,
+                        frameCount: frameRing.FrameCount);
+                    restirPass = new RestirDiPass(
+                        device, bindless, newW, newH,
+                        sharedBlueNoise: blueNoise,
+                        frameCount: frameRing.FrameCount);
+                    restirDenoiser = new RestirDenoiserPass(
+                        device, bindless, newW, newH,
+                        frameCount: frameRing.FrameCount);
+                    taaPass = new TaaPass(device, bindless, newW, newH);
+                    postPass = new PostPass(device, bindless, newW, newH);
+                    thingPass = thingAvailable
+                        ? TryCreateThingPass(device, bindless, newW, newH, fontPath, frameRing.FrameCount)
+                        : null;
+                }
+
                 // Cut 7c exact brazier placement: 2 freestanding wrought-iron basket braziers tucked behind side colonnade pillars.
                 var freestandingBrazierBases = new[]
                 {

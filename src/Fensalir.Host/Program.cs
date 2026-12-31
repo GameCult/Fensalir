@@ -149,8 +149,12 @@ public static class FensalirHost
         }
 
         var input = new InputState();
-        using var window = Win32Window.Create("Fensalir v2", 1280, 720, input);
-        using var device = FensalirDevice.CreateWindowed(window.Handle, 1280, 720, enableDebugLayer: false);
+        using var window = Win32Window.Create("Fensalir v2", 1280, 720, input, borderlessFullscreen: borderlessFullscreen);
+        using var device = FensalirDevice.CreateWindowed(
+            window.Handle,
+            (uint)Math.Max(64, window.ClientWidth),
+            (uint)Math.Max(64, window.ClientHeight),
+            enableDebugLayer: false);
         using var frameRing = new FrameRing(device.Device);
         var clock = Stopwatch.StartNew();
         var lastSeconds = clock.Elapsed.TotalSeconds;

@@ -8,6 +8,17 @@ using Vortice.DXGI;
 namespace Fensalir.D3D12;
 
 /// <summary>
+/// Resolution scale for <see cref="RestirDiPass"/> and <see cref="RestirDenoiserPass"/>.
+/// <see cref="Half"/> traces and denoises at half resolution (4x fewer pixels) and uses
+/// depth+normal bilateral upsampling during full-res re-modulation.
+/// </summary>
+public enum RestirScale : uint
+{
+    Full = 1,
+    Half = 2,
+}
+
+/// <summary>
 /// Dynamic point/flame-voxel VPL light descriptor for <see cref="RestirDiPass"/> (48 bytes, 16B aligned).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -104,7 +115,8 @@ public sealed unsafe class RestirDiPass : IDisposable
         uint height,
         BlueNoiseResource? sharedBlueNoise = null,
         int maxLights = DefaultMaxLights,
-        int frameCount = FrameRing.DefaultFrameCount)
+        int frameCount = FrameRing.DefaultFrameCount,
+        RestirScale scale = RestirScale.Full)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
@@ -116,9 +128,17 @@ public sealed unsafe class RestirDiPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
         }
+        if (scale != RestirScale.Full && scale != RestirScale.Half)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scale), scale, "scale must be Full or Half.");
+        }
 
-        Width = Math.Max(1u, width);
-        Height = Math.Max(1u, height);
+        Scale = scale;
+        var scaleFactor = (uint)scale;
+        FullWidth = Math.Max(1u, width);
+        FullHeight = Math.Max(1u, height);
+        Width = (FullWidth + scaleFactor - 1u) / scaleFactor;
+        Height = (FullHeight + scaleFactor - 1u) / scaleFactor;
         this.maxLights = maxLights;
         this.frameCount = frameCount;
 
@@ -327,6 +347,11 @@ public sealed unsafe class RestirDiPass : IDisposable
 
     public uint Width { get; }
     public uint Height { get; }
+    public uint FullWidth { get; }
+    public uint FullHeight { get; }
+    public uint TraceWidth => Width;
+    public uint TraceHeight => Height;
+    public RestirScale Scale { get; }
     public int MaxLights => maxLights;
     public BlueNoiseResource BlueNoise => blueNoise;
 
@@ -397,6 +422,9 @@ public sealed unsafe class RestirDiPass : IDisposable
             ZNear = zNear,
             ZFar = zFar,
             OutputMode = outputMode,
+            FullWidth = FullWidth,
+            FullHeight = FullHeight,
+            Scale = (uint)Scale,
         };
 
         var pb = paramsBuffers[frameSlotIndex]!;
@@ -550,8 +578,8 @@ public sealed unsafe class RestirDiPass : IDisposable
         public float ZFar;
 
         public uint OutputMode;
-        public uint PadOut0;
-        public uint PadOut1;
-        public uint PadOut2;
+        public uint FullWidth;
+        public uint FullHeight;
+        public uint Scale;
     }
 }

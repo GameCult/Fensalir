@@ -86,10 +86,17 @@ struct RestirParamsGpu
     float ZFar;
 
     uint OutputMode; // 0 = additive to HdrUav, 1 = overwrite raw radiance, 2 = overwrite demodulated irradiance
-    uint PadOut0;
-    uint PadOut1;
-    uint PadOut2;
+    uint FullWidth;
+    uint FullHeight;
+    uint Scale;
 };
+
+uint2 TraceToFullPx(uint2 px, RestirParamsGpu p)
+{
+    uint scale = max(p.Scale, 1u);
+    uint2 maxFull = uint2(max(p.FullWidth, 1u) - 1u, max(p.FullHeight, 1u) - 1u);
+    return min(px * scale, maxFull);
+}
 
 // ============================================================================
 // RNG & Blue Noise
@@ -376,6 +383,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     uint pixelIdx = px.y * p.Width + px.x;
+    uint2 fullPx = TraceToFullPx(px, p);
     RWStructuredBuffer<RestirReservoirGpu> spatialOut = ResourceDescriptorHeap[p.SpatialReservoirUav];
 
     if (p.LightCount == 0u)
@@ -385,7 +393,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
-    float rawDepth = depthTex.Load(int3(px, 0));
+    float rawDepth = depthTex.Load(int3(fullPx, 0));
     if (rawDepth <= 1e-6f)
     {
         spatialOut[pixelIdx] = EmptyReservoir();
@@ -393,7 +401,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
-    float4 nr = normRoughTex.Load(int3(px, 0));
+    float4 nr = normRoughTex.Load(int3(fullPx, 0));
     float nLen2 = dot(nr.xyz, nr.xyz);
     if (nLen2 < 1e-6f)
     {
@@ -404,15 +412,16 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     float roughness = clamp(nr.w, 0.05f, 1.0f);
 
     Texture2D<float4> albMetTex = ResourceDescriptorHeap[p.AlbedoMetallicSrv];
-    float4 am = albMetTex.Load(int3(px, 0));
+    float4 am = albMetTex.Load(int3(fullPx, 0));
     float3 albedo = am.rgb;
     float metallic = saturate(am.a);
 
     StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
     PbrFrameCameraGpu cam = camBuf[0];
 
-    float2 size = float2(float(p.Width), float(p.Height));
-    float2 uv = (float2(px) + 0.5f) / size;
+    float2 traceSize = float2(float(p.Width), float(p.Height));
+    float2 fullSize = float2(float(p.FullWidth), float(p.FullHeight));
+    float2 uv = (float2(fullPx) + 0.5f) / fullSize;
     float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
     float3 V = normalize(cam.CameraPos - worldPos);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
@@ -461,7 +470,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         float bnJitter = SampleBlueNoise(px, p.FrameIndex, p.BlueNoiseSrv);
         float vis = TraceScreenSpaceVisibility(
             worldPos, N, lights[cur.LightIdx].Position, linearZ,
-            depthTex, cam, p.ZNear, p.ZFar, p.Width, p.Height, bnJitter);
+            depthTex, cam, p.ZNear, p.ZFar, p.FullWidth, p.FullHeight, bnJitter);
         if (vis <= 0.0f)
         {
             cur.W = 0.0f;
@@ -473,12 +482,12 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     if (p.HasHistory != 0u)
     {
         Texture2D<float2> velTex = ResourceDescriptorHeap[p.VelocitySrv];
-        float2 velocity = velTex.Load(int3(px, 0));
+        float2 velocity = velTex.Load(int3(fullPx, 0));
         float2 prevUv = uv - velocity;
 
         if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
         {
-            int2 prevPx = clamp(int2(prevUv * size), int2(0, 0), int2(int(p.Width) - 1, int(p.Height) - 1));
+            int2 prevPx = clamp(int2(prevUv * traceSize), int2(0, 0), int2(int(p.Width) - 1, int(p.Height) - 1));
             Texture2D<float> prevDepthTex = ResourceDescriptorHeap[p.PrevDepthSrv];
             Texture2D<float4> prevNormTex = ResourceDescriptorHeap[p.PrevNormalSrv];
             float prevRawDepth = prevDepthTex.Load(int3(prevPx, 0));
@@ -568,6 +577,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     uint pixelIdx = px.y * p.Width + px.x;
+    uint2 fullPx = TraceToFullPx(px, p);
 
     Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
@@ -575,10 +585,10 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<float4> prevNormOut = ResourceDescriptorHeap[p.PrevNormalUav];
     RWStructuredBuffer<RestirReservoirGpu> currOut = ResourceDescriptorHeap[p.CurrReservoirUav];
 
-    float rawDepth = depthTex.Load(int3(px, 0));
-    float4 nr = normRoughTex.Load(int3(px, 0));
+    float rawDepth = depthTex.Load(int3(fullPx, 0));
+    float4 nr = normRoughTex.Load(int3(fullPx, 0));
 
-    // Snapshot current depth & normal for next frame's temporal rejection.
+    // Snapshot current depth & normal at trace resolution for next frame's temporal rejection.
     prevDepthOut[px] = rawDepth;
     prevNormOut[px] = nr;
 
@@ -597,15 +607,15 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     float roughness = clamp(nr.w, 0.05f, 1.0f);
 
     Texture2D<float4> albMetTex = ResourceDescriptorHeap[p.AlbedoMetallicSrv];
-    float4 am = albMetTex.Load(int3(px, 0));
+    float4 am = albMetTex.Load(int3(fullPx, 0));
     float3 albedo = am.rgb;
     float metallic = saturate(am.a);
 
     StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
     PbrFrameCameraGpu cam = camBuf[0];
 
-    float2 size = float2(float(p.Width), float(p.Height));
-    float2 uv = (float2(px) + 0.5f) / size;
+    float2 fullSize = float2(float(p.FullWidth), float(p.FullHeight));
+    float2 uv = (float2(fullPx) + 0.5f) / fullSize;
     float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
     float3 V = normalize(cam.CameraPos - worldPos);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
@@ -631,11 +641,12 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint validCount = 0u;
 
     float bnBase = SampleBlueNoise(px, p.FrameIndex + 7u, p.BlueNoiseSrv);
+    float spatialRadius = SPATIAL_RADIUS_PX / float(max(p.Scale, 1u));
     [unroll]
     for (uint s = 0u; s < SPATIAL_NEIGHBORS; s++)
     {
         float angle = (bnBase + float(s) / float(SPATIAL_NEIGHBORS)) * (2.0f * PI);
-        float radius = sqrt((float(s) + 0.35f + Rand01(rng) * 0.65f) / float(SPATIAL_NEIGHBORS)) * SPATIAL_RADIUS_PX;
+        float radius = sqrt((float(s) + 0.35f + Rand01(rng) * 0.65f) / float(SPATIAL_NEIGHBORS)) * spatialRadius;
         int2 nbPx = int2(px) + int2(round(float2(cos(angle), sin(angle)) * radius));
         if (nbPx.x < 0 || nbPx.x >= int(p.Width) || nbPx.y < 0 || nbPx.y >= int(p.Height))
         {
@@ -646,7 +657,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
             continue;
         }
 
-        float nbRawDepth = depthTex.Load(int3(nbPx, 0));
+        uint2 nbFullPx = TraceToFullPx(uint2(nbPx), p);
+        float nbRawDepth = depthTex.Load(int3(nbFullPx, 0));
         if (nbRawDepth <= 1e-6f)
         {
             continue;
@@ -657,7 +669,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
             continue;
         }
 
-        float4 nbNr = normRoughTex.Load(int3(nbPx, 0));
+        float4 nbNr = normRoughTex.Load(int3(nbFullPx, 0));
         float nbNLen2 = dot(nbNr.xyz, nbNr.xyz);
         if (nbNLen2 < 1e-6f)
         {
@@ -675,8 +687,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
             continue;
         }
 
-        float4 nbAm = albMetTex.Load(int3(nbPx, 0));
-        float2 nbUv = (float2(nbPx) + 0.5f) / size;
+        float4 nbAm = albMetTex.Load(int3(nbFullPx, 0));
+        float2 nbUv = (float2(nbFullPx) + 0.5f) / fullSize;
         float3 nbWorldPos = ReconstructWorldPos(nbUv, nbRawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
         if (abs(dot(N, nbWorldPos - worldPos)) > max(linearZ * 0.025f, 0.04f))
         {
@@ -764,7 +776,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         float bnVis = SampleBlueNoise(px, p.FrameIndex + 13u, p.BlueNoiseSrv);
         float vis = TraceScreenSpaceVisibility(
             worldPos, N, winLight.Position, linearZ,
-            depthTex, cam, p.ZNear, p.ZFar, p.Width, p.Height, bnVis);
+            depthTex, cam, p.ZNear, p.ZFar, p.FullWidth, p.FullHeight, bnVis);
         if (vis <= 0.0f)
         {
             finalR.W = 0.0f;
@@ -786,8 +798,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         if (wroteContrib)
         {
-            float4 prev = hdrUav[px];
-            hdrUav[px] = float4(prev.rgb + outContrib, prev.a);
+            float4 prev = hdrUav[fullPx];
+            hdrUav[fullPx] = float4(prev.rgb + outContrib, prev.a);
         }
     }
     else if (p.OutputMode == 1u)

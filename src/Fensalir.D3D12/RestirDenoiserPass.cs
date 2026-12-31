@@ -60,7 +60,8 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         BindlessHeap bindless,
         uint width,
         uint height,
-        int frameCount = FrameRing.DefaultFrameCount)
+        int frameCount = FrameRing.DefaultFrameCount,
+        RestirScale scale = RestirScale.Full)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
@@ -68,9 +69,17 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
         }
+        if (scale != RestirScale.Full && scale != RestirScale.Half)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scale), scale, "scale must be Full or Half.");
+        }
 
-        Width = Math.Max(1u, width);
-        Height = Math.Max(1u, height);
+        Scale = scale;
+        var scaleFactor = (uint)scale;
+        FullWidth = Math.Max(1u, width);
+        FullHeight = Math.Max(1u, height);
+        Width = (FullWidth + scaleFactor - 1u) / scaleFactor;
+        Height = (FullHeight + scaleFactor - 1u) / scaleFactor;
         this.frameCount = frameCount;
 
         paramsBuffers = new ID3D12Resource?[frameCount];
@@ -157,6 +166,11 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
 
     public uint Width { get; }
     public uint Height { get; }
+    public uint FullWidth { get; }
+    public uint FullHeight { get; }
+    public uint DenoiseWidth => Width;
+    public uint DenoiseHeight => Height;
+    public RestirScale Scale { get; }
 
     public D3D12TrackedResource RawTarget => rawTex!;
     public BindlessSrv RawSrv => rawSrv;
@@ -221,6 +235,11 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             ZNear = zNear,
             ZFar = zFar,
             FrameCameraSrv = resolvedCamSrv.IsValid ? resolvedCamSrv.Index : uint.MaxValue,
+            CurrNormalSrv = prevNormalSrvs[currIdx].Index,
+            FullWidth = FullWidth,
+            FullHeight = FullHeight,
+            Scale = (uint)Scale,
+            CurrDepthSrv = prevDepthSrvs[currIdx].Index,
         };
 
         var pb = paramsBuffers[frameSlotIndex]!;
@@ -270,16 +289,18 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         cmd.SetComputeRoot32BitConstants(0, 4, &rc, 0);
         cmd.Dispatch(groupsX, groupsY, 1);
 
-        // Pass 2: 4x ATrousFilter (stepSize = 1, 2, 4, 8)
-        // Iter 0: pingPong[0] -> pingPong[1] (step = 1, also feeds back into historyTex[currIdx])
-        // Iter 1: pingPong[1] -> pingPong[0] (step = 2)
-        // Iter 2: pingPong[0] -> pingPong[1] (step = 4)
-        // Iter 3: pingPong[1] -> pingPong[0] (step = 8)
+        // Pass 2: ATrousFilter
+        // Full-res: 4 passes (step = 1, 2, 4, 8 -> +/-16 full-res px).
+        // Half-res: 3 passes (step = 1, 2, 4 -> +/-16 full-res px at 4x fewer pixels).
+        // Transition currIdx depth/normal to SRV so ATrousFilter & bilateral upsample read coalesced denoise-res buffers.
+        prevDepthTex[currIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        prevNormalTex[currIdx]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
         cmd.ResourceBarrierUnorderedAccessView(historyTex[currIdx]!.Resource);
         cmd.SetPipelineState(aTrousPso!);
+        uint aTrousPasses = Scale == RestirScale.Half ? 3u : 4u;
         int src = 0;
         int dst = 1;
-        for (uint iter = 0; iter < 4; iter++)
+        for (uint iter = 0; iter < aTrousPasses; iter++)
         {
             uint step = 1u << (int)iter;
             pingPongTex[src]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
@@ -298,7 +319,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             (src, dst) = (dst, src);
         }
 
-        // After 4 iterations, final filtered irradiance is in pingPongTex[src] (index 0).
+        // After aTrousPasses iterations, final filtered irradiance is in pingPongTex[src].
         pingPongTex[src]!.Transition(cmd, ResourceStates.NonPixelShaderResource);
 
         if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
@@ -310,7 +331,9 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             pbrPass.HdrColor.Transition(cmd, ResourceStates.UnorderedAccess);
         }
 
-        // Pass 3: ReModulateAndComposite (pingPong[0] -> PbrMeshPass.HdrColorUav)
+        // Pass 3: ReModulateAndComposite at full resolution (bilateral 2x2 upsample when Scale == Half).
+        var fullGroupsX = (FullWidth + 7u) / 8u;
+        var fullGroupsY = (FullHeight + 7u) / 8u;
         cmd.SetPipelineState(compositePso!);
         rc = new DenoiseRootConstants
         {
@@ -320,7 +343,7 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             StepSize = 0u,
         };
         cmd.SetComputeRoot32BitConstants(0, 4, &rc, 0);
-        cmd.Dispatch(groupsX, groupsY, 1);
+        cmd.Dispatch(fullGroupsX, fullGroupsY, 1);
 
         // Restore internal resources to Common.
         rawTex.Transition(cmd, ResourceStates.Common);
@@ -453,6 +476,11 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         public float ZNear;
         public float ZFar;
         public uint FrameCameraSrv;
-        public uint Pad1;
+        public uint CurrNormalSrv;
+
+        public uint FullWidth;
+        public uint FullHeight;
+        public uint Scale;
+        public uint CurrDepthSrv;
     }
 }

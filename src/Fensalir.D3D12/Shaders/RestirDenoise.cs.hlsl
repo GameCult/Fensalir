@@ -55,8 +55,20 @@ struct RestirDenoiseParamsGpu
     float ZNear;
     float ZFar;
     uint FrameCameraSrv;
-    uint Pad1;
+    uint CurrNormalSrv;
+
+    uint FullWidth;
+    uint FullHeight;
+    uint Scale;
+    uint CurrDepthSrv;
 };
+
+uint2 DenoiseToFullPx(uint2 px, RestirDenoiseParamsGpu p)
+{
+    uint scale = max(p.Scale, 1u);
+    uint2 maxFull = uint2(max(p.FullWidth, 1u) - 1u, max(p.FullHeight, 1u) - 1u);
+    return min(px * scale, maxFull);
+}
 
 float3 ReconstructWorldPos(float2 uv, float rawDepth, float2 jitterNdc, row_major float4x4 invViewProj)
 {
@@ -100,6 +112,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
+    uint2 fullPx = DenoiseToFullPx(px, p);
     Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
     RWTexture2D<float> prevDepthOut = ResourceDescriptorHeap[p.PrevDepthUav];
@@ -108,8 +121,8 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<float2> currMomOut = ResourceDescriptorHeap[p.CurrMomentsUav];
     RWTexture2D<float4> outTex = ResourceDescriptorHeap[gRoot.DstUav];
 
-    float rawDepth = depthTex.Load(int3(px, 0));
-    float4 nr = normRoughTex.Load(int3(px, 0));
+    float rawDepth = depthTex.Load(int3(fullPx, 0));
+    float4 nr = normRoughTex.Load(int3(fullPx, 0));
 
     // Snapshot current depth & normal for next frame's temporal rejection.
     prevDepthOut[px] = rawDepth;
@@ -158,13 +171,14 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
             {
                 continue;
             }
-            float qRawDepth = depthTex.Load(int3(q, 0));
+            uint2 qFull = DenoiseToFullPx(uint2(q), p);
+            float qRawDepth = depthTex.Load(int3(qFull, 0));
             if (qRawDepth <= 1e-6f)
             {
                 continue;
             }
             float qZ = LinearizeReverseZ(qRawDepth, p.ZNear, p.ZFar);
-            float4 qNr = normRoughTex.Load(int3(q, 0));
+            float4 qNr = normRoughTex.Load(int3(qFull, 0));
             float qNLen2 = dot(qNr.xyz, qNr.xyz);
             if (qNLen2 < 1e-6f)
             {
@@ -198,8 +212,9 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         Texture2D<float2> velTex = ResourceDescriptorHeap[p.VelocitySrv];
         float2 size = float2(float(p.Width), float(p.Height));
-        float2 uv = (float2(px) + 0.5f) / size;
-        float2 velocity = velTex.Load(int3(px, 0));
+        float2 fullSize = float2(float(p.FullWidth), float(p.FullHeight));
+        float2 uv = (float2(fullPx) + 0.5f) / fullSize;
+        float2 velocity = velTex.Load(int3(fullPx, 0));
         float2 prevUv = uv - velocity;
 
         if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
@@ -345,8 +360,8 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
-    Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
+    Texture2D<float> depthTex = ResourceDescriptorHeap[p.CurrDepthSrv];
+    Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.CurrNormalSrv];
     Texture2D<float4> srcTex = ResourceDescriptorHeap[gRoot.SrcSrv];
     RWTexture2D<float4> dstTex = ResourceDescriptorHeap[gRoot.DstUav];
 
@@ -533,7 +548,7 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
     RestirDenoiseParamsGpu p = paramsBuf[0];
 
     uint2 px = dispatchThreadId.xy;
-    if (px.x >= p.Width || px.y >= p.Height)
+    if (px.x >= p.FullWidth || px.y >= p.FullHeight)
     {
         return;
     }
@@ -546,14 +561,85 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
-    float3 n = normRoughTex.Load(int3(px, 0)).xyz;
-    if (dot(n, n) < 1e-6f)
+    float3 fullNRaw = normRoughTex.Load(int3(px, 0)).xyz;
+    float fullNLen2 = dot(fullNRaw, fullNRaw);
+    if (fullNLen2 < 1e-6f)
     {
         return;
     }
 
     Texture2D<float4> srcTex = ResourceDescriptorHeap[gRoot.SrcSrv];
-    float3 filteredRgb = SanitizeRgb(srcTex.Load(int3(px, 0)).rgb);
+    float3 filteredRgb;
+    if (p.Scale <= 1u)
+    {
+        filteredRgb = SanitizeRgb(srcTex.Load(int3(px, 0)).rgb);
+    }
+    else
+    {
+        float3 fullN = fullNRaw * rsqrt(fullNLen2);
+        float fullZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
+
+        Texture2D<float> halfDepthTex = ResourceDescriptorHeap[p.CurrDepthSrv];
+        Texture2D<float4> halfNormTex = ResourceDescriptorHeap[p.CurrNormalSrv];
+
+        float scaleF = float(p.Scale);
+        float2 halfPos = (float2(px) + 0.5f) / scaleF - 0.5f;
+        float2 h0f = floor(halfPos);
+        float2 f = halfPos - h0f;
+        int2 h0 = int2(h0f);
+        int2 maxHalf = int2(int(p.Width) - 1, int(p.Height) - 1);
+
+        float bWeights[4] = {
+            (1.0f - f.x) * (1.0f - f.y),
+            f.x * (1.0f - f.y),
+            (1.0f - f.x) * f.y,
+            f.x * f.y
+        };
+        int2 offsets[4] = {
+            int2(0, 0),
+            int2(1, 0),
+            int2(0, 1),
+            int2(1, 1)
+        };
+
+        float3 rgbSum = float3(0.0f, 0.0f, 0.0f);
+        float wSum = 0.0f;
+        float bestGeomW = -1.0f;
+        float3 bestRgb = float3(0.0f, 0.0f, 0.0f);
+        float invSigmaZ = 1.0f / max(fullZ * 0.04f, 0.04f);
+
+        [unroll]
+        for (int t = 0; t < 4; t++)
+        {
+            int2 tapPx = clamp(h0 + offsets[t], int2(0, 0), maxHalf);
+            float tapRawDepth = halfDepthTex.Load(int3(tapPx, 0));
+            float3 tapNRaw = halfNormTex.Load(int3(tapPx, 0)).xyz;
+            float tapNLen2 = dot(tapNRaw, tapNRaw);
+            if (tapRawDepth <= 1e-6f || tapNLen2 < 1e-6f)
+            {
+                continue;
+            }
+
+            float tapZ = LinearizeReverseZ(tapRawDepth, p.ZNear, p.ZFar);
+            float3 tapN = tapNRaw * rsqrt(tapNLen2);
+            float3 tapRgb = SanitizeRgb(srcTex.Load(int3(tapPx, 0)).rgb);
+
+            float wZ = exp(-abs(fullZ - tapZ) * invSigmaZ);
+            float wN = pow(max(dot(fullN, tapN), 0.0f), 32.0f);
+            float geomW = wZ * wN;
+            if (geomW > bestGeomW)
+            {
+                bestGeomW = geomW;
+                bestRgb = tapRgb;
+            }
+
+            float w = bWeights[t] * geomW;
+            rgbSum += tapRgb * w;
+            wSum += w;
+        }
+
+        filteredRgb = (wSum > 1e-5f) ? (rgbSum / wSum) : bestRgb;
+    }
 
     float3 directRgb = filteredRgb;
     if (p.DemodulateEnabled != 0u)

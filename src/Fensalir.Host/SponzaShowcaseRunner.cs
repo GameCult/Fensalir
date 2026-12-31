@@ -682,22 +682,33 @@ public static class SponzaShowcaseRunner
                         var brazierCenter = new Vector3(0.45f, 1.05f, -3.35f);
                         if (frameIndex <= 7)
                         {
-                            // Close-up static/flickering brazier (~1.7m away).
-                            camPos = new Vector3(0.45f, 1.35f, -1.65f);
+                            // Close-up inside north corridor (~2.1m away, clear view of freestanding brazier).
+                            camPos = new Vector3(-1.65f, 1.35f, -3.35f);
                             target = brazierCenter;
                         }
                         else if (frameIndex <= 15)
                         {
-                            // Smooth lateral strafe (~0.18m/frame) + yaw tracking around the brazier.
-                            var strafeStep = frameIndex - 7;
-                            camPos = new Vector3(0.45f + strafeStep * 0.18f, 1.35f, -1.65f);
-                            target = brazierCenter;
+                            // Smooth lateral/orbit sweep inside the north corridor tracking the brazier.
+                            var u = (frameIndex - 7) / 8.0f;
+                            camPos = new Vector3(
+                                float.Lerp(-1.65f, -1.10f, u),
+                                1.35f,
+                                float.Lerp(-3.35f, -2.75f, u));
+                            target = new Vector3(0.45f, 0.95f, -3.35f);
                         }
                         else
                         {
-                            // Pull back to ~6.5m away looking across both freestanding brazier and hanging bowl.
+                            // Hard camera cut to courtyard mid-shot (~6m) — reset temporal histories cleanly.
+                            if (frameIndex == 16)
+                            {
+                                hasPrevViewProj = false;
+                                prevJitterNdc = Vector2.Zero;
+                                taaPass.ResetHistory();
+                                restirPass.ResetHistory();
+                                restirDenoiser.ResetHistory();
+                            }
                             camPos = new Vector3(-4.0f, 2.05f, -0.65f);
-                            target = new Vector3(2.18f, 1.10f, -2.56f);
+                            target = new Vector3(3.9f, 1.25f, -0.3f);
                         }
                     }
                     else

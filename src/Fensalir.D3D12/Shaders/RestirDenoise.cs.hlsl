@@ -325,13 +325,13 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 }
 
 // ============================================================================
-// Entry Point 2: ATrousFilter (5x5 B3-spline wavelet, called with StepSize = 1, 2, 4, 8)
+// Entry Point 2: ATrousFilter (3x3 B3-spline wavelet, called with StepSize = 1, 2, 4, 8)
 //   gRoot.SrcSrv   = pingPongTex[src] SRV
 //   gRoot.DstUav   = pingPongTex[dst] UAV
 //   gRoot.StepSize = wavelet step stride (1, 2, 4, 8)
 // ============================================================================
 
-static const float kATrousWeights[5] = { 1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f };
+static const float kATrousWeights[3] = { 0.25f, 0.5f, 0.25f };
 
 [numthreads(8, 8, 1)]
 void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -365,53 +365,57 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 rgbCenter = SanitizeRgb(centerVal.rgb);
     float lumaCenter = Luminance(rgbCenter);
 
-    bool hasCamera = p.FrameCameraSrv != INVALID_BINDLESS;
-    float2 size = float2(float(p.Width), float(p.Height));
-    float3 centerWorldPos = float3(0.0f, 0.0f, 0.0f);
-    PbrFrameCameraGpu cam = (PbrFrameCameraGpu)0;
-    if (hasCamera)
-    {
-        StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[p.FrameCameraSrv];
-        cam = camBuf[0];
-        float2 uv = (float2(px) + 0.5f) / size;
-        centerWorldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
-    }
+    int2 maxPx = int2(int(p.Width) - 1, int(p.Height) - 1);
+    int step = int(max(gRoot.StepSize, 1u));
 
-    // 3x3 Gaussian pre-filter of variance for stable luminance edge-stopping weight.
-    float varSum = 0.0f;
-    float varWSum = 0.0f;
-    static const float kGauss[3] = { 0.25f, 0.5f, 0.25f };
-    [unroll]
-    for (int gy = -1; gy <= 1; gy++)
+    // Standard SVGF 2017 min-slope screen-space depth gradient (0 mat4x4 multiplies in loop).
+    float zL = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2(-1, 0), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
+    float zR = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2( 1, 0), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
+    float zU = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2( 0,-1), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
+    float zD = LinearizeReverseZ(depthTex.Load(int3(clamp(int2(px) + int2( 0, 1), int2(0, 0), maxPx), 0)), p.ZNear, p.ZFar);
+    float dzDx = (abs(zR - zCenter) < abs(zCenter - zL)) ? (zR - zCenter) : (zCenter - zL);
+    float dzDy = (abs(zD - zCenter) < abs(zCenter - zU)) ? (zD - zCenter) : (zCenter - zU);
+
+    // 3x3 Gaussian pre-filter of variance only on pass 0 (step == 1);
+    // passes 2, 4, 8 already carry spatially filtered variance in centerVal.a.
+    float varCenter = max(centerVal.a, 0.0f);
+    if (step == 1)
     {
+        float varSum = 0.0f;
+        float varWSum = 0.0f;
+        static const float kGauss[3] = { 0.25f, 0.5f, 0.25f };
         [unroll]
-        for (int gx = -1; gx <= 1; gx++)
+        for (int gy = -1; gy <= 1; gy++)
         {
-            int2 q = clamp(int2(px) + int2(gx, gy), int2(0, 0), int2(int(p.Width) - 1, int(p.Height) - 1));
-            float gw = kGauss[gx + 1] * kGauss[gy + 1];
-            float qVar = srcTex.Load(int3(q, 0)).a;
-            if (isfinite(qVar) && qVar >= 0.0f)
+            [unroll]
+            for (int gx = -1; gx <= 1; gx++)
             {
-                varSum += gw * qVar;
-                varWSum += gw;
+                int2 q = clamp(int2(px) + int2(gx, gy), int2(0, 0), maxPx);
+                float gw = kGauss[gx + 1] * kGauss[gy + 1];
+                float qVar = srcTex.Load(int3(q, 0)).a;
+                if (isfinite(qVar) && qVar >= 0.0f)
+                {
+                    varSum += gw * qVar;
+                    varWSum += gw;
+                }
             }
         }
+        varCenter = (varWSum > 1e-6f) ? (varSum / varWSum) : varCenter;
     }
-    float varCenter = (varWSum > 1e-6f) ? (varSum / varWSum) : max(centerVal.a, 0.0f);
+
     float sigmaLuma = max(4.0f * sqrt(max(varCenter, 1e-5f)) + 1e-4f, 1e-4f);
-    int step = int(max(gRoot.StepSize, 1u));
-    float sigmaZ = max(zCenter * 0.02f * float(step), 0.02f);
-    float sigmaPlane = max(zCenter * 0.015f * float(step), 0.015f);
+    float stepF = float(step);
+    float baseSigmaZ = zCenter * 0.015f * stepF;
 
     float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
     float sumVar = 0.0f;
     float sumW = 0.0f;
 
     [unroll]
-    for (int dy = -2; dy <= 2; dy++)
+    for (int dy = -1; dy <= 1; dy++)
     {
         [unroll]
-        for (int dx = -2; dx <= 2; dx++)
+        for (int dx = -1; dx <= 1; dx++)
         {
             int2 q = int2(px) + int2(dx, dy) * step;
             if (q.x < 0 || q.x >= int(p.Width) || q.y < 0 || q.y >= int(p.Height))
@@ -419,7 +423,7 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
                 continue;
             }
 
-            float kW = kATrousWeights[dx + 2] * kATrousWeights[dy + 2];
+            float kW = kATrousWeights[dx + 1] * kATrousWeights[dy + 1];
             if (dx == 0 && dy == 0)
             {
                 sumRgb += rgbCenter * kW;
@@ -447,18 +451,10 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
             float qLuma = Luminance(qRgb);
 
             float wN = pow(max(dot(nCenter, qN), 0.0f), 64.0f);
-            float wZ;
-            if (hasCamera)
-            {
-                float2 qUv = (float2(q) + 0.5f) / size;
-                float3 qWorldPos = ReconstructWorldPos(qUv, qRawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
-                float planeDist = abs(dot(nCenter, qWorldPos - centerWorldPos));
-                wZ = exp(-planeDist / sigmaPlane);
-            }
-            else
-            {
-                wZ = exp(-abs(zCenter - qZ) / sigmaZ);
-            }
+            float dzStep = (dzDx * float(dx) + dzDy * float(dy)) * stepF;
+            float expectedZ = zCenter + dzStep;
+            float planeErr = abs(qZ - expectedZ);
+            float wZ = exp(-planeErr / max(baseSigmaZ + abs(dzStep) * 0.5f, 0.015f));
             float wL = exp(-abs(lumaCenter - qLuma) / sigmaLuma);
             float w = kW * wN * wZ * wL;
             if (w > 1e-6f)

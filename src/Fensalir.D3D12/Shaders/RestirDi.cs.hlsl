@@ -5,14 +5,14 @@
 
 static const float PI = 3.14159265359f;
 static const uint INVALID_BINDLESS = 0xFFFFFFFFu;
-static const uint INITIAL_CANDIDATES = 16u;
-static const uint SPATIAL_NEIGHBORS = 5u;
+static const uint INITIAL_CANDIDATES = 8u;
+static const uint SPATIAL_NEIGHBORS = 4u;
 static const uint MAX_TEMPORAL_M = 12u;
 static const uint MAX_COMBINED_M = 40u;
 static const float SPATIAL_RADIUS_PX = 24.0f;
 static const float DEPTH_REJECT_REL = 0.05f;
 static const float NORMAL_REJECT_DOT = 0.90f;
-static const uint VIS_STEPS = 16u;
+static const uint VIS_STEPS = 10u;
 
 struct RestirRootConstants
 {
@@ -237,7 +237,7 @@ float EvalTargetPdf(
 }
 
 // ============================================================================
-// 16-Step Screen-Space Visibility Raymarch (Reverse-Z Depth)
+// 10-Step Screen-Space Visibility Raymarch (Reverse-Z Depth)
 // ============================================================================
 
 float TraceScreenSpaceVisibility(
@@ -273,6 +273,8 @@ float TraceScreenSpaceVisibility(
     // Stop 0.22m before the light so brazier logs/basket bars right next to flame VPLs don't self-occlude.
     float3 stepDir = (lightPos - startPos) / remaining;
     float3 endPos = startPos + stepDir * max(remaining - 0.22f, 0.02f);
+    float4 clipStart = mul(float4(startPos, 1.0f), cam.ViewProjJittered);
+    float4 clipEnd = mul(float4(endPos, 1.0f), cam.ViewProjJittered);
     float2 size = float2(float(width), float(height));
     float invSteps = 1.0f / float(VIS_STEPS);
 
@@ -285,8 +287,7 @@ float TraceScreenSpaceVisibility(
             break;
         }
 
-        float3 curPos = lerp(startPos, endPos, t);
-        float4 clip = mul(float4(curPos, 1.0f), cam.ViewProjJittered);
+        float4 clip = lerp(clipStart, clipEnd, t);
         if (clip.w <= zNear)
         {
             continue;
@@ -421,7 +422,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (p.FrameIndex * 26699u) ^ 0x9E3779B9u;
     PcgHash(rng);
 
-    // 1. Initial candidate sampling (M_init = 16 stratified random candidates).
+    // 1. Initial candidate sampling (M_init = 8 stratified random candidates).
     RestirReservoirGpu cur = EmptyReservoir();
     uint mInit = INITIAL_CANDIDATES;
     float sourcePdf = 1.0f / float(p.LightCount);
@@ -619,7 +620,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     float mc = float(canonical.M);
     float p_c_yc = canonical.TargetPdf;
 
-    // 1. Gather up to K = 5 valid spatial neighbors within a 24-pixel disk.
+    // 1. Gather up to K = 4 valid spatial neighbors within a 24-pixel disk.
     uint2 validPx[SPATIAL_NEIGHBORS];
     float3 validN[SPATIAL_NEIGHBORS];
     float3 validWorldPos[SPATIAL_NEIGHBORS];

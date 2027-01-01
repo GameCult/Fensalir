@@ -1391,7 +1391,7 @@ MediumSample EvaluateUnifiedMedium(
                 params.Atmosphere.SkyViewSrv,
                 params.Atmosphere.ClampSamplerIdx,
                 float3(viewDir.x, max(viewDir.y, 0.25f), viewDir.z),
-                params.Atmosphere.HorizonElevRad) * 0.35f;
+                params.Atmosphere.HorizonElevRad) * max(params.SunIntensity * 0.12f, 0.015f);
 
             float3 sigma = float3(cD, cD, cD);
             result.SigmaS += sigma;

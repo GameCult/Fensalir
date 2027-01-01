@@ -96,6 +96,8 @@ public sealed unsafe class PostPass : IDisposable
         var groupsY = (bloomHeight + 7u) / 8u;
 
         // Pass 1: threshold + downsample hdr -> bloomA
+        // Convert bloom threshold/knee into pre-exposure HDR space so bloom stays exposure-invariant.
+        var invExp = 1.0f / Math.Max(exposure, 1e-4f);
         bloomA.Transition(commandList, ResourceStates.UnorderedAccess);
         var c0 = new BloomConstants
         {
@@ -105,8 +107,8 @@ public sealed unsafe class PostPass : IDisposable
             OutWidth = bloomWidth,
             OutHeight = bloomHeight,
             Mode = 0,
-            Threshold = bloomThreshold,
-            Knee = bloomKnee,
+            Threshold = bloomThreshold * invExp,
+            Knee = bloomKnee * invExp,
         };
         commandList.SetComputeRoot32BitConstants(0, 8, &c0, 0);
         commandList.Dispatch(groupsX, groupsY, 1);

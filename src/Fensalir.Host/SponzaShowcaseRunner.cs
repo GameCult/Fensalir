@@ -126,11 +126,11 @@ public static class SponzaShowcaseRunner
             Label: "TWILIGHT",
             SunDir: sunDir,
             SunColor: new Vector3(0.32f, 0.48f, 1.0f),
-            SunIntensity: 0.08f,
+            SunIntensity: 0.04f,
             IblIntensity: 0.045f,
             IblTint: new Vector3(0.24f, 0.40f, 0.95f),
             Exposure: 1.35f,
-            SkyExposure: 0.45f,
+            SkyExposure: 0.35f,
             BloomIntensity: 0.30f,
             Atmosphere: AtmospherePreset.Sunset(sunDir),
             HeightFog: HeightFogParamsGpu.FromValleyFog(
@@ -152,11 +152,11 @@ public static class SponzaShowcaseRunner
             Label: "NOON",
             SunDir: sunDir,
             SunColor: new Vector3(1.0f, 0.96f, 0.88f),
-            SunIntensity: 85.0f,
-            IblIntensity: 12.0f,
+            SunIntensity: 24.0f,
+            IblIntensity: 4.5f,
             IblTint: new Vector3(0.78f, 0.88f, 1.05f),
-            Exposure: 0.085f,
-            SkyExposure: 14.0f,
+            Exposure: 0.25f,
+            SkyExposure: 4.0f,
             BloomIntensity: 0.18f,
             Atmosphere: AtmospherePreset.ClearSion(sunDir),
             HeightFog: HeightFogParamsGpu.FromValleyFog(
@@ -165,7 +165,7 @@ public static class SponzaShowcaseRunner
                 heightFalloff: 0.20f,
                 maxDistance: ZFar,
                 albedo: new Vector3(0.86f, 0.90f, 0.98f),
-                phaseG: 0.72f,
+                phaseG: 0.45f,
                 noiseAmplitude: 0.25f),
             Clouds: CloudParamsGpu.Cumulus(cover: 0.38f, lowCover: 0.42f, highCover: 0.25f, elapsedTime: elapsedTime));
     }

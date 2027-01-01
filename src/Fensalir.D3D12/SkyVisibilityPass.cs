@@ -428,11 +428,22 @@ public sealed class SkyVisibilityPass : IDisposable
         for (var i = 0; i < worldTriangleVertices.Count; i++)
         {
             var p = worldTriangleVertices[i];
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))
+            {
+                continue;
+            }
             if (p.X < minX) minX = p.X;
             if (p.X > maxX) maxX = p.X;
             if (p.Z < minZ) minZ = p.Z;
             if (p.Z > maxZ) maxZ = p.Z;
             if (p.Y < minY) minY = p.Y;
+        }
+
+        if (!float.IsFinite(minX) || !float.IsFinite(maxX) || !float.IsFinite(minZ) || !float.IsFinite(maxZ))
+        {
+            worldMinXZ = new Vector2(-1.0f, -1.0f);
+            worldSizeXZ = new Vector2(2.0f, 2.0f);
+            return grid;
         }
 
         // Square world footprint centered on the asset XZ bounds (matches SkyVisibilityMapInfo's uniform texel size).
@@ -457,6 +468,13 @@ public sealed class SkyVisibilityPass : IDisposable
             var a = worldTriangleVertices[i + 0];
             var b = worldTriangleVertices[i + 1];
             var c = worldTriangleVertices[i + 2];
+            if (!float.IsFinite(a.X) || !float.IsFinite(a.Y) || !float.IsFinite(a.Z) ||
+                !float.IsFinite(b.X) || !float.IsFinite(b.Y) || !float.IsFinite(b.Z) ||
+                !float.IsFinite(c.X) || !float.IsFinite(c.Y) || !float.IsFinite(c.Z))
+            {
+                continue;
+            }
+            var triMinY = MathF.Min(a.Y, MathF.Min(b.Y, c.Y));
             var triMaxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
 
             var ax = (a.X - ox) * invSize;
@@ -502,7 +520,7 @@ public sealed class SkyVisibilityPass : IDisposable
                     var w2 = 1.0f - w0 - w1;
                     if (w0 >= -0.05f && w1 >= -0.05f && w2 >= -0.05f)
                     {
-                        var h = w0 * a.Y + w1 * b.Y + w2 * c.Y;
+                        var h = Math.Clamp(w0 * a.Y + w1 * b.Y + w2 * c.Y, triMinY, triMaxY);
                         var cell = row + x;
                         if (h > grid[cell])
                         {

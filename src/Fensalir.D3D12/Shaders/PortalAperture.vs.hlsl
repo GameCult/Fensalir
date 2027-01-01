@@ -3,8 +3,15 @@
 
 struct PortalVsRootConstants
 {
-    row_major float4x4 ViewProj;
-    uint PortalBufferSrv;
+    row_major float4x4 ViewProj; // 0..15
+    uint Pad0;                   // 16
+    uint Pad1;                   // 17
+    uint Pad2;                   // 18
+    uint PortalBufferSrv;        // 19
+    uint PortalOffset;           // 20
+    uint VerseIdSrv;             // 21
+    uint Pad3;                   // 22
+    uint CurrentVerse;           // 23
 };
 
 ConstantBuffer<PortalVsRootConstants> gRoot : register(b0);
@@ -25,6 +32,7 @@ struct VsOut
     float4 Position : SV_Position;
     nointerpolation uint TargetVerse : TEXCOORD0;
     nointerpolation uint PortalSlot : TEXCOORD1;
+    float3 WorldPos : TEXCOORD2;
 };
 
 struct FullscreenVsOut
@@ -46,7 +54,8 @@ static const float2 kQuadCorners[6] =
 VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
     StructuredBuffer<PortalQuadGpu> portals = ResourceDescriptorHeap[gRoot.PortalBufferSrv];
-    PortalQuadGpu q = portals[instanceId];
+    uint portalIdx = gRoot.PortalOffset + instanceId;
+    PortalQuadGpu q = portals[portalIdx];
 
     float2 corner = kQuadCorners[vertexId];
     float3 worldPos = q.Center + q.Right * (corner.x * q.HalfWidth) + q.Up * (corner.y * q.HalfHeight);
@@ -54,7 +63,8 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     VsOut o;
     o.Position = mul(float4(worldPos, 1.0f), gRoot.ViewProj);
     o.TargetVerse = q.TargetVerse;
-    o.PortalSlot = instanceId + 1u;
+    o.PortalSlot = portalIdx + 1u;
+    o.WorldPos = worldPos;
     return o;
 }
 

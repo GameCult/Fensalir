@@ -444,6 +444,353 @@ public sealed class VersePortalTests
         Assert.Empty(validationErrors);
     }
 
+    [Fact]
+    public void PortalAperture_TwoHop_ShowsVerse2ThroughVerse1_OccludesAndClipsAndPreventsSelfLoop()
+    {
+        const uint w = 256;
+        const uint h = 256;
+        const float nearPlane = 0.25f;
+        const float farPlane = 100.0f;
+        var fovY = 60.0f * (MathF.PI / 180.0f);
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var portalPass = new PortalAperturePass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.45f, -0.82f));
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
+        using var volumetricPass = new VolumetricPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var taaPass = new TaaPass(device, bindless, w, h);
+
+        using var redOccluderMesh = CreateBoxMesh(
+            device, bindless, "V0RedOccluder",
+            new Vector3(0.45f, 2.0f, 0.3f),
+            new Vector3(0.95f, 0.06f, 0.06f),
+            new Vector3(2.4f, 0.04f, 0.04f));
+        using var rearWallMesh = CreateBoxMesh(
+            device, bindless, "V0RearWall",
+            new Vector3(6.0f, 3.0f, 0.3f),
+            new Vector3(0.90f, 0.15f, 0.08f),
+            new Vector3(1.8f, 0.15f, 0.05f));
+        using var amberWallMesh = CreateBoxMesh(
+            device, bindless, "V1AmberWall",
+            new Vector3(4.5f, 3.0f, 0.3f),
+            new Vector3(0.95f, 0.55f, 0.05f),
+            new Vector3(2.2f, 1.1f, 0.05f));
+        using var amberOccluderMesh = CreateBoxMesh(
+            device, bindless, "V1AmberOccluder",
+            new Vector3(0.35f, 1.5f, 0.3f),
+            new Vector3(0.95f, 0.55f, 0.05f),
+            new Vector3(2.2f, 1.1f, 0.05f));
+        using var violetPillarMesh = CreateBoxMesh(
+            device, bindless, "V2VioletPillar",
+            new Vector3(0.4f, 0.6f, 0.4f),
+            new Vector3(0.65f, 0.08f, 0.95f),
+            new Vector3(1.6f, 0.10f, 2.4f));
+        using var yellowBlockerMesh = CreateBoxMesh(
+            device, bindless, "V2YellowFrontBlocker",
+            new Vector3(0.4f, 0.3f, 0.2f),
+            new Vector3(0.95f, 0.95f, 0.05f),
+            new Vector3(3.0f, 3.0f, 0.05f));
+        using var greenPillarMesh = CreateBoxMesh(
+            device, bindless, "V3GreenPillar",
+            new Vector3(0.4f, 0.6f, 0.4f),
+            new Vector3(0.05f, 0.95f, 0.15f),
+            new Vector3(0.05f, 2.4f, 0.3f));
+
+        var drawItems = new List<PbrMeshPass.DrawItem>
+        {
+            new(redOccluderMesh, Matrix4x4.CreateTranslation(-0.8f, 0f, 4.0f), VerseMask: 1u << 0),
+            new(rearWallMesh, Matrix4x4.CreateTranslation(0f, 0f, -12.0f), VerseMask: 1u << 0),
+            new(amberWallMesh, Matrix4x4.CreateTranslation(0f, 0f, -8.0f), VerseMask: 1u << 1),
+            new(amberOccluderMesh, Matrix4x4.CreateTranslation(0.8f, 0f, -2.0f), VerseMask: 1u << 1),
+            new(violetPillarMesh, Matrix4x4.CreateTranslation(0f, 0f, -9.0f), VerseMask: 1u << 2),
+            new(yellowBlockerMesh, Matrix4x4.CreateTranslation(0f, 0.9f, -3.0f), VerseMask: 1u << 2),
+            new(greenPillarMesh, Matrix4x4.CreateTranslation(0f, 0f, -9.0f), VerseMask: 1u << 3),
+        };
+
+        var envs = new VerseEnvironmentGpu[PortalAperturePass.MaxVerses];
+        Array.Fill(envs, VerseEnvironmentGpu.Default);
+        envs[0] = VerseEnvironmentGpu.Default;
+        envs[1] = VerseEnvironmentGpu.Default with
+        {
+            SkyOverrideColor = new Vector3(0.020f, 0.010f, 0.001f),
+            SkyZenithColor = new Vector3(0.012f, 0.006f, 0.0005f),
+            SkyOverrideBlend = 1.0f,
+            IblTint = new Vector3(0.8f, 0.5f, 0.15f),
+        };
+        envs[2] = VerseEnvironmentGpu.Default with
+        {
+            SkyOverrideColor = new Vector3(0.014f, 0.001f, 0.024f),
+            SkyZenithColor = new Vector3(0.008f, 0.0005f, 0.014f),
+            SkyOverrideBlend = 1.0f,
+            IblTint = new Vector3(0.6f, 0.2f, 0.8f),
+        };
+        envs[3] = VerseEnvironmentGpu.Default with
+        {
+            SkyOverrideColor = new Vector3(0.001f, 0.020f, 0.004f),
+            SkyZenithColor = new Vector3(0.0005f, 0.012f, 0.002f),
+            SkyOverrideBlend = 1.0f,
+            IblTint = new Vector3(0.2f, 0.8f, 0.3f),
+        };
+
+        var portalA = new PortalQuad
+        {
+            Center = Vector3.Zero,
+            Right = Vector3.UnitX,
+            Up = Vector3.UnitY,
+            HalfWidth = 2.5f,
+            HalfHeight = 2.5f,
+            VerseA = 0u,
+            VerseB = 1u,
+        };
+        var portalB = new PortalQuad
+        {
+            Center = new Vector3(0f, 0f, -5.0f),
+            Right = Vector3.UnitX,
+            Up = Vector3.UnitY,
+            HalfWidth = 1.5f,
+            HalfHeight = 1.5f,
+            VerseA = 1u,
+            VerseB = 2u,
+        };
+        var portalC = new PortalQuad
+        {
+            Center = new Vector3(0f, 0f, -3.0f),
+            Right = Vector3.UnitX,
+            Up = Vector3.UnitY,
+            HalfWidth = 1.5f,
+            HalfHeight = 1.5f,
+            VerseA = 1u,
+            VerseB = 3u,
+        };
+
+        var camPos = new Vector3(0f, 0f, 10f);
+        var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(fovY, 1.0f, nearPlane, farPlane);
+        var viewProj = view * proj;
+        Assert.True(Matrix4x4.Invert(viewProj, out var invViewProj));
+
+        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrSize);
+        var verseFootprint = GetPlacedFootprint(PortalAperturePass.VerseIdFormat, w, h, out var verseSize);
+
+        using var hdrReadback = CreateReadback(device.Device, hdrSize);
+        using var verseReadback = CreateReadback(device.Device, verseSize);
+        using var straddleHdrReadback = CreateReadback(device.Device, hdrSize);
+        using var straddleVerseReadback = CreateReadback(device.Device, verseSize);
+        using var overlapBC_HdrReadback = CreateReadback(device.Device, hdrSize);
+        using var overlapBC_VerseReadback = CreateReadback(device.Device, verseSize);
+        using var overlapCB_HdrReadback = CreateReadback(device.Device, hdrSize);
+        using var overlapCB_VerseReadback = CreateReadback(device.Device, verseSize);
+
+        (IReadOnlyList<uint> Hop1, IReadOnlyList<uint> Hop2) RenderTwoHopFrame(
+            Vector3 frameCamPos,
+            Matrix4x4 frameViewProj,
+            Matrix4x4 frameInvViewProj,
+            ReadOnlySpan<PortalQuad> framePortals,
+            ID3D12Resource outHdrReadback,
+            ID3D12Resource outVerseReadback,
+            IReadOnlyList<PbrMeshPass.DrawItem>? frameItems = null)
+        {
+            var items = frameItems ?? drawItems;
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct, slot.DirectAllocator);
+
+            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
+
+            pbrPass.Record(
+                cmd, slot.Index, frameViewProj, frameCamPos, items,
+                new Color4(0f, 0f, 0f, 1f),
+                iblTint: envs[0].IblTint,
+                activeVerse: 0u,
+                clearTargets: true);
+
+            var hop1Verses = portalPass.RecordMaskAndResetDepth(
+                cmd, slot.Index, pbrPass, 0u,
+                frameViewProj, frameCamPos, nearPlane, framePortals, envs);
+
+            var portalBufSrv = portalPass.GetPortalBufferSrv(slot.Index);
+            foreach (var v1 in hop1Verses)
+            {
+                pbrPass.Record(
+                    cmd, slot.Index, frameViewProj, frameCamPos, items,
+                    new Color4(0f, 0f, 0f, 1f),
+                    iblTint: envs[v1].IblTint,
+                    activeVerse: v1,
+                    verseIdSrv: portalPass.VerseIdSrv,
+                    portalBufferSrv: portalBufSrv,
+                    clearTargets: false);
+            }
+
+            var hop2Verses = portalPass.RecordNestedMaskAndResetDepth(
+                cmd, slot.Index, pbrPass, frameViewProj, frameCamPos, framePortals);
+
+            foreach (var v2 in hop2Verses)
+            {
+                pbrPass.Record(
+                    cmd, slot.Index, frameViewProj, frameCamPos, items,
+                    new Color4(0f, 0f, 0f, 1f),
+                    iblTint: envs[v2].IblTint,
+                    activeVerse: v2,
+                    verseIdSrv: portalPass.VerseIdSrv,
+                    portalBufferSrv: portalBufSrv,
+                    clearTargets: false);
+            }
+
+            portalPass.RecordVerseSky(
+                cmd, slot.Index, pbrPass, frameInvViewProj,
+                atmospherePass, sunDir, sunIntensity: 18f, skyExposure: 3.0f);
+
+            var camSrv = pbrPass.GetFrameCameraSrv(slot.Index);
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            volumetricPass.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                HeightFogParamsGpu.None, CloudParamsGpu.None, [],
+                sunDir, sunIntensity: 18f, frameIndex: 0u);
+            volumetricPass.RecordResolve(
+                cmd, slot.Index, camSrv, pbrPass,
+                verseIdSrv: portalPass.VerseIdSrv,
+                verseEnvSrv: portalPass.GetVerseEnvSrv(slot.Index));
+
+            taaPass.Record(
+                cmd,
+                pbrPass.GetFrameCameraSrv(slot.Index),
+                pbrPass.HdrColor,
+                pbrPass.HdrColorSrv,
+                pbrPass.DepthTarget,
+                pbrPass.DepthSrv,
+                pbrPass.VelocityTarget,
+                pbrPass.VelocitySrv,
+                0u,
+                verseIdSrv: portalPass.VerseIdSrv);
+
+            CopyTex2D(cmd, pbrPass.HdrColor, outHdrReadback, hdrFootprint);
+            CopyTex2D(cmd, portalPass.VerseIdTex, outVerseReadback, verseFootprint);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+            return (hop1Verses, hop2Verses);
+        }
+
+        // (1) Standard 2-hop: Portal A (0<->1, z=0) -> Portal B (1<->2, z=-5).
+        var (hop1, hop2) = RenderTwoHopFrame(camPos, viewProj, invViewProj, [portalA, portalB], hdrReadback, verseReadback);
+        Assert.Equal([1u], hop1);
+        Assert.Equal([2u], hop2); // No self-loop back to Verse 0.
+
+        var hdr = ReadRgba16F(hdrReadback, hdrFootprint, (int)w, (int)h);
+        var verse = ReadRg8UInt(verseReadback, verseFootprint, (int)w, (int)h);
+
+        // Center (128, 128) shows Verse 2 violet pillar through Portal B.
+        Assert.Equal((2, 2), SampleVerse(verse, w, 128, 128));
+        var centerColor = SampleHdr(hdr, w, 128, 128);
+        Assert.True(centerColor.Z > centerColor.X && centerColor.X > centerColor.Y * 2.0f,
+            $"Expected Verse 2 violet pillar at center (128,128), got {centerColor}");
+
+        // Verse 1 closer occluder at (0.8, 0, -2) blocks Portal B at (142, 128) -> stays (1, 1) amber.
+        Assert.Equal((1, 1), SampleVerse(verse, w, 142, 128));
+        var v1OccColor = SampleHdr(hdr, w, 142, 128);
+        Assert.True(v1OccColor.X > v1OccColor.Y && v1OccColor.Y > v1OccColor.Z * 3.0f,
+            $"Expected Verse 1 amber occluder to block Portal B at (142,128), got {v1OccColor}");
+
+        // Verse 0 closer occluder at (-0.8, 0, 4) blocks Portal A & Portal B -> stays (0, 0) red.
+        Assert.Equal((0, 0), SampleVerse(verse, w, 96, 128));
+        Assert.Equal((0, 0), SampleVerse(verse, w, 109, 128));
+        var v0OccColor = SampleHdr(hdr, w, 109, 128);
+        Assert.True(v0OccColor.X > v0OccColor.Y * 2.0f && v0OccColor.X > v0OccColor.Z * 2.0f,
+            $"Expected Verse 0 red occluder to block Portal B edge at (109,128), got {v0OccColor}");
+
+        // Open Verse 1 inside Portal A outside Portal B at (165, 128) -> (1, 1) amber wall.
+        Assert.Equal((1, 1), SampleVerse(verse, w, 165, 128));
+        var openV1Color = SampleHdr(hdr, w, 165, 128);
+        Assert.True(openV1Color.X > openV1Color.Y && openV1Color.Y > openV1Color.Z * 3.0f,
+            $"Expected open Verse 1 amber wall at (165,128), got {openV1Color}");
+
+        // Verse 2 yellow front blocker at (0, 0.9, -3) is in front of Portal B (z=-5) -> clipped to Verse 2 violet sky at (128, 112).
+        Assert.Equal((2, 2), SampleVerse(verse, w, 128, 112));
+        var clippedColor = SampleHdr(hdr, w, 128, 112);
+        Assert.True(clippedColor.Z > clippedColor.X && clippedColor.Y < 0.25f,
+            $"Expected Verse 2 yellow front blocker clipped to violet sky at (128,112), got {clippedColor}");
+
+        // (2) Hop-1 straddling camera (camPos.z = 0.10): Portal B cleanly cuts through (1, 255) to center (2, 2) violet.
+        var straddleCamPos = new Vector3(0f, 0f, 0.10f);
+        var straddleView = Matrix4x4.CreateLookAt(straddleCamPos, new Vector3(0f, 0f, -5f), Vector3.UnitY);
+        var straddleViewProj = straddleView * proj;
+        Assert.True(Matrix4x4.Invert(straddleViewProj, out var straddleInvViewProj));
+        // Omit Verse 0 rear/occluder items at z=4 so nothing sits behind camera; keep amber wall + Verse 2 pillar.
+        var straddleItems = new List<PbrMeshPass.DrawItem>
+        {
+            new(amberWallMesh, Matrix4x4.CreateTranslation(0f, 0f, -8.0f), VerseMask: 1u << 1),
+            new(violetPillarMesh, Matrix4x4.CreateTranslation(0f, 0f, -9.0f), VerseMask: 1u << 2),
+        };
+        taaPass.ResetHistory();
+        RenderTwoHopFrame(straddleCamPos, straddleViewProj, straddleInvViewProj, [portalA, portalB], straddleHdrReadback, straddleVerseReadback, straddleItems);
+        var straddleHdr = ReadRgba16F(straddleHdrReadback, hdrFootprint, (int)w, (int)h);
+        var straddleVerse = ReadRg8UInt(straddleVerseReadback, verseFootprint, (int)w, (int)h);
+        Assert.Equal((1, 255), SampleVerse(straddleVerse, w, 32, 32));
+        Assert.Equal((2, 2), SampleVerse(straddleVerse, w, 128, 128));
+        var straddleCenterColor = SampleHdr(straddleHdr, w, 128, 128);
+        Assert.True(straddleCenterColor.Z > straddleCenterColor.X && straddleCenterColor.X > straddleCenterColor.Y * 2.0f,
+            $"Expected Verse 2 violet pillar through straddled Hop-1 near-cap at (128,128), got {straddleCenterColor}");
+
+        // (3) Overlapping closer Portal C (1->3, z=-3) beats Portal B (1->2, z=-5) regardless of draw order.
+        taaPass.ResetHistory();
+        var (_, hop2BC) = RenderTwoHopFrame(camPos, viewProj, invViewProj, [portalA, portalB, portalC], overlapBC_HdrReadback, overlapBC_VerseReadback);
+        Assert.Contains(2u, hop2BC);
+        Assert.Contains(3u, hop2BC);
+        Assert.DoesNotContain(0u, hop2BC);
+        var overlapBC_Hdr = ReadRgba16F(overlapBC_HdrReadback, hdrFootprint, (int)w, (int)h);
+        var overlapBC_Verse = ReadRg8UInt(overlapBC_VerseReadback, verseFootprint, (int)w, (int)h);
+        Assert.Equal((3, 3), SampleVerse(overlapBC_Verse, w, 128, 128));
+        var overlapBC_Color = SampleHdr(overlapBC_Hdr, w, 128, 128);
+        Assert.True(overlapBC_Color.Y > overlapBC_Color.X * 2.0f && overlapBC_Color.Y > overlapBC_Color.Z * 2.0f,
+            $"Expected closer Portal C (Verse 3 green) to beat Portal B (submitted before C), got {overlapBC_Color}");
+
+        taaPass.ResetHistory();
+        RenderTwoHopFrame(camPos, viewProj, invViewProj, [portalA, portalC, portalB], overlapCB_HdrReadback, overlapCB_VerseReadback);
+        var overlapCB_Hdr = ReadRgba16F(overlapCB_HdrReadback, hdrFootprint, (int)w, (int)h);
+        var overlapCB_Verse = ReadRg8UInt(overlapCB_VerseReadback, verseFootprint, (int)w, (int)h);
+        Assert.Equal((3, 2), SampleVerse(overlapCB_Verse, w, 128, 128));
+        var overlapCB_Color = SampleHdr(overlapCB_Hdr, w, 128, 128);
+        Assert.True(overlapCB_Color.Y > overlapCB_Color.X * 2.0f && overlapCB_Color.Y > overlapCB_Color.Z * 2.0f,
+            $"Expected closer Portal C (Verse 3 green) to beat Portal B (submitted after C), got {overlapCB_Color}");
+
+        // (4) 0 Hop-2 portals returns empty & double-call without Hop-1 throws InvalidOperationException.
+        {
+            var checkSlot = frameRing.BeginFrame();
+            using var checkCmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct, checkSlot.DirectAllocator);
+
+            pbrPass.Record(
+                checkCmd, checkSlot.Index, viewProj, camPos, drawItems,
+                new Color4(0f, 0f, 0f, 1f),
+                activeVerse: 0u,
+                clearTargets: true);
+
+            var checkHop1 = portalPass.RecordMaskAndResetDepth(
+                checkCmd, checkSlot.Index, pbrPass, 0u,
+                viewProj, camPos, nearPlane, [portalA], envs);
+            Assert.Equal([1u], checkHop1);
+
+            var emptyHop2 = portalPass.RecordNestedMaskAndResetDepth(
+                checkCmd, checkSlot.Index, pbrPass, viewProj, camPos, [portalA]);
+            Assert.Empty(emptyHop2);
+
+            Assert.Throws<InvalidOperationException>(() => portalPass.RecordNestedMaskAndResetDepth(
+                checkCmd, checkSlot.Index, pbrPass, viewProj, camPos, [portalA]));
+
+            checkCmd.Close();
+            device.DirectQueue.ExecuteCommandList(checkCmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // (5) Zero D3D12 debug / GBV errors.
+        var validationErrors = device.DrainValidationErrors();
+        Assert.Empty(validationErrors);
+    }
+
     private static GltfGpuMesh CreateBoxMesh(
         FensalirDevice device,
         BindlessHeap bindless,

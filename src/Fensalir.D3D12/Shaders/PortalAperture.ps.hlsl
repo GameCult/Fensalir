@@ -4,6 +4,8 @@
 // - main: rasterizes portal aperture quads with GreaterEqual depth-read-only, writing uint2(TargetVerse, PortalIndex + 1)
 // - NearCapPs: marks pixels whose near-plane ray crosses a straddling portal plane as uint2(TargetVerse, 255)
 // - DepthResetPs: resets Reverse-Z depth to 0.0f ONLY where VerseId != CurrentVerse
+// - NestedAperturePs: cuts depth-2 portals into pixels owned by CurrentVerse (from VerseId snapshot)
+// - DepthResetNestedPs: resets Reverse-Z depth to 0.0f ONLY for Hop-2 slots (> PortalCount && != 255)
 
 struct PortalApertureRootConstants
 {
@@ -36,6 +38,7 @@ struct AperturePsIn
     float4 Position : SV_Position;
     nointerpolation uint TargetVerse : TEXCOORD0;
     nointerpolation uint PortalSlot : TEXCOORD1;
+    float3 WorldPos : TEXCOORD2;
 };
 
 struct FullscreenPsIn
@@ -109,6 +112,38 @@ float DepthResetPs(FullscreenPsIn input) : SV_Depth
     Texture2D<uint2> verseTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
     uint vid = verseTex.Load(int3(input.Position.xy, 0)).x;
     if (vid == gRoot.CurrentVerse)
+    {
+        discard;
+    }
+    return 0.0f;
+}
+
+uint2 NestedAperturePs(AperturePsIn input) : SV_Target0
+{
+    Texture2D<uint2> prevVerseTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
+    uint2 prevVp = prevVerseTex.Load(int3(input.Position.xy, 0));
+    if (prevVp.x != gRoot.CurrentVerse)
+    {
+        discard;
+    }
+
+    if (prevVp.y >= 1u && prevVp.y <= 254u)
+    {
+        StructuredBuffer<PortalQuadGpu> portals = ResourceDescriptorHeap[gRoot.PortalBufferSrv];
+        if (dot(float4(input.WorldPos, 1.0f), portals[prevVp.y - 1u].ClipPlane) < 0.0f)
+        {
+            discard;
+        }
+    }
+
+    return uint2(input.TargetVerse, input.PortalSlot);
+}
+
+float DepthResetNestedPs(FullscreenPsIn input) : SV_Depth
+{
+    Texture2D<uint2> verseTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
+    uint slot = verseTex.Load(int3(input.Position.xy, 0)).y;
+    if (slot <= gRoot.PortalCount || slot == 255u)
     {
         discard;
     }

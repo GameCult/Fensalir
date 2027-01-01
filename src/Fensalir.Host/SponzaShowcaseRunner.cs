@@ -1308,9 +1308,9 @@ public static class SponzaShowcaseRunner
             // 2. Low wide left churning fuel-bed tongue filling the basin rim.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 basePos + Local(-0.18f, -0.02f, -0.03f),
-                basePos + Local(-0.31f, 0.22f, 0.00f),
+                basePos + Local(-0.31f, 0.24f, 0.00f),
                 baseRadius: 0.19f,
-                tipRadius: 0.054f,
+                tipRadius: 0.048f,
                 tempK: 2720f,
                 density: 1.24f,
                 emissiveBoost: 8.0f));
@@ -1318,9 +1318,9 @@ public static class SponzaShowcaseRunner
             // 3. Low wide center-front roaring combustion bed.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 basePos + Local(0.00f, -0.02f, -0.06f),
-                basePos + Local(0.03f, 0.26f, -0.03f),
+                basePos + Local(0.03f, 0.27f, -0.03f),
                 baseRadius: 0.20f,
-                tipRadius: 0.060f,
+                tipRadius: 0.056f,
                 tempK: 2750f,
                 density: 1.26f,
                 emissiveBoost: 8.2f));
@@ -1328,9 +1328,9 @@ public static class SponzaShowcaseRunner
             // 4. Low wide right churning fuel-bed tongue anchoring the separated right flame.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 basePos + Local(0.17f, -0.02f, 0.02f),
-                basePos + Local(0.30f, 0.24f, 0.02f),
+                basePos + Local(0.30f, 0.25f, 0.02f),
                 baseRadius: 0.18f,
-                tipRadius: 0.050f,
+                tipRadius: 0.046f,
                 tempK: 2680f,
                 density: 1.22f,
                 emissiveBoost: 7.8f));
@@ -1339,12 +1339,12 @@ public static class SponzaShowcaseRunner
             //    and separated by a REAL dark air cleft from the main stem.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 basePos + Local(0.15f, 0.02f, 0.02f),
-                basePos + Local(0.32f, 0.72f, 0.04f),
-                baseRadius: 0.098f,
-                tipRadius: 0.026f,
+                basePos + Local(0.33f, 0.78f, 0.04f),
+                baseRadius: 0.105f,
+                tipRadius: 0.030f,
                 tempK: 2540f,
-                density: 1.18f,
-                emissiveBoost: 7.2f));
+                density: 1.20f,
+                emissiveBoost: 7.3f));
         }
 
         foreach (var center in distantCourtyardBowls)

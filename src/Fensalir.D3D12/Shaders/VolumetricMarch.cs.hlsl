@@ -87,38 +87,6 @@ float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clam
     return (ndc.z <= mapDepth + max(sd.DepthBias, 0.002f)) ? 1.0f : 0.0f;
 }
 
-bool RayAabbIntersect(float3 origin, float3 dir, float3 boxMin, float3 boxMax, out float tEnter, out float tExit)
-{
-    float3 invDir = 1.0f / select(abs(dir) > 1e-6f, dir, select(dir >= 0.0f, float3(1e-6f, 1e-6f, 1e-6f), float3(-1e-6f, -1e-6f, -1e-6f)));
-    float3 t0 = (boxMin - origin) * invDir;
-    float3 t1 = (boxMax - origin) * invDir;
-    float3 tMin = min(t0, t1);
-    float3 tMax = max(t0, t1);
-    tEnter = max(max(tMin.x, tMin.y), tMin.z);
-    tExit = min(min(tMax.x, tMax.y), tMax.z);
-    return tExit >= max(tEnter, 0.0f);
-}
-
-// Compute the distance along ray (origin + dir * t) to the next exit face of the brick cell containing t.
-float AdvanceToNextBrickCell(float3 origin, float3 dir, float tCur, float3 cascadeOrigin, float brickSize)
-{
-    float bs = max(brickSize, 1e-4f);
-    float3 pos = origin + dir * tCur;
-    float3 rel = (pos - cascadeOrigin) / bs;
-    float3 cell = floor(rel);
-    float3 cellMin = cascadeOrigin + cell * bs;
-    float3 cellMax = cellMin + bs;
-
-    float3 invDir = 1.0f / select(abs(dir) > 1e-6f, dir, select(dir >= 0.0f, float3(1e-6f, 1e-6f, 1e-6f), float3(-1e-6f, -1e-6f, -1e-6f)));
-    float3 tTarget = select(dir >= 0.0f, cellMax, cellMin);
-    float3 tPlane = (tTarget - origin) * invDir;
-
-    // Ignore axes nearly parallel to the ray to avoid degenerate 0-length jumps.
-    tPlane = select(abs(dir) > 1e-6f, tPlane, float3(1e9f, 1e9f, 1e9f));
-    float tExit = min(min(tPlane.x, tPlane.y), tPlane.z);
-    return max(tExit, tCur) + 0.002f;
-}
-
 void AccumulateNearStep(
     float3 worldPos,
     float viewZStep,
@@ -343,7 +311,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     bool hasFog = params.HeightFog.Enabled != 0u &&
         (params.HeightFog.Density > 0.0f || params.HeightFog.FillDensity > 0.0f || params.HeightFog.PatchDensity > 0.0f);
-    bool hasBricks = params.BrickEnabled != 0u && params.IndirectionSrv2 != INVALID_VOL_SRV;
+    // Half-res mode skips brickmap here so VolumetricResolve marches fire/bricks at 1:1 full resolution.
+    bool hasBricks = (params.MarchScale <= 1u) && params.BrickEnabled != 0u && params.IndirectionSrv2 != INVALID_VOL_SRV;
 
     if (hasFog || hasBricks)
     {

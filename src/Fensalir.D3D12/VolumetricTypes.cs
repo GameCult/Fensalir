@@ -621,6 +621,6 @@ public struct VolumetricFrameParamsGpu
 
     public uint HasMarchHistory;
     public uint ResolvedMarchSrv;
-    public uint PadVol0;
-    public uint PadVol1;
+    public uint ShadowDataSrv;
+    public uint LightBufferSrv;
 }

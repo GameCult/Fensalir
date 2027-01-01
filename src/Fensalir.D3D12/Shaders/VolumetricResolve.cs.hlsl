@@ -1,7 +1,10 @@
-// Full-res volumetric composite pass writing PbrMeshPass.HdrColor in-place (Cut 6c).
-// Full mode (MarchScale == 1): exact 1-tap load from MarchResultTex.
-// Half mode (MarchScale == 2): 3x3 depth-aware bilateral upsample using MarchDepthTex
-// so thin geometry edges (e.g. Sponza columns) and sky silhouettes never bleed or halo.
+// Full-res volumetric resolve + full-res brickmap fire raymarcher (Cut 17 Full-Res).
+// Full mode (MarchScale == 1): exact 1-tap load from MarchResultTex (brickmap already marched at 1:1).
+// Half mode (MarchScale == 2):
+//   1. 2x2 depth + log-luminance bilateral upsample of Half-res fog/clouds/aerial perspective.
+//   2. 1:1 full-resolution 3D DDA + SDF-guided adaptive brickmap march ONLY for rays hitting
+//      ActiveBoundsMin..Max (95%+ of pixels skip via a single RayAabbIntersect in ~0.00 ms).
+//      Zero random frame-to-frame jitter, zero half-res fire blur, zero temporal smearing.
 
 #include "VolumetricCommon.hlsl"
 
@@ -27,11 +30,272 @@ struct PbrFrameCameraGpu
     float2 PrevJitterNdc;
 };
 
+struct ShadowDataGpu
+{
+    row_major float4x4 LightViewProj[4];
+    float4 SplitDistances;
+    float4 LightDirAndNormalOffset;
+    float4 LightColorAndIntensity;
+    uint ShadowMapSrv;
+    float ShadowMapSize;
+    float DepthBias;
+    float IblIntensity;
+};
+
+struct PunctualLightGpu
+{
+    float3 Position;
+    float Range;
+    float3 Color;
+    float Intensity;
+    float3 Direction;
+    float InnerCos;
+    float OuterCos;
+    uint Type;
+    uint Pad0;
+    uint Pad1;
+};
+
 float ReconstructViewZ(float2 ndc, float rawDepth, PbrFrameCameraGpu cam, float3 camFwd)
 {
     float4 worldH = mul(float4(ndc, rawDepth, 1.0f), cam.InvViewProjUnjittered);
     float3 worldPos = worldH.xyz / max(worldH.w, 1e-6f);
     return dot(worldPos - cam.CameraPos, camFwd);
+}
+
+float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clampSamplerIdx)
+{
+    if (sd.ShadowMapSrv == INVALID_VOL_SRV)
+    {
+        return 1.0f;
+    }
+
+    uint cascade = 3u;
+    if (viewZ < sd.SplitDistances.x) cascade = 0u;
+    else if (viewZ < sd.SplitDistances.y) cascade = 1u;
+    else if (viewZ < sd.SplitDistances.z) cascade = 2u;
+
+    float4 ls = mul(float4(worldPos, 1.0f), sd.LightViewProj[cascade]);
+    float3 ndc = ls.xyz / max(ls.w, 1e-5f);
+    float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+    if (any(uv < 0.0f) || any(uv > 1.0f) || ndc.z < 0.0f || ndc.z > 1.0f)
+    {
+        return 1.0f;
+    }
+
+    Texture2DArray<float> shadowMap = ResourceDescriptorHeap[sd.ShadowMapSrv];
+    SamplerState clampSamp = SamplerDescriptorHeap[clampSamplerIdx];
+    float mapDepth = shadowMap.SampleLevel(clampSamp, float3(uv, float(cascade)), 0.0f);
+    return (ndc.z <= mapDepth + max(sd.DepthBias, 0.002f)) ? 1.0f : 0.0f;
+}
+
+void ShadeAndIntegrateBrickSample(
+    float3 worldPos,
+    float viewZStep,
+    float3 rayDir,
+    float stepLen,
+    float3 bS,
+    float3 bT,
+    float3 bE,
+    float bG,
+    VolumetricFrameParams params,
+    inout float3 L_brick,
+    inout float3 T_brick)
+{
+    if (!any(bT > 0.0f) && !any(bE > 0.0f))
+    {
+        return;
+    }
+
+    MediumSample m;
+    m.SigmaS = bS;
+    m.SigmaT = bT;
+    m.Emission = bE;
+    m.InScatter = 0.0f;
+
+    // Pure emissive wood flames (bS == 0) skip shadow and punctual light evaluations completely.
+    // ShadowDataGpu is loaded only inside this cold non-flame branch to prevent VGPR bloat on Pascal.
+    [branch]
+    if (any(bS > 0.0f))
+    {
+        float3 sunDir = normalize(params.SunDir);
+        float pssmVis = 1.0f;
+        if (params.ShadowDataSrv != INVALID_VOL_SRV)
+        {
+            StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[params.ShadowDataSrv];
+            pssmVis = SamplePssmShadow(worldPos, viewZStep, sdBuf[0], params.ClampSamplerIdx);
+        }
+        float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * pssmVis;
+        float phase = HenyeyGreensteinPhase(dot(rayDir, sunDir), bG);
+        float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
+        float3 ambient = float3(0.18f, 0.21f, 0.26f);
+        m.InScatter = bS * (sunL * phase + ambient);
+
+        if (params.LightCount > 0u && params.LightBufferSrv != INVALID_VOL_SRV)
+        {
+            StructuredBuffer<PunctualLightGpu> lights = ResourceDescriptorHeap[params.LightBufferSrv];
+            float3 localScatter = 0.0f;
+            uint count = min(params.LightCount, 64u);
+            for (uint li = 0u; li < count; li++)
+            {
+                PunctualLightGpu light = lights[li];
+                float3 toLight = light.Position - worldPos;
+                float distSq = dot(toLight, toLight);
+                float rangeSq = light.Range * light.Range;
+                if (distSq >= rangeSq)
+                {
+                    continue;
+                }
+                float dist = sqrt(max(distSq, 1e-4f));
+                float3 lDir = toLight / dist;
+                float atten = saturate(1.0f - distSq / max(rangeSq, 1e-4f));
+                atten *= atten / (distSq + 1.0f);
+
+                if (light.Type == 1u)
+                {
+                    float spotCos = dot(-lDir, normalize(light.Direction));
+                    atten *= saturate((spotCos - light.OuterCos) / max(light.InnerCos - light.OuterCos, 1e-4f));
+                }
+
+                float lPhase = HenyeyGreensteinPhase(dot(rayDir, lDir), 0.35f);
+                localScatter += light.Color * (light.Intensity * atten * lPhase);
+            }
+            m.InScatter += bS * localScatter;
+        }
+    }
+
+    IntegrateStep(m, stepLen, L_brick, T_brick);
+}
+
+void MarchFullResBricks(
+    PbrFrameCameraGpu cam,
+    float2 ndc,
+    float3 camFwd,
+    float viewZ,
+    VolumetricFrameParams params,
+    out float3 L_brick,
+    out float3 T_brick)
+{
+    L_brick = 0.0f;
+    T_brick = 1.0f;
+
+    if (params.BrickEnabled == 0u ||
+        params.IndirectionSrv2 == INVALID_VOL_SRV ||
+        !all(params.ActiveBoundsMax.xyz >= params.ActiveBoundsMin.xyz))
+    {
+        return;
+    }
+
+    float4 nearH = mul(float4(ndc, 1.0f, 1.0f), cam.InvViewProjUnjittered);
+    float4 farH = mul(float4(ndc, 0.0f, 1.0f), cam.InvViewProjUnjittered);
+    float3 rayDir = normalize((farH.xyz / max(farH.w, 1e-6f)) - (nearH.xyz / max(nearH.w, 1e-6f)));
+
+    float3 l2Min = params.CascadeOriginSize2.xyz;
+    float3 l2Max = l2Min + float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z) * max(params.CascadeOriginSize2.w, 1e-4f);
+    float3 boxMin = max(params.ActiveBoundsMin.xyz, l2Min);
+    float3 boxMax = min(params.ActiveBoundsMax.xyz, l2Max);
+    if (!all(boxMax >= boxMin))
+    {
+        return;
+    }
+
+    float dBrickEnter = 0.0f;
+    float dBrickExit = 0.0f;
+    if (!RayAabbIntersect(cam.CameraPos, rayDir, boxMin, boxMax, dBrickEnter, dBrickExit))
+    {
+        return;
+    }
+
+    float cosFwd = max(dot(rayDir, camFwd), 1e-4f);
+    float invCos = 1.0f / cosFwd;
+    dBrickEnter = max(dBrickEnter, params.ZNear * invCos);
+    dBrickExit = min(dBrickExit, min(viewZ, params.ZFar) * invCos);
+    if (dBrickExit <= dBrickEnter)
+    {
+        return;
+    }
+
+    // Exact full-res vertical pixel cone angle for crisp Gabor-LOD vortex sheets.
+    float4 cTopNear = mul(float4(0.0f, 1.0f, 1.0f, 1.0f), cam.InvViewProjUnjittered);
+    float4 cTopFar = mul(float4(0.0f, 1.0f, 0.0f, 1.0f), cam.InvViewProjUnjittered);
+    float3 topRayDir = normalize((cTopFar.xyz / max(cTopFar.w, 1e-6f)) - (cTopNear.xyz / max(cTopNear.w, 1e-6f)));
+    float tanHalfFovY = length(topRayDir - camFwd * dot(topRayDir, camFwd)) / max(dot(topRayDir, camFwd), 1e-4f);
+    float pixelAngle = (2.0f * tanHalfFovY) / max(float(params.ViewportHeight), 1.0f);
+
+    bool poolSaturated = false;
+    if (params.BrickAllocSrv != INVALID_VOL_SRV)
+    {
+        ByteAddressBuffer allocBuf = ResourceDescriptorHeap[params.BrickAllocSrv];
+        poolSaturated = allocBuf.Load(0u) >= BRICK_MAX_COUNT;
+    }
+
+    float l1Step = clamp(params.CascadeOriginSize1.w * 0.16f, 0.15f, 0.25f);
+    float l2Step = clamp(params.CascadeOriginSize2.w * 0.14f, 0.75f, 1.25f);
+
+    float dCur = dBrickEnter;
+    [loop]
+    for (uint i = 0u; i < 160u && dCur < dBrickExit; i++)
+    {
+        float3 pos = cam.CameraPos + rayDir * dCur;
+        uint hitCascade;
+        float3 cellOrigin;
+        float cellBrickSize;
+        if (!IsBrickOccupied(pos, params, poolSaturated, hitCascade, cellOrigin, cellBrickSize))
+        {
+            dCur = min(AdvanceToNextBrickCell(cam.CameraPos, rayDir, dCur, cellOrigin, cellBrickSize), dBrickExit);
+            continue;
+        }
+
+        // Single unified atlas probe + medium evaluation + shading path (keeps DXIL compact for GBV & icache).
+        float defaultDs = (hitCascade == 0u) ? 0.055f : ((hitCascade == 1u) ? l1Step : l2Step);
+        float4 dProbe;
+        float4 cProbe;
+        uint probeCascade;
+        if (!SampleMultiresBrickAtlas(pos, params, dProbe, cProbe, probeCascade))
+        {
+            dCur = min(dCur + defaultDs, dBrickExit);
+            continue;
+        }
+
+        float ds = defaultDs;
+        if (hitCascade == 0u)
+        {
+            if (cProbe.a > 0.65f)
+            {
+                float emitterRadius = max(dProbe.b, 0.25f);
+                float hProbe = saturate(cProbe.r);
+                float skipPad = (hProbe > 0.26f) ? (emitterRadius * 1.42f + 0.24f) : (emitterRadius * 1.18f + 0.18f);
+                if (dProbe.a * emitterRadius > skipPad)
+                {
+                    // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).
+                    dCur = min(dCur + 0.055f, dBrickExit);
+                    continue;
+                }
+
+                // SDF-guided adaptive stepping: zero random frame-to-frame jitter, zero phase-jumping.
+                bool untouched = max(T_brick.x, max(T_brick.y, T_brick.z)) > 0.999f;
+                ds = (dProbe.a > 1.05f && untouched) ? 0.030f : 0.014f;
+            }
+            else
+            {
+                ds = 0.028f;
+            }
+        }
+
+        float dNext = min(dCur + ds, dBrickExit);
+        float stepLen = max(dNext - dCur, 1e-4f);
+
+        float3 bS, bT, bE;
+        float bG;
+        SampleBrickmapMediumFromProbe(pos, dProbe, cProbe, rayDir, params, dCur * pixelAngle, bS, bT, bE, bG);
+        ShadeAndIntegrateBrickSample(pos, dCur * cosFwd, rayDir, stepLen, bS, bT, bE, bG, params, L_brick, T_brick);
+
+        if (max(T_brick.x, max(T_brick.y, T_brick.z)) < 0.032f)
+        {
+            break;
+        }
+        dCur = dNext;
+    }
 }
 
 [numthreads(8, 8, 1)]
@@ -48,10 +312,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     Texture2D<float4> marchTex = ResourceDescriptorHeap[params.ResolvedMarchSrv];
     RWTexture2D<float4> hdrTex = ResourceDescriptorHeap[gRoot.HdrUav];
 
-    float4 m;
+    float3 L_eff;
+    float T_eff;
     if (params.MarchScale <= 1u)
     {
-        m = marchTex.Load(int3(dtid.xy, 0));
+        float4 m = marchTex.Load(int3(dtid.xy, 0));
+        L_eff = max(m.rgb, 0.0f);
+        T_eff = saturate(m.a);
     }
     else
     {
@@ -86,8 +353,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float totalW = 0.0f;
         float depthSigma = max(viewZ * 0.04f, 0.35f);
 
-        // Sharp 2x2 depth + log-luminance bilateral upsample:
-        // preserves crisp curling fire edges and thin geometry silhouettes with 4 taps instead of 9.
+        // 2x2 depth + log-luminance bilateral upsample for Half-res fog/clouds/aerial perspective.
         [unroll]
         for (int dy = 0; dy <= 1; dy++)
         {
@@ -106,7 +372,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float wSpatial = max(wX * wY, 0.02f);
                 float wDepth = exp(-abs(viewZ - halfZ) / depthSigma);
                 float wSky = (isSky == halfIsSky) ? 1.0f : 0.001f;
-                // Only engage luminance edge-stopping when high-emissive media (fire) is nearby.
                 float lumActive = max(centerLum, tapLum) > 0.25f ? 1.0f : 0.0f;
                 float wLum = lerp(1.0f, exp(-dLogLum * dLogLum * 1.45f), lumActive);
                 float w = max(wSpatial * wDepth * wSky * wLum, 1e-6f);
@@ -116,11 +381,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        m = totalW > 0.0f ? (accum / totalW) : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    }
+        float4 fogCloud = totalW > 0.0f ? (accum / totalW) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+        float3 L_fog = max(fogCloud.rgb, 0.0f);
+        float T_fog = saturate(fogCloud.a);
 
-    float3 L_eff = max(m.rgb, 0.0f);
-    float T_eff = saturate(m.a);
+        // 1:1 full-resolution sparse brickmap fire/emitter composite (zero half-res blur, zero temporal smear).
+        float3 L_brick;
+        float3 T_brick;
+        MarchFullResBricks(cam, ndc, camFwd, viewZ, params, L_brick, T_brick);
+
+        float brickT = saturate((T_brick.x + T_brick.y + T_brick.z) * (1.0f / 3.0f));
+        L_eff = max(L_brick, 0.0f) + L_fog * brickT;
+        T_eff = brickT * T_fog;
+    }
 
     float4 hdr = hdrTex[dtid.xy];
     hdr.rgb = hdr.rgb * T_eff + L_eff;

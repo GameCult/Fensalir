@@ -106,6 +106,7 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly BindlessUav[] marchDepthUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
 
     private readonly int[] resolvedSlotPerFrame;
+    private readonly int[] emitterCountPerFrame;
     private int historyWriteIndex;
     private bool hasMarchHistory;
 
@@ -148,6 +149,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         emitterBuffers = new ID3D12Resource?[frameCount];
         emitterSrvs = new BindlessSrv[frameCount];
         resolvedSlotPerFrame = new int[frameCount];
+        emitterCountPerFrame = new int[frameCount];
         Array.Fill(paramsSrvs, BindlessSrv.Invalid);
         Array.Fill(emitterSrvs, BindlessSrv.Invalid);
         Array.Fill(indirectionSrvs, BindlessSrv.Invalid);
@@ -534,6 +536,8 @@ public sealed unsafe class VolumetricPass : IDisposable
             PrevMarchDepthSrv = marchDepthSrvs[prevHistory].Index,
             HasMarchHistory = useHistory ? 1u : 0u,
             ResolvedMarchSrv = marchHistorySrvs[currHistory].Index,
+            ShadowDataSrv = shadowDataSrv?.Index ?? BindlessSrv.Invalid.Index,
+            LightBufferSrv = lightBufferSrv?.Index ?? BindlessSrv.Invalid.Index,
         };
 
         void* pMapped = null;
@@ -713,6 +717,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         commandList.Dispatch((MarchWidth + 7u) / 8u, (MarchHeight + 7u) / 8u, 1);
 
         resolvedSlotPerFrame[frameSlotIndex] = currHistory;
+        emitterCountPerFrame[frameSlotIndex] = emitterCount;
         historyWriteIndex = prevHistory;
         hasMarchHistory = true;
 
@@ -761,8 +766,21 @@ public sealed unsafe class VolumetricPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
         var resolvedSlot = resolvedSlotPerFrame[frameSlotIndex];
+        var fullResBricks = MarchScale != VolumetricMarchScale.Full && emitterCountPerFrame[frameSlotIndex] > 0;
         marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         marchDepthTex[resolvedSlot]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        if (fullResBricks)
+        {
+            for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
+            {
+                indirectionGrids[c]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            }
+            coarseDensityTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            coarseColorTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            brickDensityAtlas!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            brickColorAtlas!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            brickAllocCounter!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        }
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
         if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
         {
@@ -789,6 +807,18 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         // Leave HdrColor ready for TaaPass and restore all cross-queue resources to Common.
         pbrPass.HdrColor.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        if (fullResBricks)
+        {
+            brickAllocCounter!.Transition(commandList, ResourceStates.Common);
+            brickColorAtlas!.Transition(commandList, ResourceStates.Common);
+            brickDensityAtlas!.Transition(commandList, ResourceStates.Common);
+            coarseColorTex!.Transition(commandList, ResourceStates.Common);
+            coarseDensityTex!.Transition(commandList, ResourceStates.Common);
+            for (var c = VolumetricBrickmapConfig.CascadeCount - 1; c >= 0; c--)
+            {
+                indirectionGrids[c]!.Transition(commandList, ResourceStates.Common);
+            }
+        }
         marchDepthTex[resolvedSlot]!.Transition(commandList, ResourceStates.Common);
         marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.Common);
     }

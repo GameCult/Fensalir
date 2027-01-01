@@ -392,8 +392,8 @@ struct VolumetricFrameParams
 
     uint HasMarchHistory;
     uint ResolvedMarchSrv;
-    uint PadVol0;
-    uint PadVol1;
+    uint ShadowDataSrv;
+    uint LightBufferSrv;
 };
 
 float SampleBlueNoise(uint2 pixel, uint frameIndex, uint srvIdx)
@@ -936,48 +936,78 @@ bool SampleMultiresBrickAtlas(
 
     SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
 
-    if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize0.xyz, params.CascadeOriginSize0.w, params.IndirectionSrv0, 0u, params, clampSamp, dSample, cSample, hitCascade))
+    [loop]
+    for (uint c = 0u; c < 3u; c++)
     {
-        float edgeFade = ComputeCascadeEdgeFade(worldPos, params.CascadeOriginSize0.xyz, params.CascadeOriginSize0.w);
-        if (edgeFade < 0.999f)
+        float3 orig;
+        float bs;
+        uint indSrv;
+        uint unusedUav;
+        GetCascadeInfo(params, c, orig, bs, indSrv, unusedUav);
+        if (TrySampleAtlasBrick(worldPos, orig, bs, indSrv, c, params, clampSamp, dSample, cSample, hitCascade))
         {
-            float4 d1, c1;
-            uint h1;
-            if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w, params.IndirectionSrv1, 1u, params, clampSamp, d1, c1, h1))
+            if (c < 2u)
             {
-                float blend = 1.0f - edgeFade;
-                dSample = lerp(dSample, d1, blend);
-                cSample = lerp(cSample, c1, blend);
+                float edgeFade = ComputeCascadeEdgeFade(worldPos, orig, bs);
+                if (edgeFade < 0.999f)
+                {
+                    float3 origN;
+                    float bsN;
+                    uint indSrvN;
+                    GetCascadeInfo(params, c + 1u, origN, bsN, indSrvN, unusedUav);
+                    float4 dNext, cNext;
+                    uint hNext;
+                    if (TrySampleAtlasBrick(worldPos, origN, bsN, indSrvN, c + 1u, params, clampSamp, dNext, cNext, hNext))
+                    {
+                        float blend = 1.0f - edgeFade;
+                        dSample = lerp(dSample, dNext, blend);
+                        cSample = lerp(cSample, cNext, blend);
+                    }
+                }
             }
+            return true;
         }
-        return true;
-    }
-    if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w, params.IndirectionSrv1, 1u, params, clampSamp, dSample, cSample, hitCascade))
-    {
-        float edgeFade = ComputeCascadeEdgeFade(worldPos, params.CascadeOriginSize1.xyz, params.CascadeOriginSize1.w);
-        if (edgeFade < 0.999f)
-        {
-            float4 d2, c2;
-            uint h2;
-            if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize2.xyz, params.CascadeOriginSize2.w, params.IndirectionSrv2, 2u, params, clampSamp, d2, c2, h2))
-            {
-                float blend = 1.0f - edgeFade;
-                dSample = lerp(dSample, d2, blend);
-                cSample = lerp(cSample, c2, blend);
-            }
-        }
-        return true;
-    }
-    if (TrySampleAtlasBrick(worldPos, params.CascadeOriginSize2.xyz, params.CascadeOriginSize2.w, params.IndirectionSrv2, 2u, params, clampSamp, dSample, cSample, hitCascade))
-    {
-        return true;
     }
 
     return false;
 }
 
-void SampleBrickmapMedium(
+bool RayAabbIntersect(float3 origin, float3 dir, float3 boxMin, float3 boxMax, out float tEnter, out float tExit)
+{
+    float3 invDir = 1.0f / select(abs(dir) > 1e-6f, dir, select(dir >= 0.0f, float3(1e-6f, 1e-6f, 1e-6f), float3(-1e-6f, -1e-6f, -1e-6f)));
+    float3 t0 = (boxMin - origin) * invDir;
+    float3 t1 = (boxMax - origin) * invDir;
+    float3 tMin = min(t0, t1);
+    float3 tMax = max(t0, t1);
+    tEnter = max(max(tMin.x, tMin.y), tMin.z);
+    tExit = min(min(tMax.x, tMax.y), tMax.z);
+    return tExit >= max(tEnter, 0.0f);
+}
+
+// Compute the distance along ray (origin + dir * t) to the next exit face of the brick cell containing t.
+float AdvanceToNextBrickCell(float3 origin, float3 dir, float tCur, float3 cascadeOrigin, float brickSize)
+{
+    float bs = max(brickSize, 1e-4f);
+    float3 pos = origin + dir * tCur;
+    float3 rel = (pos - cascadeOrigin) / bs;
+    float3 cell = floor(rel);
+    float3 cellMin = cascadeOrigin + cell * bs;
+    float3 cellMax = cellMin + bs;
+
+    float3 invDir = 1.0f / select(abs(dir) > 1e-6f, dir, select(dir >= 0.0f, float3(1e-6f, 1e-6f, 1e-6f), float3(-1e-6f, -1e-6f, -1e-6f)));
+    float3 tTarget = select(dir >= 0.0f, cellMax, cellMin);
+    float3 tPlane = (tTarget - origin) * invDir;
+
+    // Ignore axes nearly parallel to the ray to avoid degenerate 0-length jumps.
+    tPlane = select(abs(dir) > 1e-6f, tPlane, float3(1e9f, 1e9f, 1e9f));
+    float tExit = min(min(tPlane.x, tPlane.y), tPlane.z);
+    return max(tExit, tCur) + 0.002f;
+}
+
+void SampleBrickmapMediumFromProbe(
     float3 worldPos,
+    float4 dProbe,
+    float4 cProbe,
     float3 viewDir,
     VolumetricFrameParams params,
     float coneWidth,
@@ -991,24 +1021,7 @@ void SampleBrickmapMedium(
     emission = 0.0f;
     phaseG = 0.45f;
 
-    if (params.BrickEnabled == 0u ||
-        params.BrickDensitySrv == INVALID_VOL_SRV ||
-        params.BrickColorSrv == INVALID_VOL_SRV)
-    {
-        return;
-    }
-
     float elapsed = params.TimeSeconds;
-
-    // Smooth-SDF probe at worldPos to recover the actual emitterRadius in meters.
-    float4 dProbe;
-    float4 cProbe;
-    uint probeCascade;
-    if (!SampleMultiresBrickAtlas(worldPos, params, dProbe, cProbe, probeCascade))
-    {
-        return;
-    }
-
     float emitterRadius = max(dProbe.b, 0.25f);
     bool isWoodFlame = cProbe.a > 0.65f;
 
@@ -1108,43 +1121,42 @@ void SampleBrickmapMedium(
             float taperBias = lerp(-0.04f, 0.22f, heightFrac * heightFrac);
             float warpedDist = clamp(smoothDist + taperBias, 0.0f, 1.5f);
 
-            // Razor-crisp 3% flame front sheet boundary (zero speckly red noise flakes, zero chalky blur).
-            flameMask = smoothstep(0.875f, 0.845f, warpedDist);
+            // Razor-crisp glowing flame front sheet boundary (zero speckly flakes, zero chalky blur).
+            flameMask = smoothstep(0.870f, 0.835f, warpedDist);
             if (flameMask > 0.005f)
             {
                 // Monotonic upward blackbody cooling + blazing incandescent white-yellow base bed
-                // carved by rich fiery orange-red folded valleys:
-                // upper curling tongues and tips are strictly capped below yellow so they stay
-                // deeply saturated fiery orange-red (never re-brightening to yellow with a painted outline).
-                float maxHeat = lerp(1.0f, 0.40f, pow(max(heightFrac, 0.0f), 0.82f));
-                float innerFoldMask = smoothstep(0.845f, 0.54f, warpedDist);
-                float foldCrest = clamp((dProbe.a - dSample.a) * 2.55f, -0.58f, 0.48f) * innerFoldMask;
-                float sdfCore = saturate((0.865f - warpedDist) / 0.46f);
-                float baseBoost = lerp(0.42f, 0.0f, smoothstep(0.08f, 0.30f, heightFrac)) * innerFoldMask;
-                float rawHeat = saturate(sdfCore * 0.74f + baseBoost + foldCrest * lerp(1.00f, 0.48f, heightFrac));
+                // carved by rich luminous fiery orange-red folded valleys:
+                // upper curling tongues and tips stay deeply saturated fiery orange-red.
+                float maxHeat = lerp(1.0f, 0.42f, pow(max(heightFrac, 0.0f), 0.85f));
+                float innerFoldMask = smoothstep(0.842f, 0.53f, warpedDist);
+                float foldCrest = clamp((dProbe.a - dSample.a) * 2.25f, -0.50f, 0.46f) * innerFoldMask;
+                float sdfCore = saturate((0.862f - warpedDist) / 0.46f);
+                float baseBoost = lerp(0.44f, 0.0f, smoothstep(0.07f, 0.31f, heightFrac)) * innerFoldMask;
+                float rawHeat = saturate(sdfCore * 0.74f + baseBoost + foldCrest * lerp(0.98f, 0.46f, heightFrac));
                 float heat = min(rawHeat, maxHeat);
 
                 // 5-stop incandescent wood-fire ramp calibrated INSIDE Blender 5.1 OCIO ACES 2.0
-                // (Exposure 1.35 + Cut 18 bloom): zero blue below coreCol avoids peach/salmon shift,
-                // giving vivid crimson-orange rims, electric canary-yellow midbands, and white-yellow core crests.
-                float3 emberCol      = float3(0.45f, 0.012f, 0.0f);
-                float3 orangeCol     = float3(1.18f, 0.095f, 0.0f);
-                float3 goldOrangeCol = float3(1.85f, 0.480f, 0.0f);
-                float3 yellowCol     = float3(2.45f, 1.880f, 0.0f);
-                float3 coreCol       = float3(6.20f, 5.800f, 0.38f);
+                // (Exposure 1.35 + Cut 18 bloom): vivid glowing crimson-orange rims, electric
+                // canary-yellow midbands, and incandescent white-yellow core crests (no peach drift).
+                float3 emberCol      = float3(0.50f, 0.014f, 0.0f);
+                float3 orangeCol     = float3(1.30f, 0.105f, 0.0f);
+                float3 goldOrangeCol = float3(2.05f, 0.500f, 0.0f);
+                float3 yellowCol     = float3(2.60f, 1.980f, 0.0f);
+                float3 coreCol       = float3(6.80f, 6.200f, 0.42f);
                 float3 flameRgb;
                 if (heat < 0.22f)
                     flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.22f, heat));
-                else if (heat < 0.46f)
-                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.22f, 0.46f, heat));
+                else if (heat < 0.47f)
+                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.22f, 0.47f, heat));
                 else if (heat < 0.84f)
-                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.46f, 0.84f, heat));
+                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.47f, 0.84f, heat));
                 else
                     flameRgb = lerp(yellowCol, coreCol, smoothstep(0.84f, 0.98f, heat));
 
-                // Crisp opaque curling plasma sheets (optExt = 40.0, l0Step = 0.028m) paired with
-                // half-res volumetric temporal AA: razor-clean tips, zero stipple, fast early-out.
-                optExt = flameMask * 40.0f;
+                // Luminous opaque full-res laminar plasma sheets (optExt = 34.0, ds = 0.014m -> tau = 0.48/step):
+                // blocks muddy brick bleed-through while staying silky smooth with zero stipple.
+                optExt = flameMask * 34.0f;
                 float sourceScale = max(dSample.r, 0.2f) * (flameBoost * 0.125f);
                 flameEmission = flameRgb * (sourceScale * optExt);
             }
@@ -1154,37 +1166,37 @@ void SampleBrickmapMedium(
         // fading from warm amber-gold near the flame to soft grey-amber away from the flame.
         float sExt = 0.0f;
         float3 smokeEm = 0.0f;
-        if (flameMask < 0.65f && probeHeight > 0.28f)
+        if (flameMask < 0.65f && probeHeight > 0.26f)
         {
             float baseRSmoke = max(emitterRadius, 0.12f);
             float distSmoke = dProbe.a * emitterRadius;
-            if (distSmoke > baseRSmoke * 0.62f && distSmoke < baseRSmoke * 1.42f + 0.24f)
+            if (distSmoke > baseRSmoke * 0.60f && distSmoke < baseRSmoke * 1.48f + 0.28f)
             {
                 float4 dS1;
                 float4 cS1;
                 uint hS1;
-                float smokeLean = saturate((probeHeight - 0.26f) / 0.56f);
-                float wave = sin(probeHeight * 8.0f - elapsed * 2.1f) * 0.065f + cos(probeHeight * 12.1f - elapsed * 3.0f) * 0.028f;
-                float3 stage2Curl = float3(flameCurl2.x, flameCurl2.y * 0.45f, flameCurl2.z) * lerp(0.065f, 0.145f, smokeLean);
-                float3 smokePos = p1 - stage2Curl + float3(0.03f, -0.05f, -(0.18f * smokeLean + wave));
+                float smokeLean = saturate((probeHeight - 0.24f) / 0.56f);
+                float wave = sin(probeHeight * 8.0f - elapsed * 2.1f) * 0.068f + cos(probeHeight * 12.1f - elapsed * 3.0f) * 0.030f;
+                float3 stage2Curl = float3(flameCurl2.x, flameCurl2.y * 0.45f, flameCurl2.z) * lerp(0.068f, 0.155f, smokeLean);
+                float3 smokePos = p1 - stage2Curl + float3(0.03f, -0.05f, -(0.20f * smokeLean + wave));
                 if (SampleMultiresBrickAtlas(smokePos, params, dS1, cS1, hS1) && dS1.a < 1.49f && cS1.a > 0.65f)
                 {
                     float heightFracS1 = saturate(cS1.r);
-                    if (heightFracS1 > 0.28f)
+                    if (heightFracS1 > 0.26f)
                     {
                         float taperBiasS1 = lerp(-0.02f, 0.15f, heightFracS1 * heightFracS1);
                         float warpedDistS1 = clamp(dS1.a + taperBiasS1, 0.0f, 1.5f);
-                        if (warpedDistS1 > 0.80f && warpedDistS1 < 1.45f)
+                        if (warpedDistS1 > 0.78f && warpedDistS1 < 1.48f)
                         {
-                            float smokeBand = smoothstep(0.80f, 0.94f, warpedDistS1) * smoothstep(1.45f, 0.98f, warpedDistS1);
-                            float smokeHeight = smoothstep(0.28f, 0.50f, heightFracS1) * smoothstep(1.0f, 0.72f, heightFracS1);
-                            float filament = saturate(0.42f + abs(flameCurl2.x * 1.5f - flameCurl1.z * 1.1f) * 1.20f);
+                            float smokeBand = smoothstep(0.78f, 0.94f, warpedDistS1) * smoothstep(1.48f, 0.98f, warpedDistS1);
+                            float smokeHeight = smoothstep(0.26f, 0.48f, heightFracS1) * smoothstep(1.0f, 0.70f, heightFracS1);
+                            float filament = saturate(0.45f + abs(flameCurl2.x * 1.5f - flameCurl1.z * 1.1f) * 1.25f);
                             float smokeMask = smokeBand * smokeHeight * filament * (1.0f - flameMask);
                             if (smokeMask > 0.005f)
                             {
-                                float awayFade = saturate((warpedDistS1 - 0.82f) / 0.52f);
-                                float3 smokeCol = lerp(float3(1.55f, 0.62f, 0.12f), float3(0.45f, 0.36f, 0.28f), awayFade);
-                                sExt = smokeMask * 3.10f;
+                                float awayFade = saturate((warpedDistS1 - 0.80f) / 0.54f);
+                                float3 smokeCol = lerp(float3(1.85f, 0.72f, 0.14f), float3(0.48f, 0.36f, 0.26f), awayFade);
+                                sExt = smokeMask * 4.50f;
                                 smokeEm = smokeCol * sExt;
                             }
                         }
@@ -1270,6 +1282,39 @@ void SampleBrickmapMedium(
     }
 }
 
+void SampleBrickmapMedium(
+    float3 worldPos,
+    float3 viewDir,
+    VolumetricFrameParams params,
+    float coneWidth,
+    out float3 sigmaS,
+    out float3 sigmaT,
+    out float3 emission,
+    out float phaseG)
+{
+    sigmaS = 0.0f;
+    sigmaT = 0.0f;
+    emission = 0.0f;
+    phaseG = 0.45f;
+
+    if (params.BrickEnabled == 0u ||
+        params.BrickDensitySrv == INVALID_VOL_SRV ||
+        params.BrickColorSrv == INVALID_VOL_SRV)
+    {
+        return;
+    }
+
+    float4 dProbe;
+    float4 cProbe;
+    uint probeCascade;
+    if (!SampleMultiresBrickAtlas(worldPos, params, dProbe, cProbe, probeCascade))
+    {
+        return;
+    }
+
+    SampleBrickmapMediumFromProbe(worldPos, dProbe, cProbe, viewDir, params, coneWidth, sigmaS, sigmaT, emission, phaseG);
+}
+
 // 4-tap Beer-Lambert sun shadow march through the multiresolution sparse brickmap (O(1) empty skip).
 float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams params)
 {
@@ -1283,7 +1328,7 @@ float SampleBrickShadow(float3 worldPos, float3 sunDir, VolumetricFrameParams pa
     static const float stepLengths[4] = { 0.5f, 0.75f, 1.5f, 2.5f };
 
     float tau = 0.0f;
-    [unroll]
+    [loop]
     for (int i = 0; i < 4; i++)
     {
         float3 p = worldPos + sunDir * stepDists[i];

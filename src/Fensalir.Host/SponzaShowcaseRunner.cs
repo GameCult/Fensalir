@@ -1308,40 +1308,40 @@ public static class SponzaShowcaseRunner
 
             // 1. Commanding tall asymmetric S-curving main flame plume (unified roaring core -> slender curling crown).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.02f, -0.01f, 0.00f),
+                basePos + Local(-0.02f, -0.01f, 0.02f),
                 basePos + Local(-0.03f, 1.18f, -0.01f),
-                baseRadius: 0.21f,
+                baseRadius: 0.175f,
                 tipRadius: 0.036f,
                 tempK: 2780f,
                 density: 1.24f,
                 emissiveBoost: 8.5f));
 
-            // 2. Wide roaring left fuel-bed & rising left-shoulder flame tongue (cohesive flank, no boxy drop-off).
+            // 2. Discrete roaring left fuel-bed flamelet & rising left-shoulder tongue (staggered X/Y/Z).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.18f, -0.02f, -0.03f),
-                basePos + Local(-0.16f, 0.56f, 0.01f),
-                baseRadius: 0.195f,
-                tipRadius: 0.040f,
+                basePos + Local(-0.20f, -0.04f, -0.05f),
+                basePos + Local(-0.17f, 0.54f, 0.02f),
+                baseRadius: 0.145f,
+                tipRadius: 0.038f,
                 tempK: 2720f,
                 density: 1.22f,
                 emissiveBoost: 8.2f));
 
-            // 3. Wide roaring center-front incandescent combustion core filling the stone basin.
+            // 3. Discrete center-front incandescent fuel-bed tongue tucked inside the basin rim.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.01f, -0.03f, -0.06f),
-                basePos + Local(0.05f, 0.42f, -0.01f),
-                baseRadius: 0.23f,
-                tipRadius: 0.072f,
+                basePos + Local(0.02f, -0.05f, -0.10f),
+                basePos + Local(0.04f, 0.38f, -0.03f),
+                baseRadius: 0.155f,
+                tipRadius: 0.055f,
                 tempK: 2820f,
                 density: 1.26f,
                 emissiveBoost: 8.7f));
 
-            // 4. Wide roaring right fuel-bed crown filling the stone basin rim.
+            // 4. Discrete roaring right fuel-bed lobe staggered deeper behind the rim.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.18f, -0.02f, 0.02f),
-                basePos + Local(0.26f, 0.34f, 0.03f),
-                baseRadius: 0.19f,
-                tipRadius: 0.046f,
+                basePos + Local(0.19f, -0.03f, 0.05f),
+                basePos + Local(0.25f, 0.36f, 0.03f),
+                baseRadius: 0.140f,
+                tipRadius: 0.042f,
                 tempK: 2700f,
                 density: 1.22f,
                 emissiveBoost: 8.0f));
@@ -1350,7 +1350,7 @@ public static class SponzaShowcaseRunner
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 basePos + Local(0.08f, 0.06f, 0.01f),
                 basePos + Local(0.26f, 0.88f, 0.03f),
-                baseRadius: 0.125f,
+                baseRadius: 0.120f,
                 tipRadius: 0.034f,
                 tempK: 2580f,
                 density: 1.18f,

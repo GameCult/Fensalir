@@ -1125,7 +1125,7 @@ void SampleBrickmapMediumFromProbe(
         float whip1 = pow(max(heightFrac, 0.02f), 0.90f);
         float3 q1 = worldPos * float3(2.35f, 1.30f, 2.35f) - float3(0.0f, elapsed * 1.25f, 0.0f);
         flameCurl1 = Tri3D(q1, q1 * 1.61803398875f + float3(2.3f, -elapsed * 0.75f, 1.7f));
-        float amp1 = lerp(0.066f, 0.165f, whip1);
+        float amp1 = lerp(0.054f, 0.155f, whip1);
         float3 warp1 = float3(flameCurl1.x, flameCurl1.y * 0.60f, flameCurl1.z) * amp1;
         warp1.xz += bulkSway * lerp(0.010f, 0.036f, whip1);
         warp1.z += sCurve * 0.072f;
@@ -1141,24 +1141,26 @@ void SampleBrickmapMediumFromProbe(
             float3 coord2 = mul(ROT3_A, p1 * float3(4.90f, 2.85f, 4.90f) - float3(0.0f, elapsed * 2.10f, 0.0f));
             float3 rawCurl2 = Tri3D(coord2, coord2 * 1.61803398875f + float3(-1.9f, -elapsed * 1.28f, 3.1f));
             flameCurl2 = mul(rawCurl2, ROT3_A);
-            float amp2 = lerp(0.068f, 0.052f, smoothstep(0.52f, 0.94f, heightFrac)) * g2;
+            float amp2 = lerp(0.046f, 0.055f, smoothstep(0.20f, 0.48f, heightFrac))
+                       * lerp(1.00f, 0.84f, smoothstep(0.55f, 0.94f, heightFrac)) * g2;
             p2 = p1 - float3(flameCurl2.x, flameCurl2.y * 0.62f, flameCurl2.z) * amp2;
         }
 
         // Octave 3: Fine lacy fuel-bed & mid-body plasma curls.
-        // Strongest in lower-mid body (heightFrac < 0.55) and C1-zero above 0.68 and at baseR + 0.22f.
+        // Peak INSIDE the lower-mid belly (dProbe.a < 0.72) for razor-sharp incandescent folds;
+        // taper gently at the outer rim so outer tongues stay connected with zero detached slivers or rim hairlines.
         float wF3 = coneWidth * 8.8f;
         float g3 = exp(-4.934802f * wF3 * wF3);
         float3 p3 = p2;
-        if (g3 > 0.08f && heightFrac < 0.68f && distApprox < baseR + 0.22f)
+        if (g3 > 0.08f && heightFrac < 0.62f && distApprox < baseR + 0.22f)
         {
             float3 coord3 = mul(ROT3_B, p2 * float3(8.80f, 5.40f, 8.80f) - float3(0.0f, elapsed * 3.10f, 0.0f));
             float3 rawCurl3 = Tri3D(coord3, coord3 * 1.61803398875f + float3(3.7f, -elapsed * 1.80f, -2.1f));
             flameCurl3 = mul(rawCurl3, ROT3_B);
-            float heightWeight = smoothstep(0.68f, 0.22f, heightFrac);
+            float heightWeight = smoothstep(0.62f, 0.36f, heightFrac);
             float distWeight = smoothstep(baseR + 0.22f, baseR + 0.02f, distApprox);
-            float edgeWeight = lerp(0.84f, 1.12f, smoothstep(0.24f, 0.85f, dProbe.a));
-            float amp3 = 0.030f * heightWeight * distWeight * edgeWeight * g3;
+            float innerEdgeWeight = lerp(1.14f, 0.42f, smoothstep(0.54f, 0.88f, dProbe.a));
+            float amp3 = 0.044f * heightWeight * distWeight * innerEdgeWeight * g3;
             p3 = p2 - float3(flameCurl3.x, flameCurl3.y * 0.60f, flameCurl3.z) * amp3;
         }
 
@@ -1215,43 +1217,44 @@ void SampleBrickmapMediumFromProbe(
             if (flameMask > 0.005f)
             {
                 // Diffusion-flame sheet structure (Nguyen, Fedkiw & Jensen 2002):
-                // Outer mantle & upper curling tongues burn saturated translucent fiery orange-gold;
-                // fold-carved fuel-bed troughs drop into glowing orange-red while crests blaze electric canary-yellow.
-                // Clamp high yellow heat cleanly away from dim upper/grazing pixels so yellow over stone never reads olive-green.
-                float maxHeat = lerp(1.0f, 0.56f, pow(max(heightFrac, 0.0f), 0.72f));
-                float coreDist = smoothstep(0.865f, 0.255f, warpedDist);
-                float innerMantle = smoothstep(0.868f, 0.530f, warpedDist);
+                // Outer mantle & upper curling tongues burn saturated translucent fiery orange-red;
+                // tight internal fold ridges blaze electric incandescent white-hot yellow while troughs drop into glowing orange-red/amber.
+                // Clamp high yellow heat cleanly away from dim upper/grazing pixels so thin flame over stone never reads olive/ochre.
+                float maxHeat = lerp(1.0f, 0.48f, pow(max(heightFrac, 0.0f), 0.72f));
+                float coreDist = smoothstep(0.865f, 0.240f, warpedDist);
+                float innerMantle = smoothstep(0.868f, 0.520f, warpedDist);
                 float foldRaw = dProbe.a - dSample.a;
-                float foldMod = smoothstep(-0.09f, 0.17f, foldRaw);
-                float bedCrest = lerp(0.08f, 1.0f, smoothstep(-0.03f, 0.17f, foldRaw));
-                float bedHeat = lerp(0.18f, 0.0f, smoothstep(0.05f, 0.44f, heightFrac)) * bedCrest;
-                float edgeClamp = lerp(0.24f, 1.0f, smoothstep(0.15f, 0.75f, flameMask)) * lerp(0.16f, 1.0f, innerMantle);
-                float upperHeatGate = lerp(0.56f, 1.0f, smoothstep(0.68f, 0.25f, heightFrac));
-                float rawHeat = saturate((coreDist * 0.84f + bedHeat) * lerp(0.22f, 1.35f, foldMod) * edgeClamp * upperHeatGate);
+                float crestSharp = smoothstep(-0.010f, 0.072f, foldRaw);
+                float foldMod = smoothstep(-0.028f, 0.078f, foldRaw);
+                float bedCrest = lerp(0.03f, 1.0f, crestSharp);
+                float bedHeat = lerp(0.28f, 0.0f, smoothstep(0.06f, 0.56f, heightFrac)) * bedCrest;
+                float edgeClamp = lerp(0.22f, 1.0f, smoothstep(0.18f, 0.76f, flameMask)) * lerp(0.16f, 1.0f, innerMantle);
+                float upperHeatGate = lerp(0.44f, 1.0f, smoothstep(0.56f, 0.28f, heightFrac));
+                float rawHeat = saturate((coreDist * 0.78f + bedHeat) * lerp(0.12f, 1.56f, foldMod) * edgeClamp * upperHeatGate);
                 float heat = min(rawHeat, maxHeat);
 
-                // 5-stop ACES 2.0 ramp calibrated to fire_ref.jpg's saturated fiery-orange -> gold -> canary-yellow.
-                float3 emberCol      = float3(1.26f, 0.052f, 0.000f);
-                float3 orangeCol     = float3(2.15f, 0.380f, 0.000f);
-                float3 goldCol       = float3(2.60f, 1.150f, 0.000f);
-                float3 yellowCol     = float3(3.10f, 2.420f, 0.000f);
-                float3 coreCol       = float3(3.95f, 3.450f, 0.025f);
+                // 5-stop ACES 2.0 ramp: saturated fiery orange -> golden-amber -> blazing incandescent white-hot yellow crests ONLY above 0.78.
+                float3 emberCol      = float3(1.24f, 0.048f, 0.000f);
+                float3 orangeCol     = float3(2.08f, 0.310f, 0.000f);
+                float3 goldCol       = float3(2.55f, 1.020f, 0.000f);
+                float3 yellowCol     = float3(3.55f, 2.950f, 0.000f);
+                float3 coreCol       = float3(5.85f, 5.250f, 0.140f);
                 float3 flameRgb;
-                if (heat < 0.23f)
-                    flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.23f, heat));
-                else if (heat < 0.46f)
-                    flameRgb = lerp(orangeCol, goldCol, smoothstep(0.23f, 0.46f, heat));
-                else if (heat < 0.69f)
-                    flameRgb = lerp(goldCol, yellowCol, smoothstep(0.46f, 0.69f, heat));
+                if (heat < 0.26f)
+                    flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.26f, heat));
+                else if (heat < 0.54f)
+                    flameRgb = lerp(orangeCol, goldCol, smoothstep(0.26f, 0.54f, heat));
+                else if (heat < 0.78f)
+                    flameRgb = lerp(goldCol, yellowCol, smoothstep(0.54f, 0.78f, heat));
                 else
-                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.69f, 0.94f, heat));
+                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.78f, 0.96f, heat));
 
                 // Translucent luminous plasma optical depth (11.8-13.8 m^-1):
-                // lets 2-3 overlapping curled plasma sheets sum luminously into incandescent ridges
+                // lets 2-3 overlapping curled plasma sheets sum luminously into crisp incandescent ridges
                 // while outer tongues stay saturated translucent fiery orange (zero opaque red wax).
                 float sigmaExt = lerp(13.8f, 11.8f, heightFrac);
                 optExt = flameMask * sigmaExt;
-                float sheetIntensity = lerp(0.88f, 1.09f, saturate(coreDist * 0.50f + foldMod * 0.50f));
+                float sheetIntensity = lerp(0.80f, 1.22f, saturate(coreDist * 0.30f + crestSharp * 0.70f));
                 float emissionScale = sigmaExt * clamp(dSample.r, 0.92f, 1.08f) * sheetIntensity;
                 flameEmission = flameRgb * (emissionScale * flameMask);
             }

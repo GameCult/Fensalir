@@ -412,7 +412,7 @@ public sealed class CutP1aPatinaGpuTests
 
     [Fact]
     [Trait("Category", "Gpu")]
-    public unsafe void PatinaMipGenerator_LinearSrgbNormalAndScalar_ProducesUnitNormalsAndExactBoxMips_ZeroGbvErrors()
+    public void PatinaMipGenerator_LinearSrgbNormalAndScalar_ProducesUnitNormalsAndExactBoxMips_ZeroGbvErrors()
     {
         const uint size = 64u;
         var mipCount = PatinaMipGenerator.ComputeMipCount(size, size);
@@ -584,7 +584,7 @@ public sealed class CutP1aPatinaGpuTests
         foreach (var u in scalarUavs) bindless.Free(u);
     }
 
-    private static unsafe D3D12TrackedResource CreateMipTexture(
+    private static D3D12TrackedResource CreateMipTexture(
         FensalirDevice device,
         FrameRing frameRing,
         BindlessHeap bindless,

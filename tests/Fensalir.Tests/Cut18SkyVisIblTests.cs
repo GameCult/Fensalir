@@ -16,10 +16,10 @@ public sealed class Cut18SkyVisIblTests
     private const uint Height = 128;
 
     [Fact]
-    public void FrameLightingDataGpu_SizeIs112Bytes_16ByteAligned()
+    public void FrameLightingDataGpu_SizeIs160Bytes_16ByteAligned()
     {
         var size = Marshal.SizeOf<FrameLightingDataGpu>();
-        Assert.Equal(112, size);
+        Assert.Equal(160, size);
         Assert.Equal(0, size % 16);
     }
 

@@ -1004,6 +1004,31 @@ float AdvanceToNextBrickCell(float3 origin, float3 dir, float tCur, float3 casca
     return max(tExit, tCur) + 0.002f;
 }
 
+// Exact antiderivative of smoothstep(0, 1, u) = 3u^2 - 2u^3:
+// G(u) = 0 for u <= 0; u^3 - 0.5*u^4 for u in (0,1); 0.5 + (u - 1) for u >= 1.
+float SmoothstepAntiderivative(float u)
+{
+    if (u <= 0.0f) return 0.0f;
+    if (u >= 1.0f) return 0.5f + (u - 1.0f);
+    float u2 = u * u;
+    return u2 * u * (1.0f - 0.5f * u);
+}
+
+// Analytic mean of smoothstep(edge0, edge1, s) over linear segment s in [sFront, sBack].
+// Works for both increasing (edge1 > edge0) and decreasing (edge0 > edge1) ramps.
+float PreIntegratedSmoothstep(float edge0, float edge1, float sFront, float sBack)
+{
+    float invSpan = 1.0f / (edge1 - edge0);
+    float u0 = (sFront - edge0) * invSpan;
+    float u1 = (sBack - edge0) * invSpan;
+    float du = u1 - u0;
+    if (abs(du) < 1e-4f)
+    {
+        return smoothstep(0.0f, 1.0f, 0.5f * (u0 + u1));
+    }
+    return (SmoothstepAntiderivative(u1) - SmoothstepAntiderivative(u0)) / du;
+}
+
 void SampleBrickmapMediumFromProbe(
     float3 worldPos,
     float4 dProbe,
@@ -1011,11 +1036,17 @@ void SampleBrickmapMediumFromProbe(
     float3 viewDir,
     VolumetricFrameParams params,
     float coneWidth,
+    bool hasPrevWarped,
+    float prevWarpedDist,
+    out float outWarpedDist,
+    out bool outHasWarped,
     out float3 sigmaS,
     out float3 sigmaT,
     out float3 emission,
     out float phaseG)
 {
+    outWarpedDist = 1.5f;
+    outHasWarped = false;
     sigmaS = 0.0f;
     sigmaT = 0.0f;
     emission = 0.0f;
@@ -1120,45 +1151,51 @@ void SampleBrickmapMediumFromProbe(
             // Zero raw Tri3D/noise scalar values ever enter density, distance, color, or heat.
             float taperBias = lerp(-0.04f, 0.22f, heightFrac * heightFrac);
             float warpedDist = clamp(smoothDist + taperBias, 0.0f, 1.5f);
+            outWarpedDist = warpedDist;
+            outHasWarped = true;
 
-            // Razor-crisp glowing flame front sheet boundary (zero speckly flakes, zero chalky blur).
-            flameMask = smoothstep(0.870f, 0.835f, warpedDist);
+            // Analytic 1D pre-integrated flame front sheet boundary over [prevWarpedDist, warpedDist]
+            // (Engel, Kraus & Ertl 2001; Rottger et al. 2000) — eliminates Nyquist contour slicing.
+            flameMask = hasPrevWarped
+                ? PreIntegratedSmoothstep(0.870f, 0.835f, prevWarpedDist, warpedDist)
+                : smoothstep(0.870f, 0.835f, warpedDist);
             if (flameMask > 0.005f)
             {
-                // Monotonic upward blackbody cooling + blazing incandescent white-yellow base bed
-                // carved by rich luminous fiery orange-red folded valleys:
-                // upper curling tongues and tips stay deeply saturated fiery orange-red.
-                float maxHeat = lerp(1.0f, 0.42f, pow(max(heightFrac, 0.0f), 0.85f));
-                float innerFoldMask = smoothstep(0.842f, 0.53f, warpedDist);
-                float foldCrest = clamp((dProbe.a - dSample.a) * 2.25f, -0.50f, 0.46f) * innerFoldMask;
+                // Monotonic upward blackbody cooling + blazing incandescent yellow-white core folds
+                // carved by deep fiery orange-red troughs (pure warped-SDF geometry):
+                // upper curling tongues stay fiery orange-red; overlapping inner creases glow canary yellow.
+                float maxHeat = lerp(1.0f, 0.56f, pow(max(heightFrac, 0.0f), 0.78f));
+                float innerFoldMask = smoothstep(0.855f, 0.54f, warpedDist);
+                float foldCrest = clamp((dProbe.a - dSample.a) * 3.40f, -0.78f, 0.62f) * innerFoldMask;
                 float sdfCore = saturate((0.862f - warpedDist) / 0.46f);
-                float baseBoost = lerp(0.44f, 0.0f, smoothstep(0.07f, 0.31f, heightFrac)) * innerFoldMask;
-                float rawHeat = saturate(sdfCore * 0.74f + baseBoost + foldCrest * lerp(0.98f, 0.46f, heightFrac));
+                float baseBoost = lerp(0.28f, 0.0f, smoothstep(0.05f, 0.28f, heightFrac)) * innerFoldMask;
+                float rawHeat = saturate(sdfCore * 0.66f + baseBoost + foldCrest * lerp(1.22f, 0.72f, heightFrac));
                 float heat = min(rawHeat, maxHeat);
 
                 // 5-stop incandescent wood-fire ramp calibrated INSIDE Blender 5.1 OCIO ACES 2.0
-                // (Exposure 1.35 + Cut 18 bloom): vivid glowing crimson-orange rims, electric
-                // canary-yellow midbands, and incandescent white-yellow core crests (no peach drift).
-                float3 emberCol      = float3(0.50f, 0.014f, 0.0f);
-                float3 orangeCol     = float3(1.30f, 0.105f, 0.0f);
-                float3 goldOrangeCol = float3(2.05f, 0.500f, 0.0f);
-                float3 yellowCol     = float3(2.60f, 1.980f, 0.0f);
-                float3 coreCol       = float3(6.80f, 6.200f, 0.42f);
+                // (Exposure 1.35 + Cut 18 bloom): vivid fiery crimson/orange below ACES salmon rolloff,
+                // electric canary-yellow mid/overlap (zero blue on first 4 stops), blazing yellow-white core.
+                float3 emberCol      = float3(0.95f, 0.015f, 0.0f);
+                float3 orangeCol     = float3(2.15f, 0.125f, 0.0f);
+                float3 goldOrangeCol = float3(3.05f, 0.620f, 0.0f);
+                float3 yellowCol     = float3(3.60f, 2.850f, 0.0f);
+                float3 coreCol       = float3(7.20f, 6.750f, 0.14f);
                 float3 flameRgb;
                 if (heat < 0.22f)
                     flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.22f, heat));
-                else if (heat < 0.47f)
-                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.22f, 0.47f, heat));
-                else if (heat < 0.84f)
-                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.47f, 0.84f, heat));
+                else if (heat < 0.48f)
+                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.22f, 0.48f, heat));
+                else if (heat < 0.80f)
+                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.48f, 0.80f, heat));
                 else
-                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.84f, 0.98f, heat));
+                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.80f, 0.98f, heat));
 
-                // Luminous opaque full-res laminar plasma sheets (optExt = 34.0, ds = 0.014m -> tau = 0.48/step):
-                // blocks muddy brick bleed-through while staying silky smooth with zero stipple.
-                optExt = flameMask * 34.0f;
-                float sourceScale = max(dSample.r, 0.2f) * (flameBoost * 0.125f);
-                flameEmission = flameRgb * (sourceScale * optExt);
+                // Intermediate optical-depth luminous wood fire (Nguyen, Fedkiw & Jensen 2002; Wrenninge 2012):
+                // optExt = 5.5 m^-1 -> tau ~ 0.4 on thin tongues, ~1.1-2.3 across full 0.45m flame so
+                // overlapping 3D folds sum luminously while single outer tongues stay translucent fiery orange-red.
+                optExt = flameMask * 5.5f;
+                float emissionScale = max(dSample.r, 0.2f) * (flameBoost * 0.125f) * 6.0f;
+                flameEmission = flameRgb * (emissionScale * flameMask);
             }
         }
 
@@ -1195,8 +1232,8 @@ void SampleBrickmapMediumFromProbe(
                             if (smokeMask > 0.005f)
                             {
                                 float awayFade = saturate((warpedDistS1 - 0.80f) / 0.54f);
-                                float3 smokeCol = lerp(float3(1.85f, 0.72f, 0.14f), float3(0.48f, 0.36f, 0.26f), awayFade);
-                                sExt = smokeMask * 4.50f;
+                                float3 smokeCol = lerp(float3(1.95f, 0.72f, 0.12f), float3(0.46f, 0.34f, 0.24f), awayFade);
+                                sExt = smokeMask * 5.50f;
                                 smokeEm = smokeCol * sExt;
                             }
                         }
@@ -1282,16 +1319,22 @@ void SampleBrickmapMediumFromProbe(
     }
 }
 
-void SampleBrickmapMedium(
+void SampleBrickmapMediumPreInt(
     float3 worldPos,
     float3 viewDir,
     VolumetricFrameParams params,
     float coneWidth,
+    bool hasPrevWarped,
+    float prevWarpedDist,
+    out float outWarpedDist,
+    out bool outHasWarped,
     out float3 sigmaS,
     out float3 sigmaT,
     out float3 emission,
     out float phaseG)
 {
+    outWarpedDist = 1.5f;
+    outHasWarped = false;
     sigmaS = 0.0f;
     sigmaT = 0.0f;
     emission = 0.0f;
@@ -1312,7 +1355,28 @@ void SampleBrickmapMedium(
         return;
     }
 
-    SampleBrickmapMediumFromProbe(worldPos, dProbe, cProbe, viewDir, params, coneWidth, sigmaS, sigmaT, emission, phaseG);
+    SampleBrickmapMediumFromProbe(
+        worldPos, dProbe, cProbe, viewDir, params, coneWidth,
+        hasPrevWarped, prevWarpedDist, outWarpedDist, outHasWarped,
+        sigmaS, sigmaT, emission, phaseG);
+}
+
+void SampleBrickmapMedium(
+    float3 worldPos,
+    float3 viewDir,
+    VolumetricFrameParams params,
+    float coneWidth,
+    out float3 sigmaS,
+    out float3 sigmaT,
+    out float3 emission,
+    out float phaseG)
+{
+    float unusedWarped;
+    bool unusedHasWarped;
+    SampleBrickmapMediumPreInt(
+        worldPos, viewDir, params, coneWidth,
+        false, 1.5f, unusedWarped, unusedHasWarped,
+        sigmaS, sigmaT, emission, phaseG);
 }
 
 // 4-tap Beer-Lambert sun shadow march through the multiresolution sparse brickmap (O(1) empty skip).
@@ -1587,6 +1651,19 @@ void IntegrateStep(MediumSample m, float ds, inout float3 L, inout float3 T)
     // Linear fallback for near-zero extinction to avoid precision cancellation.
     bool3 smallExt = sigmaT < 1e-6f;
     intS = select(smallExt, S * ds, intS);
+
+    L += T * intS;
+    T *= stepT;
+}
+
+// Piecewise-linear trapezoidal volumetric segment integration (Hillaire 2015/2016; Rottger et al. 2000).
+void IntegrateSegmentLinear(MediumSample mFront, MediumSample mBack, float ds, inout float3 L, inout float3 T)
+{
+    float3 sigmaAvg = 0.5f * (max(mFront.SigmaT, 0.0f) + max(mBack.SigmaT, 0.0f));
+    float3 sAvg = 0.5f * ((mFront.InScatter + mFront.Emission) + (mBack.InScatter + mBack.Emission));
+    float3 stepT = exp(-sigmaAvg * ds);
+    float3 safeSigma = max(sigmaAvg, 1e-5f);
+    float3 intS = select(sigmaAvg < 1e-5f, sAvg * ds, sAvg * (1.0f - stepT) / safeSigma);
 
     L += T * intS;
     T *= stepT;

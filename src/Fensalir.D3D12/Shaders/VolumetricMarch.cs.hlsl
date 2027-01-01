@@ -87,6 +87,83 @@ float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clam
     return (ndc.z <= mapDepth + max(sd.DepthBias, 0.002f)) ? 1.0f : 0.0f;
 }
 
+MediumSample EvaluateBrickOnlyStep(
+    float3 worldPos,
+    float viewZStep,
+    float3 rayDir,
+    float coneWidth,
+    bool hasPrevWarped,
+    float prevWarpedDist,
+    out float outWarpedDist,
+    out bool outHasWarped,
+    bool hasShadow,
+    ShadowDataGpu sd,
+    uint lightBufferSrv,
+    VolumetricFrameParams params)
+{
+    MediumSample m;
+    m.SigmaS = 0.0f;
+    m.SigmaT = 0.0f;
+    m.InScatter = 0.0f;
+    m.Emission = 0.0f;
+
+    float3 bS, bT, bE;
+    float bG;
+    SampleBrickmapMediumPreInt(
+        worldPos, rayDir, params, coneWidth,
+        hasPrevWarped, prevWarpedDist, outWarpedDist, outHasWarped,
+        bS, bT, bE, bG);
+    if (any(bT > 0.0f) || any(bE > 0.0f))
+    {
+        m.SigmaS = bS;
+        m.SigmaT = bT;
+        m.Emission = bE;
+        if (any(bS > 0.0f))
+        {
+            float3 sunDir = normalize(params.SunDir);
+            float pssmVis = hasShadow ? SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx) : 1.0f;
+            float brickSunT = SampleBrickShadow(worldPos, sunDir, params) * pssmVis;
+            float phase = HenyeyGreensteinPhase(dot(rayDir, sunDir), bG);
+            float3 sunL = params.SunColor * params.SunIntensity * brickSunT;
+            float3 ambient = float3(0.18f, 0.21f, 0.26f);
+            m.InScatter = bS * (sunL * phase + ambient);
+
+            if (params.LightCount > 0u && lightBufferSrv != INVALID_VOL_SRV)
+            {
+                StructuredBuffer<PunctualLightGpu> lights = ResourceDescriptorHeap[lightBufferSrv];
+                float3 localScatter = 0.0f;
+                uint count = min(params.LightCount, 64u);
+                for (uint li = 0u; li < count; li++)
+                {
+                    PunctualLightGpu light = lights[li];
+                    float3 toLight = light.Position - worldPos;
+                    float distSq = dot(toLight, toLight);
+                    float rangeSq = light.Range * light.Range;
+                    if (distSq >= rangeSq)
+                    {
+                        continue;
+                    }
+                    float dist = sqrt(max(distSq, 1e-4f));
+                    float3 lDir = toLight / dist;
+                    float atten = saturate(1.0f - distSq / max(rangeSq, 1e-4f));
+                    atten *= atten / (distSq + 1.0f);
+
+                    if (light.Type == 1u)
+                    {
+                        float spotCos = dot(-lDir, normalize(light.Direction));
+                        atten *= saturate((spotCos - light.OuterCos) / max(light.InnerCos - light.OuterCos, 1e-4f));
+                    }
+
+                    float lPhase = HenyeyGreensteinPhase(dot(rayDir, lDir), 0.35f);
+                    localScatter += light.Color * (light.Intensity * atten * lPhase);
+                }
+                m.InScatter += bS * localScatter;
+            }
+        }
+    }
+    return m;
+}
+
 void AccumulateNearStep(
     float3 worldPos,
     float viewZStep,
@@ -375,6 +452,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float fogStride = max((dBrickExit - dBrickEnter) / 6.0f, 1.5f);
                 bool wasOccupied = false;
 
+                MediumSample prevBrickSample;
+                prevBrickSample.SigmaS = 0.0f;
+                prevBrickSample.SigmaT = 0.0f;
+                prevBrickSample.InScatter = 0.0f;
+                prevBrickSample.Emission = 0.0f;
+                float dPrevBrick = dBrickEnter;
+                float prevWarpedDist = 1.5f;
+                bool hasPrevBrick = false;
+                bool hasPrevWarped = false;
+                uint prevBrickCascade = INVALID_VOL_SRV;
+
                 float dCur = dBrickEnter;
                 for (uint i = 0u; i < 192u && dCur < dBrickExit; i++)
                 {
@@ -387,6 +475,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     if (!occupied)
                     {
                         wasOccupied = false;
+                        hasPrevBrick = false;
+                        hasPrevWarped = false;
                         float dJump = min(AdvanceToNextBrickCell(cam.CameraPos, rayDir, dCur, cellOrigin, cellBrickSize), dBrickExit);
                         if (hasFog && (dJump - dFogPrev) >= fogStride)
                         {
@@ -426,13 +516,35 @@ void main(uint3 dtid : SV_DispatchThreadID)
                         }
                     }
 
+                    if (hitCascade != prevBrickCascade)
+                    {
+                        hasPrevBrick = false;
+                        hasPrevWarped = false;
+                    }
+
                     wasOccupied = true;
                     float ds = (hitCascade == 0u) ? l0Step : ((hitCascade == 1u) ? l1Step : l2Step);
                     float dNext = min(dCur + ds, dBrickExit);
-                    float stepLen = max(dNext - dCur, 1e-4f);
-                    float dMid = dCur + jitter * stepLen;
-                    AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, stepLen, dMid * pixelAngle,
-                        true, false, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    float curWarpedDist;
+                    bool curHasWarped;
+                    MediumSample curBrickSample = EvaluateBrickOnlyStep(
+                        probePos, dCur * cosFwd, rayDir, dCur * pixelAngle,
+                        hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
+                        hasShadow, sd, gRoot.LightBufferSrv, params);
+
+                    if (hasPrevBrick)
+                    {
+                        float segDs = max(dCur - dPrevBrick, 1e-4f);
+                        IntegrateSegmentLinear(prevBrickSample, curBrickSample, segDs, L_near, T_near);
+                    }
+
+                    prevBrickSample = curBrickSample;
+                    dPrevBrick = dCur;
+                    prevBrickCascade = hitCascade;
+                    hasPrevBrick = true;
+                    prevWarpedDist = curWarpedDist;
+                    hasPrevWarped = curHasWarped;
+
                     if (max(T_near.x, max(T_near.y, T_near.z)) < 0.035f)
                     {
                         break;

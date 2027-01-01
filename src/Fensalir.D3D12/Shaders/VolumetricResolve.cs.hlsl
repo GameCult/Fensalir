@@ -89,29 +89,26 @@ float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clam
     return (ndc.z <= mapDepth + max(sd.DepthBias, 0.002f)) ? 1.0f : 0.0f;
 }
 
-void ShadeAndIntegrateBrickSample(
+MediumSample EvaluateBrickSample(
     float3 worldPos,
     float viewZStep,
     float3 rayDir,
-    float stepLen,
     float3 bS,
     float3 bT,
     float3 bE,
     float bG,
-    VolumetricFrameParams params,
-    inout float3 L_brick,
-    inout float3 T_brick)
+    VolumetricFrameParams params)
 {
-    if (!any(bT > 0.0f) && !any(bE > 0.0f))
-    {
-        return;
-    }
-
     MediumSample m;
     m.SigmaS = bS;
     m.SigmaT = bT;
     m.Emission = bE;
     m.InScatter = 0.0f;
+
+    if (!any(bT > 0.0f) && !any(bE > 0.0f))
+    {
+        return m;
+    }
 
     // Pure emissive wood flames (bS == 0) skip shadow and punctual light evaluations completely.
     // ShadowDataGpu is loaded only inside this cold non-flame branch to prevent VGPR bloat on Pascal.
@@ -164,7 +161,7 @@ void ShadeAndIntegrateBrickSample(
         }
     }
 
-    IntegrateStep(m, stepLen, L_brick, T_brick);
+    return m;
 }
 
 void MarchFullResBricks(
@@ -232,6 +229,17 @@ void MarchFullResBricks(
     float l1Step = clamp(params.CascadeOriginSize1.w * 0.16f, 0.15f, 0.25f);
     float l2Step = clamp(params.CascadeOriginSize2.w * 0.14f, 0.75f, 1.25f);
 
+    MediumSample prevSample;
+    prevSample.SigmaS = 0.0f;
+    prevSample.SigmaT = 0.0f;
+    prevSample.InScatter = 0.0f;
+    prevSample.Emission = 0.0f;
+    float dPrev = dBrickEnter;
+    float prevWarpedDist = 1.5f;
+    bool hasPrev = false;
+    bool hasPrevWarped = false;
+    uint prevCascade = INVALID_VOL_SRV;
+
     float dCur = dBrickEnter;
     [loop]
     for (uint i = 0u; i < 160u && dCur < dBrickExit; i++)
@@ -242,6 +250,8 @@ void MarchFullResBricks(
         float cellBrickSize;
         if (!IsBrickOccupied(pos, params, poolSaturated, hitCascade, cellOrigin, cellBrickSize))
         {
+            hasPrev = false;
+            hasPrevWarped = false;
             dCur = min(AdvanceToNextBrickCell(cam.CameraPos, rayDir, dCur, cellOrigin, cellBrickSize), dBrickExit);
             continue;
         }
@@ -253,10 +263,13 @@ void MarchFullResBricks(
         uint probeCascade;
         if (!SampleMultiresBrickAtlas(pos, params, dProbe, cProbe, probeCascade))
         {
+            hasPrev = false;
+            hasPrevWarped = false;
             dCur = min(dCur + defaultDs, dBrickExit);
             continue;
         }
 
+        bool isCoarseSkip = false;
         float ds = defaultDs;
         if (hitCascade == 0u)
         {
@@ -268,13 +281,16 @@ void MarchFullResBricks(
                 if (dProbe.a * emitterRadius > skipPad)
                 {
                     // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).
+                    hasPrev = false;
+                    hasPrevWarped = false;
                     dCur = min(dCur + 0.055f, dBrickExit);
                     continue;
                 }
 
                 // SDF-guided adaptive stepping: zero random frame-to-frame jitter, zero phase-jumping.
                 bool untouched = max(T_brick.x, max(T_brick.y, T_brick.z)) > 0.999f;
-                ds = (dProbe.a > 1.05f && untouched) ? 0.030f : 0.014f;
+                isCoarseSkip = (dProbe.a > 1.05f && untouched);
+                ds = isCoarseSkip ? 0.036f : 0.018f;
             }
             else
             {
@@ -282,13 +298,43 @@ void MarchFullResBricks(
             }
         }
 
-        float dNext = min(dCur + ds, dBrickExit);
-        float stepLen = max(dNext - dCur, 1e-4f);
+        if (hitCascade != prevCascade)
+        {
+            hasPrev = false;
+            hasPrevWarped = false;
+        }
 
+        float dNext = min(dCur + ds, dBrickExit);
+        if (isCoarseSkip)
+        {
+            hasPrev = false;
+            hasPrevWarped = false;
+            dCur = dNext;
+            continue;
+        }
+
+        float curWarpedDist;
+        bool curHasWarped;
         float3 bS, bT, bE;
         float bG;
-        SampleBrickmapMediumFromProbe(pos, dProbe, cProbe, rayDir, params, dCur * pixelAngle, bS, bT, bE, bG);
-        ShadeAndIntegrateBrickSample(pos, dCur * cosFwd, rayDir, stepLen, bS, bT, bE, bG, params, L_brick, T_brick);
+        SampleBrickmapMediumFromProbe(
+            pos, dProbe, cProbe, rayDir, params, dCur * pixelAngle,
+            hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
+            bS, bT, bE, bG);
+        MediumSample curSample = EvaluateBrickSample(pos, dCur * cosFwd, rayDir, bS, bT, bE, bG, params);
+
+        if (hasPrev)
+        {
+            float segDs = max(dCur - dPrev, 1e-4f);
+            IntegrateSegmentLinear(prevSample, curSample, segDs, L_brick, T_brick);
+        }
+
+        prevSample = curSample;
+        dPrev = dCur;
+        prevCascade = hitCascade;
+        hasPrev = true;
+        prevWarpedDist = curWarpedDist;
+        hasPrevWarped = curHasWarped;
 
         if (max(T_brick.x, max(T_brick.y, T_brick.z)) < 0.032f)
         {

@@ -10,6 +10,8 @@ static const uint KIND_CONE_SHELL   = 2u;
 static const uint KIND_CYLINDER_VEIL = 3u;
 static const uint KIND_RING_DISC    = 4u;
 
+static const uint BLEND_ALPHA = 1u;
+
 static const uint SHAPE_SOFT_DISC     = 0u;
 static const uint SHAPE_PETAL_STAR    = 1u;
 static const uint SHAPE_RING          = 2u;
@@ -127,11 +129,15 @@ float4 main(PsIn input) : SV_Target0
             discard;
         }
         float petals = max(1.0f, round(inst.Param0));
-        float angle = atan2(uvc.y, uvc.x) + inst.Phase;
+        float angle = (r > 1e-5f) ? atan2(uvc.y, uvc.x) : 0.0f;
+        if (inst.Kind >= KIND_CONE_SHELL)
+        {
+            angle += inst.Phase;
+        }
         float petalWave = pow(abs(cos(angle * petals * 0.5f)), 2.2f);
         float radialEnv = pow(saturate(1.0f - r), 1.35f);
         float coreRadius = clamp(inst.Param1 > 0.0f ? inst.Param1 : 0.35f, 0.05f, 0.95f);
-        float core = smoothstep(coreRadius, 0.0f, r);
+        float core = 1.0f - smoothstep(0.0f, coreRadius, r);
         mask = saturate(max(core, petalWave * radialEnv));
         baseColor = lerp(inst.SecondaryColor, inst.Color, saturate(core + 0.5f * radialEnv));
     }
@@ -139,11 +145,12 @@ float4 main(PsIn input) : SV_Target0
     {
         if (inst.Kind == KIND_RING_DISC)
         {
-            float radial01 = saturate(input.Uv.y);
+            float t = saturate(input.Uv.y);
             float sharpness = max(inst.Param0, 0.25f);
-            float centerDist = abs(radial01 - 0.5f) * 2.0f;
-            mask = pow(saturate(1.0f - centerDist), sharpness);
-            baseColor = lerp(inst.Color, inst.SecondaryColor, radial01);
+            float feather = clamp(inst.Param1, 0.01f, 0.49f);
+            float edge = smoothstep(0.0f, feather, t) * (1.0f - smoothstep(1.0f - feather, 1.0f, t));
+            mask = pow(saturate(edge), sharpness);
+            baseColor = lerp(inst.Color, inst.SecondaryColor, t);
         }
         else
         {
@@ -155,7 +162,7 @@ float4 main(PsIn input) : SV_Target0
             float ringRadius = (inst.Param0 > 0.05f && inst.Param0 < 0.95f) ? inst.Param0 : 0.65f;
             float halfWidth = clamp(inst.Param1 > 0.0f ? inst.Param1 : 0.22f, 0.02f, 0.5f);
             float ringDist = abs(r - ringRadius) / halfWidth;
-            mask = smoothstep(1.0f, 0.0f, ringDist);
+            mask = 1.0f - smoothstep(0.0f, 1.0f, ringDist);
             baseColor = lerp(inst.Color, inst.SecondaryColor, saturate(r));
         }
     }
@@ -167,7 +174,9 @@ float4 main(PsIn input) : SV_Target0
             float d = input.BeamInfo.y;
             float beamLen = max(input.BeamInfo.z, 1e-4f);
             float along = saturate(s / beamLen);
-            float capR = max(lerp(inst.RadiusStart, inst.RadiusEnd, along), 1e-4f);
+            float rStart = max(inst.RadiusStart, 0.0f);
+            float rEnd = max(inst.RadiusEnd, 0.0f);
+            float capR = max(lerp(rStart, rEnd, along), 1e-4f);
             float2 sdfPt = float2(s - along * beamLen, d);
             float normDist = length(sdfPt) / capR;
             if (normDist > 1.0f)
@@ -205,7 +214,7 @@ float4 main(PsIn input) : SV_Target0
 
         float axial = saturate(input.Uv.y);
         float axialFade = (inst.Kind == KIND_CONE_SHELL || inst.Kind == KIND_CYLINDER_VEIL)
-            ? (smoothstep(0.0f, 0.15f, axial) * smoothstep(1.0f, 0.85f, axial))
+            ? (smoothstep(0.0f, 0.15f, axial) * (1.0f - smoothstep(0.85f, 1.0f, axial)))
             : 1.0f;
 
         float band = 1.0f;
@@ -259,6 +268,11 @@ float4 main(PsIn input) : SV_Target0
         }
     }
 
+    if (any(isnan(baseColor)) || any(isinf(baseColor)))
+    {
+        discard;
+    }
+
     float3 rgb = max(baseColor.rgb, 0.0f);
     if ((inst.Flags & FLAG_ADDITIVE_CORE_BOOST) != 0u)
     {
@@ -268,6 +282,10 @@ float4 main(PsIn input) : SV_Target0
     }
 
     float alpha = saturate(baseColor.a) * mask * max(inst.AlphaScale, 0.0f) * softFade;
+    if (inst.BlendMode == BLEND_ALPHA)
+    {
+        alpha = saturate(alpha);
+    }
 
     if (any(isnan(rgb)) || any(isinf(rgb)) || isnan(alpha) || isinf(alpha) || alpha < 0.002f)
     {

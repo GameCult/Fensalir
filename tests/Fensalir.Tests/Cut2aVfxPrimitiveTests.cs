@@ -100,6 +100,7 @@ public sealed class Cut2aVfxPrimitiveTests
         var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
         using var addRb = CreateReadback(device.Device, hdrBytes);
         using var alphaRb = CreateReadback(device.Device, hdrBytes);
+        using var clampedAlphaRb = CreateReadback(device.Device, hdrBytes);
 
         // Quad covering center pixel cleanly (radius 1.5 at z=0, softDisc Param0=0.25 so center mask=1.0).
         var addQuad = VfxPrimitiveInstanceGpu.CreateBillboardQuad(
@@ -118,6 +119,16 @@ public sealed class Cut2aVfxPrimitiveTests
             blendMode: VfxBlendMode.Alpha,
             shapeMode: VfxShapeMode.SoftDisc,
             softFadeMeters: 0f,
+            flags: VfxPrimitiveFlags.DisableSoftFade);
+
+        var overAlphaQuad = VfxPrimitiveInstanceGpu.CreateBillboardQuad(
+            Vector3.Zero,
+            radius: 1.5f,
+            color: new Vector4(1.0f, 0.2f, 0.0f, 0.8f),
+            blendMode: VfxBlendMode.Alpha,
+            shapeMode: VfxShapeMode.SoftDisc,
+            softFadeMeters: 0f,
+            alphaScale: 2.5f,
             flags: VfxPrimitiveFlags.DisableSoftFade);
 
         void RenderSingle(in VfxPrimitiveInstanceGpu inst, ID3D12Resource rb)
@@ -142,10 +153,12 @@ public sealed class Cut2aVfxPrimitiveTests
 
         RenderSingle(in addQuad, addRb);
         RenderSingle(in alphaQuad, alphaRb);
+        RenderSingle(in overAlphaQuad, clampedAlphaRb);
         device.WaitForIdle();
 
         var addPixels = ReadRgba16F(addRb, hdrFp, (int)w, (int)h);
         var alphaPixels = ReadRgba16F(alphaRb, hdrFp, (int)w, (int)h);
+        var clampedAlphaPixels = ReadRgba16F(clampedAlphaRb, hdrFp, (int)w, (int)h);
 
         var centerIdx = ((int)(h / 2) * (int)w + (int)(w / 2)) * 4;
         // Additive: dst + src * alpha = (0.2, 0.2, 0.2) + (1.0, 0.5, 0.25) * 0.5 = (0.7, 0.45, 0.325), alpha preserved == 1.0
@@ -159,6 +172,16 @@ public sealed class Cut2aVfxPrimitiveTests
         Assert.InRange(alphaPixels[centerIdx + 1], 0.18f, 0.22f);
         Assert.InRange(alphaPixels[centerIdx + 2], 0.08f, 0.12f);
         Assert.InRange(alphaPixels[centerIdx + 3], 0.99f, 1.01f);
+
+        // Alpha with AlphaScale = 2.5f must clamp alpha to 1.0 (zero negative HDR channels, matches src rgb at center).
+        for (var i = 0; i < clampedAlphaPixels.Length; i++)
+        {
+            Assert.True(clampedAlphaPixels[i] >= 0.0f, $"Alpha blend with AlphaScale=2.5 produced negative channel {clampedAlphaPixels[i]} at idx {i}");
+        }
+        Assert.InRange(clampedAlphaPixels[centerIdx + 0], 0.95f, 1.05f);
+        Assert.InRange(clampedAlphaPixels[centerIdx + 1], 0.18f, 0.22f);
+        Assert.InRange(clampedAlphaPixels[centerIdx + 2], 0.0f, 0.02f);
+        Assert.InRange(clampedAlphaPixels[centerIdx + 3], 0.99f, 1.01f);
 
         AssertNoDebugErrors(device);
     }
@@ -217,9 +240,6 @@ public sealed class Cut2aVfxPrimitiveTests
             softFadeMeters: 1.0f,
             param0: 0.25f,
             flags: VfxPrimitiveFlags.None);
-
-        var nearBlockerNoFade = nearBlockerQuad;
-        nearBlockerNoFade.Flags = (uint)VfxPrimitiveFlags.DisableSoftFade;
 
         void RenderWithBlocker(in VfxPrimitiveInstanceGpu inst, ID3D12Resource rb, bool enableSoftFade)
         {
@@ -384,6 +404,79 @@ public sealed class Cut2aVfxPrimitiveTests
         Assert.True(HasLitPixelInRegion(pixels, (int)w, 0, (int)w / 2, (int)h / 2, (int)h), "Bottom-left (ConeShell) had no lit pixels.");
         Assert.True(HasLitPixelInRegion(pixels, (int)w, (int)w / 2, (int)w, (int)h / 2, (int)h), "Bottom-right (CylinderVeil) had no lit pixels.");
         Assert.True(HasLitPixelInRegion(pixels, (int)w, (int)w / 3, (int)(w * 2 / 3), (int)h / 3, (int)(h * 2 / 3)), "Center (RingDisc) had no lit pixels.");
+
+        // Pin PetalStar rotation (phase = 0 vs MathF.PI / petals) and RingDisc feather (0.05 vs 0.45) regressions.
+        using var petal0Rb = CreateReadback(device.Device, hdrBytes);
+        using var petalRotRb = CreateReadback(device.Device, hdrBytes);
+        using var ringTightRb = CreateReadback(device.Device, hdrBytes);
+        using var ringSoftRb = CreateReadback(device.Device, hdrBytes);
+
+        var pCamPos = new Vector3(0f, 0f, 5f);
+        var pView = Matrix4x4.CreateLookAt(pCamPos, Vector3.Zero, Vector3.UnitY);
+        var pProj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1f, NearPlane, FarPlane);
+        var pViewProj = pView * pProj;
+
+        void RenderSingleOnPbr(in VfxPrimitiveInstanceGpu inst, ID3D12Resource outRb)
+        {
+            var slot = frameRing.BeginFrame();
+            vfxPass.BeginFrame(slot.Index);
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, pViewProj, pViewProj, pViewProj, pCamPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
+
+            vfxPass.Record(cmd, slot.Index, camSrv, pbrPass, [inst], enableSoftDepthFade: false);
+            CopyTex2D(cmd, pbrPass.HdrColor, outRb, hdrFp);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        const int petals = 4;
+        var petal0 = VfxPrimitiveInstanceGpu.CreateMuzzlePetal(
+            Vector3.Zero, radius: 2.0f, color: new Vector4(3.0f, 1.5f, 0.4f, 1.0f),
+            petalCount: petals, coreRadius: 0.2f, phase: 0f, flags: VfxPrimitiveFlags.DisableSoftFade);
+        var petalRot = VfxPrimitiveInstanceGpu.CreateMuzzlePetal(
+            Vector3.Zero, radius: 2.0f, color: new Vector4(3.0f, 1.5f, 0.4f, 1.0f),
+            petalCount: petals, coreRadius: 0.2f, phase: MathF.PI / petals, flags: VfxPrimitiveFlags.DisableSoftFade);
+
+        var ringTightFeather = VfxPrimitiveInstanceGpu.CreateRingDisc(
+            Vector3.Zero, Vector3.UnitZ, innerRadius: 0.5f, outerRadius: 2.0f,
+            color: new Vector4(2.0f, 2.0f, 2.0f, 1.0f), feather: 0.05f, flags: VfxPrimitiveFlags.DisableSoftFade);
+        var ringWideFeather = VfxPrimitiveInstanceGpu.CreateRingDisc(
+            Vector3.Zero, Vector3.UnitZ, innerRadius: 0.5f, outerRadius: 2.0f,
+            color: new Vector4(2.0f, 2.0f, 2.0f, 1.0f), feather: 0.45f, flags: VfxPrimitiveFlags.DisableSoftFade);
+
+        RenderSingleOnPbr(in petal0, petal0Rb);
+        RenderSingleOnPbr(in petalRot, petalRotRb);
+        RenderSingleOnPbr(in ringTightFeather, ringTightRb);
+        RenderSingleOnPbr(in ringWideFeather, ringSoftRb);
+        device.WaitForIdle();
+
+        var petal0Px = ReadRgba16F(petal0Rb, hdrFp, (int)w, (int)h);
+        var petalRotPx = ReadRgba16F(petalRotRb, hdrFp, (int)w, (int)h);
+        var ringTightPx = ReadRgba16F(ringTightRb, hdrFp, (int)w, (int)h);
+        var ringWidePx = ReadRgba16F(ringSoftRb, hdrFp, (int)w, (int)h);
+
+        var petalDiffSum = 0.0;
+        for (var i = 0; i < petal0Px.Length; i += 4)
+        {
+            petalDiffSum += MathF.Abs(petal0Px[i + 0] - petalRotPx[i + 0]);
+        }
+        Assert.True(petalDiffSum > 50.0, $"Expected MuzzlePetal phase=0 vs PI/petals to produce distinct pixels, got diffSum={petalDiffSum:F2}");
+
+        var ringTightSum = 0.0;
+        var ringWideSum = 0.0;
+        for (var i = 0; i < ringTightPx.Length; i += 4)
+        {
+            ringTightSum += ringTightPx[i + 0];
+            ringWideSum += ringWidePx[i + 0];
+        }
+        Assert.True(ringTightSum > ringWideSum * 1.35, $"Expected RingDisc feather=0.05 sum ({ringTightSum:F2}) >> feather=0.45 sum ({ringWideSum:F2})");
 
         AssertNoDebugErrors(device);
     }

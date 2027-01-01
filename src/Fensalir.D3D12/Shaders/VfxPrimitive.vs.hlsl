@@ -219,6 +219,14 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     }
     float3 axis = axisDelta / axisLen;
 
+    float rStart = max(inst.RadiusStart, 0.0f);
+    float rEnd = max(inst.RadiusEnd, 0.0f);
+    float maxR = max(rStart, rEnd);
+    if (maxR <= 1e-4f)
+    {
+        return EmitDegenerate(instIdx);
+    }
+
     float3 refUp = abs(axis.y) > 0.99f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
     float3 tangent = normalize(cross(refUp, axis));
     float3 bitangent = cross(axis, tangent);
@@ -234,17 +242,17 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     float3 worldNormal;
     if (inst.Kind == KIND_RING_DISC)
     {
-        float r = lerp(inst.RadiusStart, inst.RadiusEnd, corner.y);
+        float r = lerp(rStart, rEnd, corner.y);
         worldPos = inst.Start + radialDir * r;
         worldNormal = axis;
     }
     else
     {
-        float r = lerp(inst.RadiusStart, inst.RadiusEnd, corner.y);
+        float r = lerp(rStart, rEnd, corner.y);
         worldPos = lerp(inst.Start, inst.End, corner.y) + radialDir * r;
         if (inst.Kind == KIND_CONE_SHELL)
         {
-            float dr = inst.RadiusEnd - inst.RadiusStart;
+            float dr = rEnd - rStart;
             float3 sloped = radialDir * axisLen - axis * dr;
             float slopedLen2 = dot(sloped, sloped);
             worldNormal = slopedLen2 > 1e-8f ? sloped * rsqrt(slopedLen2) : radialDir;
@@ -260,7 +268,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     o.WorldPos = worldPos;
     o.WorldNormal = worldNormal;
     o.Uv = float2(angle01, corner.y);
-    o.BeamInfo = float4(0.0f, 0.0f, axisLen, max(inst.RadiusStart, inst.RadiusEnd));
+    o.BeamInfo = float4(0.0f, 0.0f, axisLen, maxR);
     o.InstIdx = instIdx;
     return o;
 }

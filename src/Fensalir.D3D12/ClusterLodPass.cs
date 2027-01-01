@@ -43,9 +43,9 @@ public sealed unsafe class ClusterLodPass : IDisposable
     private readonly ClusterLodPassOptions options;
     private readonly int frameCount;
 
-    private readonly ClusterPagePool pagePool;
-    private readonly HiZPyramidPass hiZ;
-    private readonly IClusterRasterBackend rasterBackend;
+    private readonly ClusterPagePool? pagePool;
+    private readonly HiZPyramidPass? hiZ;
+    private readonly IClusterRasterBackend? rasterBackend;
     private readonly bool ownsRasterBackend;
 
     private readonly ID3D12PipelineState? cullPso;
@@ -67,6 +67,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
     private readonly ID3D12Resource?[] cullParamsBuffers;
     private readonly BindlessSrv[] cullParamsSrvs;
     private readonly D3D12UploadRing[] metadataUploadRings;
+    private readonly List<ID3D12Resource>[] transientUploads;
 
     private readonly D3D12TrackedResource? phase1VisibleBuffer;
     private readonly BindlessSrv phase1VisibleSrv = BindlessSrv.Invalid;
@@ -136,9 +137,13 @@ public sealed unsafe class ClusterLodPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(options), "MaxClusters, MaxPages, and MaxGroupWords must be >= 1.");
         }
-        if (this.options.MaxInstances == 0 || this.options.MaxVisibleClusters == 0 || this.options.MaxCandidates == 0)
+        if (this.options.MaxInstances == 0 || this.options.MaxInstances > 65_535u)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "MaxInstances, MaxVisibleClusters, and MaxCandidates must be >= 1.");
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxInstances must be in [1, 65535] (D3D12 Dispatch Y limit).");
+        }
+        if (this.options.MaxVisibleClusters == 0 || this.options.MaxCandidates == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxVisibleClusters and MaxCandidates must be >= 1.");
         }
         if (this.options.MaxClusterTris == 0 || this.options.MaxClusterTris > ClusterLodConstants.MaxClusterTris)
         {
@@ -159,6 +164,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         cullParamsBuffers = new ID3D12Resource?[frameCount];
         cullParamsSrvs = new BindlessSrv[frameCount];
         metadataUploadRings = new D3D12UploadRing[frameCount];
+        transientUploads = new List<ID3D12Resource>[frameCount];
+        for (var i = 0; i < frameCount; i++)
+        {
+            transientUploads[i] = [];
+        }
         Array.Fill(instanceSrvs, BindlessSrv.Invalid);
         Array.Fill(cullParamsSrvs, BindlessSrv.Invalid);
 
@@ -240,7 +250,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
             var metaRingBytes = (int)Math.Clamp(
                 (long)this.options.MaxClusters * Unsafe.SizeOf<GpuClodCluster>() + 1024L * 1024L,
                 1024L * 1024L,
-                20L * 1024L * 1024L);
+                8L * 1024L * 1024L);
 
             for (var i = 0; i < frameCount; i++)
             {
@@ -290,8 +300,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
         }
     }
 
-    public ClusterPagePool PagePool => pagePool;
-    public HiZPyramidPass HiZ => hiZ;
+    public ClusterPagePool PagePool => pagePool!;
+    public HiZPyramidPass HiZ => hiZ!;
     public D3D12TrackedResource Phase1CounterBuffer => phase1Counter!;
     public D3D12TrackedResource Phase2CounterBuffer => phase2Counter!;
     public D3D12TrackedResource CandidateCounterBuffer => candidateCounter!;
@@ -467,7 +477,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         }
     }
 
-    public bool EvictPage(ClusterAssetHandle handle, ushort pageId, ulong currentFrame = 0, int graceFrames = 0)
+    /// <summary>
+    /// Attempts to evict a non-pinned page from the pool.
+    /// Grace-frame eviction tracks the upload/touch frame counter.
+    /// </summary>
+    public bool EvictPage(ClusterAssetHandle handle, ushort pageId, ulong? currentFrame = null, int graceFrames = 0)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         var rec = ValidateAssetHandle(handle);
@@ -476,12 +490,13 @@ public sealed unsafe class ClusterLodPass : IDisposable
             throw new ArgumentOutOfRangeException(nameof(pageId), pageId, $"PageId must be < {rec.PageCount}.");
         }
 
-        if (!pagePool.TryGetSlot(handle.Index, pageId, out var slot))
+        if (!pagePool!.TryGetSlot(handle.Index, pageId, out var slot))
         {
             return false;
         }
 
-        if (!pagePool.TryEvict(slot, currentFrame, graceFrames))
+        var effectiveFrame = currentFrame ?? frameNumber;
+        if (!pagePool.TryEvict(slot, effectiveFrame, graceFrames))
         {
             return false;
         }
@@ -500,13 +515,19 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
         frameNumber++;
         metadataUploadRings[frameSlot].Reset();
-        pagePool.BeginFrame(frameSlot);
+        var transients = transientUploads[frameSlot];
+        for (var i = 0; i < transients.Count; i++)
+        {
+            transients[i].Dispose();
+        }
+        transients.Clear();
+        pagePool!.BeginFrame(frameSlot, frameNumber);
     }
 
     public void ResetHistory()
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        hiZ.ResetHistory();
+        hiZ!.ResetHistory();
         hasPrevCameraPos = false;
     }
 
@@ -532,7 +553,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
         }
 
         // Step 1: Validate Hi-Z dimensions against PbrMeshPass targets.
-        if (hiZ.SourceWidth != pbrPass.Width || hiZ.SourceHeight != pbrPass.Height)
+        if (hiZ!.SourceWidth != pbrPass.Width || hiZ.SourceHeight != pbrPass.Height)
         {
             hiZ.Resize(pbrPass.Width, pbrPass.Height);
             hasPrevCameraPos = false;
@@ -562,10 +583,16 @@ public sealed unsafe class ClusterLodPass : IDisposable
         var verseIdSrv = frameParams.VerseIdSrv is { IsValid: true } vs ? vs : BindlessSrv.Invalid;
         var portalSrv = frameParams.PortalBufferSrv is { IsValid: true } ps ? ps : BindlessSrv.Invalid;
 
-        // Step 3: Mode 0 counter reset.
+        // Step 3: Mode 0 counter reset (sync prior UAV reads across consecutive RecordFrame calls on one cmd list).
         phase1Counter!.Transition(cmd, ResourceStates.UnorderedAccess);
         phase2Counter!.Transition(cmd, ResourceStates.UnorderedAccess);
         candidateCounter!.Transition(cmd, ResourceStates.UnorderedAccess);
+        candidateList!.Transition(cmd, ResourceStates.UnorderedAccess);
+        cmd.ResourceBarrier(
+        [
+            ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
+            ResourceBarrier.BarrierUnorderedAccessView(candidateList.Resource),
+        ]);
 
         bindless.Bind(cmd);
         cmd.SetComputeRootSignature(bindless.RootSignature);
@@ -584,7 +611,6 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
         // Step 4: Mode 1 Phase 1 cull vs prevHiZ.
         phase1VisibleBuffer!.Transition(cmd, ResourceStates.UnorderedAccess);
-        candidateList!.Transition(cmd, ResourceStates.UnorderedAccess);
         if (usePrevHiZ)
         {
             hiZ.EnsurePrevReadable(cmd);
@@ -610,7 +636,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
         var phase1Batch = new ClusterRasterBatch(
             FrameCameraSrv: frameCameraSrv,
             FrameLightingSrv: frameLightingSrv,
-            PagePoolSrv: pagePool.PoolSrv,
+            PagePoolSrv: pagePool!.PoolSrv,
             VisibleClusterList: phase1VisibleSrv,
             VisibleClusterCounter: phase1CounterSrv,
             ClusterInstanceSrv: instanceSrvs[frameSlot],
@@ -623,7 +649,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
             SamplerIdx: anisoWrapSampler,
             ClampSamplerIdx: linearClampSampler);
 
-        rasterBackend.RecordDraw(cmd, in phase1Batch);
+        rasterBackend!.RecordDraw(cmd, in phase1Batch);
 
         // Step 6: Build current-frame Hi-Z pyramid from Phase 1 depth.
         hiZ.Build(cmd, pbrPass.DepthTarget, pbrPass.Width, pbrPass.Height);
@@ -667,6 +693,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
             };
             rasterBackend.RecordDraw(cmd, in phase2Batch);
         }
+        else
+        {
+            // Keep DepthTarget exit state consistent across Phase 1-only and 2-phase frames.
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+        }
 
         // Step 8: Advance Hi-Z ping-pong history and camera position.
         hiZ.SwapAndAdvanceHistory();
@@ -687,7 +718,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
                     ? rec.Asset.GetPinnedPageBytes(req.PageId)
                     : rec.Asset.ReadPage(req.PageId);
 
-                if (pagePool.TryAllocateAndStagePage(req.Handle.Index, req.PageId, rawBytes, req.Pinned, out var slot))
+                if (pagePool!.TryAllocateAndStagePage(req.Handle.Index, req.PageId, rawBytes, req.Pinned, out var slot))
                 {
                     pagePool.TouchSlot(slot, frameNumber);
                     pageResidentCpu[rec.PageOffset + req.PageId] = slot;
@@ -740,14 +771,13 @@ public sealed unsafe class ClusterLodPass : IDisposable
         {
             var count = allocatedClusters - uploadedClusterCount;
             var slice = clusterDescCpu.AsSpan((int)uploadedClusterCount, (int)count);
-            var alloc = ring.WriteArray(slice);
-            clusterDescBuffer!.Transition(cmd, ResourceStates.CopyDest);
-            cmd.CopyBufferRegion(
-                clusterDescBuffer.Resource,
+            StageAndCopyMetadata(
+                cmd,
+                frameSlot,
+                ring,
+                clusterDescBuffer!,
                 (ulong)uploadedClusterCount * (ulong)Unsafe.SizeOf<GpuClodCluster>(),
-                ring.Resource,
-                (ulong)alloc.OffsetBytes,
-                (ulong)alloc.DataBytes);
+                slice);
             uploadedClusterCount = allocatedClusters;
             anyMetaCopies = true;
         }
@@ -756,14 +786,13 @@ public sealed unsafe class ClusterLodPass : IDisposable
         {
             var count = allocatedTileBounds - uploadedTileBoundsCount;
             var slice = tileBoundsCpu.AsSpan((int)uploadedTileBoundsCount, (int)count);
-            var alloc = ring.WriteArray(slice);
-            tileBoundsBuffer!.Transition(cmd, ResourceStates.CopyDest);
-            cmd.CopyBufferRegion(
-                tileBoundsBuffer.Resource,
+            StageAndCopyMetadata(
+                cmd,
+                frameSlot,
+                ring,
+                tileBoundsBuffer!,
                 (ulong)uploadedTileBoundsCount * (ulong)Unsafe.SizeOf<ClodTileBoundsGpu>(),
-                ring.Resource,
-                (ulong)alloc.OffsetBytes,
-                (ulong)alloc.DataBytes);
+                slice);
             uploadedTileBoundsCount = allocatedTileBounds;
             anyMetaCopies = true;
         }
@@ -771,14 +800,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
         if (pageTableDirty && allocatedPages > 0u)
         {
             var slice = pageResidentCpu.AsSpan(0, (int)allocatedPages);
-            var alloc = ring.WriteArray(slice);
-            pageResidentTable!.Transition(cmd, ResourceStates.CopyDest);
-            cmd.CopyBufferRegion(
-                pageResidentTable.Resource,
-                0ul,
-                ring.Resource,
-                (ulong)alloc.OffsetBytes,
-                (ulong)alloc.DataBytes);
+            StageAndCopyMetadata(cmd, frameSlot, ring, pageResidentTable!, 0ul, slice);
             pageTableDirty = false;
             anyMetaCopies = true;
         }
@@ -786,14 +808,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
         if (groupBitsetDirty && allocatedGroupWords > 0u)
         {
             var slice = groupBitsetCpu.AsSpan(0, (int)allocatedGroupWords);
-            var alloc = ring.WriteArray(slice);
-            groupResidentBitset!.Transition(cmd, ResourceStates.CopyDest);
-            cmd.CopyBufferRegion(
-                groupResidentBitset.Resource,
-                0ul,
-                ring.Resource,
-                (ulong)alloc.OffsetBytes,
-                (ulong)alloc.DataBytes);
+            StageAndCopyMetadata(cmd, frameSlot, ring, groupResidentBitset!, 0ul, slice);
             groupBitsetDirty = false;
             anyMetaCopies = true;
         }
@@ -806,7 +821,57 @@ public sealed unsafe class ClusterLodPass : IDisposable
             groupResidentBitset!.Transition(cmd, ResourceStates.NonPixelShaderResource);
         }
 
-        pagePool.FlushUploads(cmd, frameSlot);
+        pagePool!.FlushUploads(cmd, frameSlot);
+    }
+
+    private void StageAndCopyMetadata<T>(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlot,
+        D3D12UploadRing ring,
+        D3D12TrackedResource dst,
+        ulong dstByteOffset,
+        ReadOnlySpan<T> data)
+        where T : unmanaged
+    {
+        if (data.IsEmpty)
+        {
+            return;
+        }
+
+        var byteCount = Unsafe.SizeOf<T>() * data.Length;
+        var alignedBytes = (byteCount + 255) & ~255;
+
+        dst.Transition(cmd, ResourceStates.CopyDest);
+
+        if (ring.UsedBytes + alignedBytes <= ring.CapacityBytes)
+        {
+            var alloc = ring.WriteArray(data);
+            cmd.CopyBufferRegion(
+                dst.Resource,
+                dstByteOffset,
+                ring.Resource,
+                (ulong)alloc.OffsetBytes,
+                (ulong)alloc.DataBytes);
+            return;
+        }
+
+        var transientBuf = device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer((ulong)byteCount),
+            ResourceStates.GenericRead);
+        transientBuf.Name = $"Fensalir.ClusterMetaTransient[{frameSlot}]";
+        var mapped = (byte*)transientBuf.Map<byte>(0);
+        try
+        {
+            MemoryMarshal.AsBytes(data).CopyTo(new Span<byte>(mapped, byteCount));
+        }
+        finally
+        {
+            transientBuf.Unmap(0, null);
+        }
+
+        transientUploads[frameSlot].Add(transientBuf);
+        cmd.CopyBufferRegion(dst.Resource, dstByteOffset, transientBuf, 0ul, (ulong)byteCount);
     }
 
     private uint UploadFrameInstances(int frameSlot, ReadOnlySpan<ClusterInstanceDesc> instances)
@@ -1070,6 +1135,15 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
         for (var i = 0; i < frameCount; i++)
         {
+            var transients = transientUploads[i];
+            if (transients is not null)
+            {
+                for (var t = 0; t < transients.Count; t++)
+                {
+                    transients[t].Dispose();
+                }
+                transients.Clear();
+            }
             metadataUploadRings[i]?.Dispose();
             if (cullParamsSrvs[i].IsValid) bindless.Free(cullParamsSrvs[i]);
             cullParamsBuffers[i]?.Dispose();
@@ -1097,10 +1171,10 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
         if (ownsRasterBackend)
         {
-            rasterBackend.Dispose();
+            rasterBackend?.Dispose();
         }
-        hiZ.Dispose();
-        pagePool.Dispose();
+        hiZ?.Dispose();
+        pagePool?.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]

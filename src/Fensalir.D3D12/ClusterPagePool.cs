@@ -122,15 +122,20 @@ public sealed unsafe class ClusterPagePool : IDisposable
     public int SlotCount { get; }
     public int OccupiedSlotCount { get; private set; }
     public int PinnedSlotCount { get; private set; }
+    public ulong CurrentFrame => currentFrame;
 
-    public void BeginFrame(int frameSlot)
+    /// <summary>
+    /// Advances upload-ring state for <paramref name="frameSlot"/>.
+    /// Grace-frame eviction (<see cref="TryEvict"/>) tracks the upload/touch frame counter.
+    /// </summary>
+    public void BeginFrame(int frameSlot, ulong? frameNumberOverride = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlot);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
 
         activeFrameSlot = frameSlot;
-        currentFrame++;
+        currentFrame = frameNumberOverride ?? (currentFrame + 1ul);
         uploadRings[frameSlot].Reset();
         pendingCopies[frameSlot].Clear();
     }

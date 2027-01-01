@@ -243,10 +243,10 @@ public sealed record ClusterPagePoolOptions
 public sealed record ClusterLodPassOptions
 {
     public int FrameCount { get; init; } = FrameRing.DefaultFrameCount;
-    public uint MaxClusters { get; init; } = 262_144u;
+    public uint MaxClusters { get; init; } = 524_288u;
     public uint MaxPages { get; init; } = 16_384u;
-    public uint MaxGroupWords { get; init; } = 16_384u;
-    public uint MaxTileBounds { get; init; } = 4_096u;
+    public uint MaxGroupWords { get; init; } = 65_536u;
+    public uint MaxTileBounds { get; init; } = 1_024u;
     public uint MaxInstances { get; init; } = 4_096u;
     public uint MaxVisibleClusters { get; init; } = 65_536u;
     public uint MaxCandidates { get; init; } = 65_536u;
@@ -268,6 +268,11 @@ public readonly record struct ClusterFrameParams(
     BindlessSrv? FrameCameraSrv = null,
     BindlessSrv? FrameLightingSrv = null);
 
+/// <summary>
+/// Per-instance descriptor for <see cref="ClusterLodPass.RecordFrame"/>.
+/// Note: <paramref name="Model"/> and <paramref name="PrevModel"/> assume rigid/TRS transforms
+/// with uniform or positive scale (sphere error/radius scaling uses max row vector length).
+/// </summary>
 public readonly record struct ClusterInstanceDesc(
     ClusterAssetHandle Asset,
     Matrix4x4 Model,

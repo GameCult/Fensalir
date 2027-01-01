@@ -13,8 +13,31 @@ namespace Fensalir.Tests;
 [Collection("D3D12Gpu")]
 public sealed class Cut3aClusterLodTests
 {
-    private const string CityKitPath = @"F:\aeth-wt\rtd-fensalir-cut2a\assets\maps\sion\city_kit.clod";
-    private const string CityRcgaPath = @"F:\aeth-wt\rtd-fensalir-cut2a\assets\maps\sion\city_rcga.clod";
+    private static string? TryFindSionClod(string fileName)
+    {
+        var envDir = Environment.GetEnvironmentVariable("RTD_SION_ASSETS_DIR");
+        string?[] candidateDirs =
+        [
+            envDir,
+            @"F:\aeth-wt\rtd-fensalir-cut2b\assets\maps\sion",
+            @"F:\aeth-wt\rtd-fensalir-cut2a\assets\maps\sion",
+            @"F:\Projects\RustToDust\assets\maps\sion",
+        ];
+
+        foreach (var dir in candidateDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                continue;
+            }
+            var candidate = Path.Combine(dir, fileName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
 
     [Fact]
     [Trait("Category", "Cpu")]
@@ -200,9 +223,10 @@ public sealed class Cut3aClusterLodTests
     [Trait("Category", "Cpu")]
     public void ClodAssetLoader_RealSionAssets_LoadAndVerifyWhenPresent()
     {
-        foreach (var path in new[] { CityKitPath, CityRcgaPath })
+        foreach (var fileName in new[] { "city_kit.clod", "city_rcga.clod" })
         {
-            if (!File.Exists(path))
+            var path = TryFindSionClod(fileName);
+            if (path is null)
             {
                 continue;
             }
@@ -290,7 +314,7 @@ public sealed class Cut3aClusterLodTests
 
             ClusterInstanceDesc[] instances = [new ClusterInstanceDesc(handle, Matrix4x4.Identity)];
 
-            // Frame 0: High MaxScreenErrorPx -> coarse root (Red)
+            // Frame 0: High MaxScreenErrorPx -> coarse root cluster (left half)
             RenderClusterFrame(
                 device, frameRing, pbrPass, clusterPass,
                 slotIdx =>
@@ -306,7 +330,7 @@ public sealed class Cut3aClusterLodTests
                     CopyCounter(cmd, clusterPass.Phase1CounterBuffer, p1CountCoarseRb);
                 });
 
-            // Frame 1: Low MaxScreenErrorPx -> fine child (Green)
+            // Frame 1: Low MaxScreenErrorPx -> fine child cluster (right half)
             RenderClusterFrame(
                 device, frameRing, pbrPass, clusterPass,
                 slotIdx =>
@@ -620,7 +644,7 @@ public sealed class Cut3aClusterLodTests
         using var f2P2Rb = CreateReadback(device.Device, 4);
         using var f2CandRb = CreateReadback(device.Device, 4);
 
-        // Frame 0: establish blocker Hi-Z.
+        // Frame 0: establish blocker Hi-Z covering all 4 targets.
         RenderClusterFrame(
             device, frameRing, pbrPass, clusterPass,
             slotIdx =>
@@ -637,8 +661,8 @@ public sealed class Cut3aClusterLodTests
                 new ClusterInstanceDesc(handle, t3),
             ]);
 
-        // Frame 1: Blocker still present -> 4 targets occluded, MaxCandidates = 1 -> 1 queued + 3 spilled to Phase 1.
-        // Frame 2: Remove blocker -> 3 spilled targets emit in Phase 1 + 1 candidate emits in Phase 2 => total 4!
+        // Frame 1: Blocker removed -> Phase 1 tests all 4 targets against Frame 0 Hi-Z (all occluded);
+        // MaxCandidates = 1 keeps 1 candidate and spills 3 to Phase 1, then Phase 2 disoccludes the 1 candidate => total 4!
         RenderClusterFrame(
             device, frameRing, pbrPass, clusterPass,
             slotIdx =>
@@ -737,17 +761,264 @@ public sealed class Cut3aClusterLodTests
         var cwFlipDepth = ReadR32F(cwFlipRb, depthFp, (int)w, (int)h);
         var backDepth = ReadR32F(backRb, depthFp, (int)w, (int)h);
 
+        var clipCenter = Vector4.Transform(new Vector4(0f, 0f, 0f, 1f), vp);
+        var expectedDepth = clipCenter.Z / clipCenter.W;
         var cPx = (int)(h / 2) * (int)w + (int)(w / 2);
-        Assert.True(ccwDepth[cPx] > 0.1f, $"Expected CCW front-face depth > 0.1, got {ccwDepth[cPx]}");
-        Assert.True(cwFlipDepth[cPx] > 0.1f, $"Expected CW-flipped front-face depth > 0.1, got {cwFlipDepth[cPx]}");
+        Assert.InRange(ccwDepth[cPx], expectedDepth - 0.002f, expectedDepth + 0.002f);
+        Assert.InRange(cwFlipDepth[cPx], expectedDepth - 0.002f, expectedDepth + 0.002f);
         Assert.All(backDepth, d => Assert.Equal(0f, d));
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void V3TileBounds_24ByteVertex_AndVelocityYSign_DecodeAccurately()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 1024L * 1024L },
+        });
+
+        var tile0Min = new Vector3(-2f, -2f, -1f);
+        var tile0Max = new Vector3(2f, 2f, 1f);
+        var tile1Min = new Vector3(10f, 10f, -1f);
+        var tile1Max = new Vector3(14f, 14f, 1f);
+        var page0 = BuildClusterPagePayload(
+            [new(11f, 11f, 0f), new(13f, 11f, 0f), new(13f, 13f, 0f), new(11f, 13f, 0f)],
+            [0, 1, 2, 0, 2, 3],
+            Vector3.UnitZ,
+            tile1Min,
+            tile1Max,
+            stride: 24);
+        var v3Bytes = SerializeClod(
+            version: 3,
+            compressPages: false,
+            sourceWindingCcw: true,
+            bMin: tile0Min,
+            bMax: tile1Max,
+            rootClusterCount: 1,
+            maxLodLevel: 0,
+            materialCount: 2,
+            tileBounds: [new ClodTileBounds(tile0Min, tile0Max), new ClodTileBounds(tile1Min, tile1Max)],
+            clusters:
+            [
+                new ClodCluster(new Vector3(12f, 12f, 0f), 2f, 0f, float.PositiveInfinity, new Vector3(12f, 12f, 0f), 2f, 0, 0, 4, 2, 0, 1),
+            ],
+            pageClusterRanges: [(0u, (ushort)1, (ushort)ClodAssetLoader.PageFlagPinnedRoot, 0u)],
+            pagePayloads: [page0]);
+
+        var v3Asset = ClodAssetLoader.Open(new MemoryStream(v3Bytes, writable: false));
+        var handle = clusterPass.RegisterAsset(v3Asset);
+        clusterPass.QueueAllPages(handle);
+
+        var camPos = new Vector3(0f, 0f, 5f);
+        var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1f, 0.5f, 50f);
+        var vp = view * proj;
+        var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+        const float deltaY = 0.5f;
+        var model = Matrix4x4.CreateTranslation(-12f, -12f, 0f);
+        var prevModel = Matrix4x4.CreateTranslation(-12f, -12f - deltaY, 0f);
+
+        var currClip = Vector4.Transform(new Vector4(0f, 0f, 0f, 1f), vp);
+        var prevClip = Vector4.Transform(new Vector4(0f, -deltaY, 0f, 1f), vp);
+        var expectedVelY = ((currClip.Y / currClip.W) - (prevClip.Y / prevClip.W)) * -0.5f;
+        var expectedDepth = currClip.Z / currClip.W;
+
+        var velFp = GetPlacedFootprint(PbrMeshPass.VelocityFormat, w, h, out var velBytes);
+        var normFp = GetPlacedFootprint(PbrMeshPass.NormalRoughnessFormat, w, h, out var normBytes);
+        var depthFp = GetPlacedFootprint(Format.R32_Float, w, h, out var depthBytes);
+        using var velRb = CreateReadback(device.Device, velBytes);
+        using var normRb = CreateReadback(device.Device, normBytes);
+        using var depthRb = CreateReadback(device.Device, depthBytes);
+
+        RenderClusterFrame(
+            device, frameRing, pbrPass, clusterPass,
+            slotIdx =>
+            {
+                pbrPass.UpdateFrameCamera(slotIdx, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+                pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+            },
+            new ClusterFrameParams(camPos, 0.5f, pxPerM, MaxScreenErrorPx: 1f, ForceDisableHiZ: true),
+            [new ClusterInstanceDesc(handle, model, PrevModel: prevModel)],
+            cmd =>
+            {
+                CopyTex2D(cmd, pbrPass.VelocityTarget, velRb, velFp);
+                CopyTex2D(cmd, pbrPass.NormalRoughnessTarget, normRb, normFp);
+                CopyTex2D(cmd, pbrPass.DepthTarget, depthRb, depthFp);
+            });
+
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+
+        var velPx = ReadRg16F(velRb, velFp, (int)w, (int)h);
+        var normPx = ReadRgba16F(normRb, normFp, (int)w, (int)h);
+        var depthPx = ReadR32F(depthRb, depthFp, (int)w, (int)h);
+
+        var cPx = (int)(h / 2) * (int)w + (int)(w / 2);
+        Assert.InRange(depthPx[cPx], expectedDepth - 0.002f, expectedDepth + 0.002f);
+        Assert.InRange(normPx[cPx * 4 + 2], 0.95f, 1.05f);
+        Assert.True(expectedVelY < -0.05f);
+        Assert.InRange(velPx[cPx * 2 + 0], -0.015f, 0.015f);
+        Assert.InRange(velPx[cPx * 2 + 1], expectedVelY - 0.015f, expectedVelY + 0.015f);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void NonResidentChildPage_FallsBackToCoarseRoot_ZeroHoles()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 1024L * 1024L },
+        });
+
+        var clodBytes = BuildSyntheticTwoLodClod(version: 1, compressPages: false, sourceWindingCcw: true, childMatchesRootGeo: true);
+        var asset = ClodAssetLoader.Open(new MemoryStream(clodBytes, writable: false));
+        var materials = new PbrMaterialGpu[] { MakeEmissiveMaterial(new Vector3(0.2f, 0.2f, 0.2f), new Vector3(2f, 2f, 2f)) };
+        using var matBuf = CreateStructuredBuffer(device.Device, materials, "Cut3a.FallbackMat");
+        var matSrv = bindless.AllocateSrv(matBuf, StructuredSrvDesc(1, (uint)Unsafe.SizeOf<PbrMaterialGpu>()));
+
+        try
+        {
+            var handle = clusterPass.RegisterAsset(asset, matSrv);
+            // Upload ONLY pinned root page 0; leave child page 1 non-resident!
+            clusterPass.QueuePageUpload(handle, 0, pinned: true);
+
+            var camPos = new Vector3(0f, 0f, 4f);
+            var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
+            var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1f, 0.1f, 100f);
+            var vp = view * proj;
+            var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+            var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+            using var hdrRb = CreateReadback(device.Device, hdrBytes);
+            using var p1CountRb = CreateReadback(device.Device, 4);
+
+            RenderClusterFrame(
+                device, frameRing, pbrPass, clusterPass,
+                slotIdx =>
+                {
+                    pbrPass.UpdateFrameCamera(slotIdx, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+                    pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                },
+                new ClusterFrameParams(camPos, 0.1f, pxPerM, MaxScreenErrorPx: 0.5f, ForceDisableHiZ: true),
+                [new ClusterInstanceDesc(handle, Matrix4x4.Identity)],
+                cmd =>
+                {
+                    CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
+                    CopyCounter(cmd, clusterPass.Phase1CounterBuffer, p1CountRb);
+                });
+
+            device.WaitForIdle();
+            AssertNoDebugErrors(device);
+
+            Assert.Equal(1u, ReadUInt(p1CountRb));
+            var hdrPx = ReadRgba16F(hdrRb, hdrFp, (int)w, (int)h);
+            var leftIdx = ((int)(h / 2) * (int)w + 41) * 4;
+            var rightIdx = ((int)(h / 2) * (int)w + 86) * 4;
+            Assert.True(hdrPx[leftIdx] > 1.5f, $"Expected fallback root pixel on left, got {hdrPx[leftIdx]}");
+            Assert.True(hdrPx[rightIdx] < 0.1f, $"Expected no child pixel on right while page 1 non-resident, got {hdrPx[rightIdx]}");
+        }
+        finally
+        {
+            bindless.Free(matSrv);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void NonPotHiZ_ZeroCandidates_AndConsecutiveRecordFrameInOneCommandList()
+    {
+        const uint w = 320;
+        const uint h = 180;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 1024L * 1024L },
+        });
+
+        Assert.Equal(256u, clusterPass.HiZ.HiZWidth);
+        Assert.Equal(128u, clusterPass.HiZ.HiZHeight);
+
+        var quadClod = ClodAssetLoader.Open(new MemoryStream(BuildQuadClod(new Vector3(-1f, -1f, 0f), new Vector3(1f, 1f, 0f), sourceWindingCcw: true), writable: false));
+        var handle = clusterPass.RegisterAsset(quadClod);
+        clusterPass.QueueAllPages(handle);
+
+        var camPos = new Vector3(0f, 0f, 5f);
+        var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), (float)w / h, 0.1f, 100f);
+        var vp = view * proj;
+        var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+        var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+        using var hdrRb = CreateReadback(device.Device, hdrBytes);
+        using var p1Rb = CreateReadback(device.Device, 4);
+        using var p2Rb = CreateReadback(device.Device, 4);
+        using var candRb = CreateReadback(device.Device, 4);
+
+        var slot = frameRing.BeginFrame();
+        clusterPass.BeginFrame(slot.Index);
+        pbrPass.UpdateFrameCamera(slot.Index, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+        pbrPass.UpdateFrameLighting(slot.Index, CreateEmptyLighting(w, h));
+
+        using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+            CommandListType.Direct,
+            slot.DirectAllocator);
+
+        var fp = new ClusterFrameParams(camPos, 0.1f, pxPerM, MaxScreenErrorPx: 1f);
+        ClusterInstanceDesc[] insts = [new ClusterInstanceDesc(handle, Matrix4x4.Identity)];
+
+        // Two consecutive RecordFrame calls inside ONE command list:
+        // Call 0 builds HiZ (HasValidHistory becomes true); Call 1 exercises usePrevHiZ == true with CandidateCounter == 0!
+        clusterPass.RecordFrame(cmd, slot.Index, pbrPass, in fp, insts, new Vector4(0f, 0f, 0f, 1f), clearTargets: true);
+        clusterPass.RecordFrame(cmd, slot.Index, pbrPass, in fp, insts, new Vector4(0f, 0f, 0f, 1f), clearTargets: true);
+
+        CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
+        CopyCounter(cmd, clusterPass.Phase1CounterBuffer, p1Rb);
+        CopyCounter(cmd, clusterPass.Phase2CounterBuffer, p2Rb);
+        CopyCounter(cmd, clusterPass.CandidateCounterBuffer, candRb);
+
+        cmd.Close();
+        device.DirectQueue.ExecuteCommandList(cmd);
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+
+        Assert.Equal(1u, ReadUInt(p1Rb));
+        Assert.Equal(0u, ReadUInt(p2Rb));
+        Assert.Equal(0u, ReadUInt(candRb));
+
+        var hdrPx = ReadRgba16F(hdrRb, hdrFp, (int)w, (int)h);
+        var c4 = ((int)(h / 2) * (int)w + (int)(w / 2)) * 4;
+        Assert.True(float.IsFinite(hdrPx[c4]) && hdrPx[c4] + hdrPx[c4 + 1] + hdrPx[c4 + 2] > 0.05f);
     }
 
     [Fact]
     [Trait("Category", "Gpu")]
     public void CityKitClod_GpuRenderSmoke_EightMiBPool_ZeroGbvErrors()
     {
-        if (!File.Exists(CityKitPath))
+        if (TryFindSionClod("city_kit.clod") is not { } cityKitPath)
         {
             return;
         }
@@ -765,7 +1036,7 @@ public sealed class Cut3aClusterLodTests
             PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 8L * 1024 * 1024 },
         });
 
-        var asset = ClodAssetLoader.Open(CityKitPath);
+        var asset = ClodAssetLoader.Open(cityKitPath);
         var handle = clusterPass.RegisterAsset(asset);
         for (var p = 0; p < asset.PinnedPageCount; p++)
         {
@@ -842,6 +1113,102 @@ public sealed class Cut3aClusterLodTests
 
         Assert.True(nonEmptyDepthCount > 0, "Expected non-empty city_kit.clod depth pixels");
         Assert.True(litColorCount > 0, "Expected non-empty city_kit.clod HDR color pixels");
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void CityRcgaClod_V3PinnedRoots_GpuRenderSmoke_ZeroGbvErrors()
+    {
+        if (TryFindSionClod("city_rcga.clod") is not { } rcgaPath)
+        {
+            return;
+        }
+
+        const uint w = 320;
+        const uint h = 180;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 16L * 1024 * 1024 },
+        });
+
+        var asset = ClodAssetLoader.Open(rcgaPath);
+        var handle = clusterPass.RegisterAsset(asset);
+        for (var p = 0; p < asset.PinnedPageCount; p++)
+        {
+            clusterPass.QueuePageUpload(handle, (ushort)p, pinned: true);
+        }
+
+        var center = (asset.Header.BoundsMin + asset.Header.BoundsMax) * 0.5f;
+        var extents = asset.Header.BoundsMax - asset.Header.BoundsMin;
+        var radius = MathF.Max(1f, extents.Length() * 0.5f);
+        var camPos = center + new Vector3(0f, radius * 0.35f, radius * 1.15f);
+        var view = Matrix4x4.CreateLookAt(camPos, center, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), (float)w / h, 0.25f, radius * 10f);
+        var vp = view * proj;
+        var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+        var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+        var normFp = GetPlacedFootprint(PbrMeshPass.NormalRoughnessFormat, w, h, out var normBytes);
+        var depthFp = GetPlacedFootprint(Format.R32_Float, w, h, out var depthBytes);
+        using var hdrRb = CreateReadback(device.Device, hdrBytes);
+        using var normRb = CreateReadback(device.Device, normBytes);
+        using var depthRb = CreateReadback(device.Device, depthBytes);
+
+        for (var f = 0; f < 2; f++)
+        {
+            var capture = f == 1;
+            RenderClusterFrame(
+                device, frameRing, pbrPass, clusterPass,
+                slotIdx =>
+                {
+                    pbrPass.UpdateFrameCamera(slotIdx, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+                    pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                },
+                new ClusterFrameParams(camPos, 0.25f, pxPerM, MaxScreenErrorPx: 2.0f),
+                [new ClusterInstanceDesc(handle, Matrix4x4.Identity)],
+                capture
+                    ? cmd =>
+                    {
+                        CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
+                        CopyTex2D(cmd, pbrPass.NormalRoughnessTarget, normRb, normFp);
+                        CopyTex2D(cmd, pbrPass.DepthTarget, depthRb, depthFp);
+                    }
+                    : null);
+        }
+
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+
+        var hdrPx = ReadRgba16F(hdrRb, hdrFp, (int)w, (int)h);
+        var normPx = ReadRgba16F(normRb, normFp, (int)w, (int)h);
+        var depthPx = ReadR32F(depthRb, depthFp, (int)w, (int)h);
+
+        var nonEmptyDepthCount = 0;
+        var litColorCount = 0;
+        for (var i = 0; i < depthPx.Length; i++)
+        {
+            Assert.True(float.IsFinite(depthPx[i]));
+            if (depthPx[i] > 0f)
+            {
+                nonEmptyDepthCount++;
+                var c4 = i * 4;
+                Assert.True(float.IsFinite(hdrPx[c4]) && float.IsFinite(hdrPx[c4 + 1]) && float.IsFinite(hdrPx[c4 + 2]));
+                Assert.True(float.IsFinite(normPx[c4]) && float.IsFinite(normPx[c4 + 1]) && float.IsFinite(normPx[c4 + 2]));
+                if (hdrPx[c4] + hdrPx[c4 + 1] + hdrPx[c4 + 2] > 0.01f)
+                {
+                    litColorCount++;
+                }
+            }
+        }
+
+        Assert.True(nonEmptyDepthCount > 0, "Expected non-empty city_rcga.clod depth pixels");
+        Assert.True(litColorCount > 0, "Expected non-empty city_rcga.clod HDR color pixels");
     }
 
     // -------------------------------------------------------------------------

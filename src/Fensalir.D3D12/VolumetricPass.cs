@@ -22,6 +22,17 @@ public sealed unsafe class VolumetricPass : IDisposable
 {
     public const float DefaultZNear = 0.25f;
     public const float DefaultZFar = 500.0f;
+    public const float MaxZFar = 4000.0f;
+
+    internal static float ValidateAndClampZFar(float zFar)
+    {
+        if (!float.IsFinite(zFar) || zFar <= DefaultZNear)
+        {
+            throw new ArgumentOutOfRangeException(nameof(zFar), zFar, $"zFar must be finite and greater than {DefaultZNear}.");
+        }
+
+        return Math.Clamp(zFar, DefaultZNear + 1.0f, MaxZFar);
+    }
 
     public const uint ShapeNoiseDim = 128;
     public const uint DetailNoiseDim = 32;
@@ -451,12 +462,14 @@ public sealed unsafe class VolumetricPass : IDisposable
         uint frameIndex = 0,
         float timeSeconds = 0f,
         Vector3? cameraPos = null,
-        SparseFluidPass? fluidPass = null)
+        SparseFluidPass? fluidPass = null,
+        float zFar = DefaultZFar)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(atmospherePass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        var clampedZFar = ValidateAndClampZFar(zFar);
 
         var cfg = brickmapConfig ?? VolumetricBrickmapConfig.Default;
         var emitterCount = Math.Min(emitters.Length, maxEmitters);
@@ -525,7 +538,7 @@ public sealed unsafe class VolumetricPass : IDisposable
             MarchScale = (uint)MarchScale,
             WrapSamplerIdx = wrapSampler.Index,
             ZNear = DefaultZNear,
-            ZFar = DefaultZFar,
+            ZFar = clampedZFar,
             BlueNoiseSrv = blueNoise.SrvIndex,
             MarchResultUav = marchResultUav.Index,
             MarchResultSrv = marchResultSrv.Index,

@@ -19,13 +19,13 @@ public sealed class Cut4bFluidIntegrationTests
     [Trait("Category", "Cpu")]
     public void GpuParamStructs_HaveExactSizesAlignment_AndInvalidDefaults()
     {
-        Assert.Equal(672, Marshal.SizeOf<VolumetricFrameParamsGpu>());
-        Assert.Equal(672, Unsafe.SizeOf<VolumetricFrameParamsGpu>());
+        Assert.Equal(688, Marshal.SizeOf<VolumetricFrameParamsGpu>());
+        Assert.Equal(688, Unsafe.SizeOf<VolumetricFrameParamsGpu>());
         Assert.Equal(0, Marshal.SizeOf<VolumetricFrameParamsGpu>() % 16);
-        Assert.Equal(656, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidScatterSrv)));
-        Assert.Equal(660, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidSpanSrv)));
-        Assert.Equal(664, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidPad0)));
-        Assert.Equal(668, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidPad1)));
+        Assert.Equal(672, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidScatterSrv)));
+        Assert.Equal(676, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidSpanSrv)));
+        Assert.Equal(680, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidPad0)));
+        Assert.Equal(684, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidPad1)));
 
         var defaultVol = new VolumetricFrameParamsGpu();
         Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidScatterSrv);

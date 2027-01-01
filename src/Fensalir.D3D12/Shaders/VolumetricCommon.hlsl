@@ -222,6 +222,8 @@ float3 SampleSkyViewLut(
 // ============================================================================
 
 static const uint INVALID_VOL_SRV = 0xFFFFFFFFu;
+static const uint HEIGHT_FOG_FLAG_NEBULA_EMISSIVE = 1u;
+static const uint HEIGHT_FOG_FLAG_FLOW_DISPLACE_Y = 2u;
 static const uint BRICK_COARSE_LOD_SENTINEL = 0xFFFFFFFEu;
 static const uint BRICK_GRID_X = 32u;
 static const uint BRICK_GRID_Y = 16u;
@@ -275,6 +277,11 @@ struct HeightFogParams
     uint PatchSrv;
     uint PatchHeightSrv;
     uint TintSrv;
+
+    uint Flags;
+    float FlowScrollY;
+    float NoiseSpeed;
+    float NebulaSunScatterScale;
 };
 
 struct CloudParams
@@ -610,6 +617,48 @@ float triNoise3d(float3 worldPos, HeightFogParams fog)
     return pow(saturate(n * 1.45f), max(fog.NoiseExponent, 0.05f));
 }
 
+float tri2(float x)
+{
+    return 1.0f - 2.0f * abs(frac(x) - 0.5f);
+}
+
+float EvalNebulaDisplacementY(float3 pos, HeightFogParams fog, float heightFade)
+{
+    bool hasFlow = abs(fog.FlowAmplitude) > 0.0f;
+    float3 fl = 0.0f;
+    if (hasFlow)
+    {
+        float3 field = pos / max(fog.FlowScale, 0.5f);
+        fl = Tri3D(
+            field - float3(0.0f, fog.FlowScroll, 0.0f),
+            field * 1.61803398875f - float3(0.0f, fog.FlowScrollY, 0.0f)) * fog.FlowAmplitude;
+        fl.y *= 0.5f;
+    }
+
+    float invScale = 1.0f / max(fog.NoiseScale, 1e-4f);
+    uint tapCount = hasFlow ? 4u : 2u;
+    float disp = 0.0f;
+
+    [loop]
+    for (uint k = 0u; k < tapCount; k++)
+    {
+        bool hiBand = hasFlow ? (k >= 2u) : (k == 1u);
+        float phase = hiBand
+            ? frac(fog.FlowCycle * 2.0f + ((k & 1u) != 0u ? 0.75f : 0.25f))
+            : frac(fog.FlowCycle + ((k & 1u) != 0u ? 0.5f : 0.0f));
+        float weight = hasFlow ? tri2(phase) : 1.0f;
+        float periodMul = hiBand ? 0.5f : 1.0f;
+        float freqMul = hiBand ? 8.0f : 1.0f;
+        float signAmp = hiBand ? -0.5f : 1.0f;
+
+        float3 samplePos = (pos + fl * ((phase - 0.5f) * fog.FlowPeriod * periodMul)) * (invScale * freqMul);
+        float n = max(Tri3DFogScalar(samplePos, fog.NoiseSpeed, fog.NoiseTime) + 0.001f, 1e-4f);
+        disp += pow(n, fog.NoiseExponent) * weight * signAmp;
+    }
+
+    return disp * heightFade * fog.NoiseAmplitude;
+}
+
 // ============================================================================
 // Analytic height fog + Aetheria nebula
 // ============================================================================
@@ -638,6 +687,9 @@ void EvalHeightFogMedium(
         return;
     }
 
+    bool isNebulaEmissive = (fog.Flags & HEIGHT_FOG_FLAG_NEBULA_EMISSIVE) != 0u;
+    bool useFlowDisp = (fog.Flags & HEIGHT_FOG_FLAG_FLOW_DISPLACE_Y) != 0u;
+
     float height = worldPos.y - fog.BaseY;
     float density = 0.0f;
     if (fog.Density > 0.0f)
@@ -652,38 +704,55 @@ void EvalHeightFogMedium(
         density += fog.FillDensity * pow(1.0f - distNorm, max(fog.FillExponent, 0.05f));
     }
 
+    SamplerState clampSamp = SamplerDescriptorHeap[clampSamplerIdx];
+    bool hasPatch = fog.PatchSrv != INVALID_VOL_SRV;
+    bool hasTint = fog.TintSrv != INVALID_VOL_SRV;
+    bool evalPatchBlock = hasPatch || (useFlowDisp && fog.PatchDensity > 0.0f);
+    float2 gridUv = (hasPatch || hasTint || evalPatchBlock)
+        ? saturate(worldPos.xz * fog.GridTransform.xy + fog.GridTransform.zw)
+        : float2(0.0f, 0.0f);
+
     float3 tint = fog.Albedo;
-    if (fog.PatchSrv != INVALID_VOL_SRV)
+    if (evalPatchBlock)
     {
-        Texture2D<float4> patchTex = ResourceDescriptorHeap[fog.PatchSrv];
-        SamplerState samp = SamplerDescriptorHeap[clampSamplerIdx];
-        float2 gridUv = saturate(worldPos.xz * fog.GridTransform.xy + fog.GridTransform.zw);
-        float patchMask = patchTex.SampleLevel(samp, gridUv, 0.0f).r;
+        float patchMask = 1.0f;
+        if (hasPatch)
+        {
+            Texture2D<float4> patchTex = ResourceDescriptorHeap[fog.PatchSrv];
+            patchMask = patchTex.SampleLevel(clampSamp, gridUv, 0.0f).r;
+        }
         float floorH = fog.BaseY + fog.FloorOffset;
         if (fog.SurfaceHeightSrv != INVALID_VOL_SRV)
         {
             Texture2D<float4> surfTex = ResourceDescriptorHeap[fog.SurfaceHeightSrv];
-            floorH = surfTex.SampleLevel(samp, gridUv, 0.0f).r + fog.FloorOffset;
+            floorH = surfTex.SampleLevel(clampSamp, gridUv, 0.0f).r + fog.FloorOffset;
         }
         float patchH = floorH + 8.0f;
         if (fog.PatchHeightSrv != INVALID_VOL_SRV)
         {
             Texture2D<float4> phTex = ResourceDescriptorHeap[fog.PatchHeightSrv];
-            patchH = phTex.SampleLevel(samp, gridUv, 0.0f).r;
+            patchH = phTex.SampleLevel(clampSamp, gridUv, 0.0f).r;
         }
-        float floorFactor = saturate((worldPos.y - floorH) / max(fog.FloorBlend, 1e-3f));
-        float patchFactor = saturate((patchH - worldPos.y) / max(fog.PatchBlend, 1e-3f));
-        density += fog.PatchDensity * patchMask * (1.0f - floorFactor) * patchFactor;
 
-        if (fog.TintSrv != INVALID_VOL_SRV)
+        float evalY = worldPos.y;
+        if (useFlowDisp && abs(fog.NoiseAmplitude) > 0.0f && fog.PatchDensity > 0.0f && patchMask > 1e-6f)
         {
-            Texture2D<float4> tintTex = ResourceDescriptorHeap[fog.TintSrv];
-            float mip = max(fog.TintLodExponent, 0.0f);
-            tint *= tintTex.SampleLevel(samp, gridUv, mip).rgb;
+            float dist = worldPos.y - floorH;
+            if (fog.SafetyDistance <= 0.0f || dist < fog.SafetyDistance)
+            {
+                float heightFade = (fog.SafetyDistance > 0.0f)
+                    ? (1.0f - smoothstep(fog.SafetyDistance * 0.75f, fog.SafetyDistance, dist))
+                    : 1.0f;
+                evalY = worldPos.y + EvalNebulaDisplacementY(worldPos, fog, heightFade);
+            }
         }
+
+        float floorFactor = saturate((evalY - floorH) / max(fog.FloorBlend, 1e-3f));
+        float patchFactor = saturate((patchH - evalY) / max(fog.PatchBlend, 1e-3f));
+        density += fog.PatchDensity * patchMask * (1.0f - floorFactor) * patchFactor;
     }
 
-    if (fog.NoiseAmplitude > 0.0f)
+    if (!useFlowDisp && fog.NoiseAmplitude > 0.0f)
     {
         float n = triNoise3d(worldPos, fog);
         density *= max(0.0f, 1.0f + (n - 0.5f) * 2.0f * fog.NoiseAmplitude);
@@ -695,6 +764,13 @@ void EvalHeightFogMedium(
         return;
     }
 
+    if (hasTint)
+    {
+        float mip = clamp(pow(max(0.01f, density), fog.TintLodExponent), 0.0f, 16.0f);
+        Texture2D<float4> tintTex = ResourceDescriptorHeap[fog.TintSrv];
+        tint *= tintTex.SampleLevel(clampSamp, gridUv, mip).rgb;
+    }
+
     float extScale = max(fog.ExtinctionScale, 1e-3f) * (fog.Extinction > 0.0f ? fog.Extinction : 1.0f);
     float scatter = density;
     float extinct = density * extScale;
@@ -704,8 +780,9 @@ void EvalHeightFogMedium(
     sigmaS = tint * scatter;
     sigmaT = float3(extinct, extinct, extinct);
 
-    float3 ambient = float3(0.08f, 0.10f, 0.14f) * max(fog.Luminance, 0.0f);
-    inScatter = sigmaS * (sunColor * sunIntensity * sunVisibility * phase * 0.25f + ambient);
+    float sunScale = isNebulaEmissive ? max(fog.NebulaSunScatterScale, 0.0f) : 1.0f;
+    float3 ambient = (isNebulaEmissive ? float3(1.0f, 1.0f, 1.0f) : float3(0.08f, 0.10f, 0.14f)) * max(fog.Luminance, 0.0f);
+    inScatter = sigmaS * (sunColor * sunIntensity * sunVisibility * phase * 0.25f * sunScale + ambient);
 }
 
 // ============================================================================

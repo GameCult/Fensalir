@@ -5,7 +5,18 @@ using Fensalir.Contracts;
 namespace Fensalir.D3D12;
 
 /// <summary>
-/// Analytic height fog + Aetheria nebula medium parameters (160 bytes, 16-byte aligned).
+/// Behavior flags for <see cref="HeightFogParamsGpu"/>.
+/// </summary>
+[Flags]
+public enum HeightFogFlags : uint
+{
+    None = 0u,
+    NebulaEmissive = 1u << 0,
+    FlowDisplaceY = 1u << 1,
+}
+
+/// <summary>
+/// Analytic height fog + Aetheria nebula medium parameters (176 bytes, 16-byte aligned).
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct HeightFogParamsGpu
@@ -55,6 +66,11 @@ public struct HeightFogParamsGpu
     public uint PatchHeightSrv;
     public uint TintSrv;
 
+    public uint Flags;
+    public float FlowScrollY;
+    public float NoiseSpeed;
+    public float NebulaSunScatterScale;
+
     public static HeightFogParamsGpu None => new()
     {
         Albedo = Vector3.One,
@@ -62,10 +78,14 @@ public struct HeightFogParamsGpu
         MaxDistance = 0f,
         Enabled = 0u,
         GridTransform = new Vector4(1f, 1f, 0f, 0f),
-        SurfaceHeightSrv = BindlessSrv.Invalid.Index,
-        PatchSrv = BindlessSrv.Invalid.Index,
-        PatchHeightSrv = BindlessSrv.Invalid.Index,
-        TintSrv = BindlessSrv.Invalid.Index,
+        SurfaceHeightSrv = BindlessSrv.InvalidIndex,
+        PatchSrv = BindlessSrv.InvalidIndex,
+        PatchHeightSrv = BindlessSrv.InvalidIndex,
+        TintSrv = BindlessSrv.InvalidIndex,
+        Flags = 0u,
+        FlowScrollY = 0f,
+        NoiseSpeed = 0f,
+        NebulaSunScatterScale = 0f,
     };
 
     public static HeightFogParamsGpu FromValleyFog(
@@ -111,12 +131,27 @@ public struct HeightFogParamsGpu
         FlowScroll = 0.12f,
         Enabled = 1u,
         GridTransform = new Vector4(1f, 1f, 0f, 0f),
-        SurfaceHeightSrv = BindlessSrv.Invalid.Index,
-        PatchSrv = BindlessSrv.Invalid.Index,
-        PatchHeightSrv = BindlessSrv.Invalid.Index,
-        TintSrv = BindlessSrv.Invalid.Index,
+        SurfaceHeightSrv = BindlessSrv.InvalidIndex,
+        PatchSrv = BindlessSrv.InvalidIndex,
+        PatchHeightSrv = BindlessSrv.InvalidIndex,
+        TintSrv = BindlessSrv.InvalidIndex,
+        Flags = 0u,
+        FlowScrollY = 0f,
+        NoiseSpeed = 0f,
+        NebulaSunScatterScale = 1.0f,
     };
 
+    /// <summary>
+    /// Builds an Aetheria volumetric nebula <see cref="HeightFogParamsGpu"/> descriptor.
+    /// </summary>
+    /// <remarks>
+    /// When <see cref="HeightFogFlags.FlowDisplaceY"/> is set in <paramref name="flags"/>,
+    /// both <paramref name="noiseScale"/> (Aetheria default <c>414.2167f</c>) and
+    /// <paramref name="flowScale"/> (Aetheria default <c>200.0f</c>) are interpreted as world-space
+    /// wavelengths in meters rather than inverse frequency multipliers.
+    /// Optional bindless SRV indices default to <see cref="BindlessSrv.InvalidIndex"/> when omitted or null
+    /// so unbound descriptors never alias slot 0.
+    /// </remarks>
     public static HeightFogParamsGpu FromNebula(
         float fillDensity,
         float fillDistance,
@@ -135,21 +170,25 @@ public struct HeightFogParamsGpu
         float maxDistance = 4000f,
         Vector3? albedo = null,
         float phaseG = 0.45f,
-        float noiseScale = 0.02f,
+        float noiseScale = 414.2167f,
         float noiseExponent = 1.4f,
         float noiseAmplitude = 0.6f,
         float noiseSlopeExponent = 1.0f,
         float noiseTime = 0f,
         float flowCycle = 8f,
         float flowPeriod = 16f,
-        float flowScale = 0.04f,
+        float flowScale = 200.0f,
         float flowAmplitude = 0.4f,
         float flowScroll = 0.1f,
         Vector4? gridTransform = null,
         uint? surfaceHeightSrv = null,
         uint? patchSrv = null,
         uint? patchHeightSrv = null,
-        uint? tintSrv = null) => new()
+        uint? tintSrv = null,
+        uint flags = (uint)(HeightFogFlags.NebulaEmissive | HeightFogFlags.FlowDisplaceY),
+        float flowScrollY = 0f,
+        float noiseSpeed = 0.0025f,
+        float nebulaSunScatterScale = 0f) => new()
     {
         Density = 0.0f,
         BaseY = baseY,
@@ -182,10 +221,14 @@ public struct HeightFogParamsGpu
         FlowScroll = flowScroll,
         Enabled = 1u,
         GridTransform = gridTransform ?? new Vector4(1f, 1f, 0f, 0f),
-        SurfaceHeightSrv = surfaceHeightSrv ?? BindlessSrv.Invalid.Index,
-        PatchSrv = patchSrv ?? BindlessSrv.Invalid.Index,
-        PatchHeightSrv = patchHeightSrv ?? BindlessSrv.Invalid.Index,
-        TintSrv = tintSrv ?? BindlessSrv.Invalid.Index,
+        SurfaceHeightSrv = surfaceHeightSrv ?? BindlessSrv.InvalidIndex,
+        PatchSrv = patchSrv ?? BindlessSrv.InvalidIndex,
+        PatchHeightSrv = patchHeightSrv ?? BindlessSrv.InvalidIndex,
+        TintSrv = tintSrv ?? BindlessSrv.InvalidIndex,
+        Flags = flags,
+        FlowScrollY = flowScrollY,
+        NoiseSpeed = noiseSpeed,
+        NebulaSunScatterScale = nebulaSunScatterScale,
     };
 }
 

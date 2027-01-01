@@ -103,7 +103,9 @@ public static class SponzaShowcaseRunner
         Vector3 SunColor,
         float SunIntensity,
         float IblIntensity,
+        Vector3 IblTint,
         float Exposure,
+        float SkyExposure,
         float BloomIntensity,
         AtmospherePreset Atmosphere,
         HeightFogParamsGpu HeightFog,
@@ -123,10 +125,12 @@ public static class SponzaShowcaseRunner
             Mode: LightingMode.Twilight,
             Label: "TWILIGHT",
             SunDir: sunDir,
-            SunColor: new Vector3(0.58f, 0.68f, 1.0f),
-            SunIntensity: 0.8f,
-            IblIntensity: 0.25f,
+            SunColor: new Vector3(0.32f, 0.48f, 1.0f),
+            SunIntensity: 0.08f,
+            IblIntensity: 0.045f,
+            IblTint: new Vector3(0.24f, 0.40f, 0.95f),
             Exposure: 1.35f,
+            SkyExposure: 0.45f,
             BloomIntensity: 0.30f,
             Atmosphere: AtmospherePreset.Sunset(sunDir),
             HeightFog: HeightFogParamsGpu.FromValleyFog(
@@ -148,9 +152,11 @@ public static class SponzaShowcaseRunner
             Label: "NOON",
             SunDir: sunDir,
             SunColor: new Vector3(1.0f, 0.96f, 0.88f),
-            SunIntensity: 4.2f,
-            IblIntensity: 0.75f,
-            Exposure: 0.95f,
+            SunIntensity: 85.0f,
+            IblIntensity: 12.0f,
+            IblTint: new Vector3(0.78f, 0.88f, 1.05f),
+            Exposure: 0.085f,
+            SkyExposure: 14.0f,
             BloomIntensity: 0.18f,
             Atmosphere: AtmospherePreset.ClearSion(sunDir),
             HeightFog: HeightFogParamsGpu.FromValleyFog(
@@ -465,9 +471,16 @@ public static class SponzaShowcaseRunner
                 using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
                 using var skyPass = new SkyPass(device, bindless);
 
-                using var sponza = decodedSponza is not null
-                    ? GltfMeshLoader.UploadToGpu(device, bindless, decodedSponza)
-                    : GltfMeshLoader.LoadFromFile(device, bindless, options.SponzaPath);
+                decodedSponza ??= GltfMeshLoader.DecodeFromFile(options.SponzaPath);
+                var skyVisHeightGrid = SkyVisibilityPass.BuildOccluderHeightGrid(
+                    decodedSponza,
+                    SkyVisibilityPass.DefaultResolution,
+                    out var skyVisWorldMinXZ,
+                    out var skyVisWorldSizeXZ);
+                using var skyVisPass = new SkyVisibilityPass(device, bindless, SkyVisibilityPass.DefaultResolution);
+                skyVisPass.BakeFromHeightGrid(device, frameRing, skyVisHeightGrid, skyVisWorldMinXZ, skyVisWorldSizeXZ);
+
+                using var sponza = GltfMeshLoader.UploadToGpu(device, bindless, decodedSponza);
 
                 var lightingMode = LightingMode.Twilight;
                 var restirEnabled = true;
@@ -1074,9 +1087,14 @@ public static class SponzaShowcaseRunner
                             prevViewProj: prevViewProj,
                             viewProjJittered: viewProjJittered,
                             jitterNdc: jitterNdc,
-                            prevJitterNdc: prevJitterNdc);
+                            prevJitterNdc: prevJitterNdc,
+                            skyVisSrv: skyVisPass.SkyVisSrv,
+                            heightOccSrv: skyVisPass.HeightOccSrv,
+                            skyVisWorldMinXZ: skyVisWorldMinXZ,
+                            skyVisWorldSizeXZ: skyVisWorldSizeXZ,
+                            iblTint: preset.IblTint);
 
-                        skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, preset.SunDir, preset.SunIntensity, 0.85f, preset.SunColor);
+                        skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, preset.SunDir, preset.SunIntensity, preset.SkyExposure, preset.SunColor);
                         directProfiler.EndScope(cmd, "PBR+Sky");
 
                         if (restirEnabled)

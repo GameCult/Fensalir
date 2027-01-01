@@ -58,6 +58,15 @@ struct FrameLightingDataGpu
     uint ViewportHeight;
     uint Pad0;
     uint Pad1;
+    // Cut 18: SkyVisibilityPass indoor/horizon IBL occlusion + IblTint (16-byte aligned rows).
+    uint SkyVisSrv;
+    uint HeightOccSrv;
+    float2 SkyVisWorldMinXZ;
+    float2 SkyVisWorldInvSizeXZ;
+    uint PadSkyVis0;
+    uint PadSkyVis1;
+    float3 IblTint;
+    float PadSkyVis;
 };
 
 struct PunctualLightGpu
@@ -435,6 +444,37 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
         ao = saturate(aoTex.Load(int3(px, 0)));
     }
 
+    float skyVis = 1.0f;
+    if (fl.HeightOccSrv != INVALID_BINDLESS || fl.SkyVisSrv != INVALID_BINDLESS)
+    {
+        float2 skyUv = (input.WorldPos.xz - fl.SkyVisWorldMinXZ) * fl.SkyVisWorldInvSizeXZ;
+        if (all(skyUv >= 0.0f) && all(skyUv <= 1.0f))
+        {
+            float roofFactor = 1.0f;
+            if (fl.HeightOccSrv != INVALID_BINDLESS)
+            {
+                Texture2D<float> heightOccTex = ResourceDescriptorHeap[fl.HeightOccSrv];
+                float roofY = heightOccTex.SampleLevel(clampSmp, skyUv, 0.0f);
+                if (roofY > input.WorldPos.y + 0.50f)
+                {
+                    roofFactor = lerp(1.0f, 0.14f, smoothstep(0.50f, 2.20f, roofY - input.WorldPos.y));
+                }
+            }
+
+            float horizonVis = 1.0f;
+            if (fl.SkyVisSrv != INVALID_BINDLESS)
+            {
+                Texture2D<float4> skyVisTex = ResourceDescriptorHeap[fl.SkyVisSrv];
+                float4 hSin = skyVisTex.SampleLevel(clampSmp, skyUv, 0.0f);
+                float4 w = float4(max(n.x, 0.15f), max(-n.x, 0.15f), max(n.z, 0.15f), max(-n.z, 0.15f));
+                w /= dot(w, 1.0f);
+                horizonVis = saturate(1.0f - dot(hSin, w) * 0.85f);
+            }
+
+            skyVis = clamp(roofFactor * lerp(0.25f, 1.0f, horizonVis), 0.10f, 1.0f);
+        }
+    }
+
     if (fl.IrradianceSrv != INVALID_BINDLESS &&
         fl.PmremSrv != INVALID_BINDLESS &&
         fl.BrdfLutSrv != INVALID_BINDLESS)
@@ -455,15 +495,17 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
         float specAo = ComputeSpecularOcclusion(nDotV, ao, roughness);
         float3 specularIbl = prefiltered * (f * envBrdf.x + envBrdf.y) * specAo;
 
-        color += (diffuseIbl + specularIbl) * iblIntensity;
+        color += (diffuseIbl + specularIbl) * (fl.IblTint * skyVis * iblIntensity);
     }
     else
     {
         float hemi = 0.5f + 0.5f * n.y;
         float3 ambientIrradiance = lerp(float3(0.06f, 0.09f, 0.14f), float3(0.24f, 0.30f, 0.42f), hemi);
         float3 fresnelView = FresnelSchlick(nDotV, f0);
-        color += baseColor.rgb * ambientIrradiance * (1.0f - metallic * 0.65f) * ao;
-        color += fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * ComputeSpecularOcclusion(nDotV, ao, roughness);
+        float3 fallbackIbl =
+            baseColor.rgb * ambientIrradiance * (1.0f - metallic * 0.65f) * ao +
+            fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * ComputeSpecularOcclusion(nDotV, ao, roughness);
+        color += fallbackIbl * (fl.IblTint * skyVis);
     }
 
     color += emissive * 1.6f;

@@ -352,6 +352,263 @@ public sealed class SkyVisibilityPass : IDisposable
 
     private static uint DivRoundUp(uint n, uint d) => (n + d - 1u) / d;
 
+    /// <summary>
+    /// Rasterizes a <see cref="DecodedGltfAsset"/> into a square <paramref name="resolution"/>×<paramref name="resolution"/>
+    /// maximum-world-Y occluder height grid suitable for <see cref="PackHalf2x16"/> and <see cref="RecordScatterTile"/>.
+    /// Open courtyard cells with only floor geometry remain low (≈ 0m), while covered colonnades/arches/roofs store their roof Y.
+    /// </summary>
+    public static float[] BuildOccluderHeightGrid(
+        DecodedGltfAsset asset,
+        uint resolution,
+        out Vector2 worldMinXZ,
+        out Vector2 worldSizeXZ)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        if (resolution < 8 || !BitOperations.IsPow2(resolution))
+        {
+            throw new ArgumentOutOfRangeException(nameof(resolution), resolution, "resolution must be a power of 2 and >= 8.");
+        }
+
+        var worldVerts = new List<Vector3>();
+        foreach (var sub in asset.SubMeshes)
+        {
+            var xf = sub.LocalTransform;
+            var first = (int)sub.FirstIndex;
+            var count = (int)sub.IndexCount;
+            if (count < 3)
+            {
+                continue;
+            }
+
+            var end = first + count;
+            for (var i = first; i + 2 < end; i += 3)
+            {
+                var p0 = Vector3.Transform(asset.Vertices[(int)asset.Indices[i + 0]].Position, xf);
+                var p1 = Vector3.Transform(asset.Vertices[(int)asset.Indices[i + 1]].Position, xf);
+                var p2 = Vector3.Transform(asset.Vertices[(int)asset.Indices[i + 2]].Position, xf);
+                worldVerts.Add(p0);
+                worldVerts.Add(p1);
+                worldVerts.Add(p2);
+            }
+        }
+
+        return BuildOccluderHeightGrid(worldVerts, resolution, out worldMinXZ, out worldSizeXZ);
+    }
+
+    /// <summary>
+    /// Rasterizes world-space triangle vertices (every 3 elements = 1 triangle) into a square
+    /// <paramref name="resolution"/>×<paramref name="resolution"/> maximum-world-Y occluder height grid.
+    /// </summary>
+    public static float[] BuildOccluderHeightGrid(
+        IReadOnlyList<Vector3> worldTriangleVertices,
+        uint resolution,
+        out Vector2 worldMinXZ,
+        out Vector2 worldSizeXZ)
+    {
+        ArgumentNullException.ThrowIfNull(worldTriangleVertices);
+        if (resolution < 8 || !BitOperations.IsPow2(resolution))
+        {
+            throw new ArgumentOutOfRangeException(nameof(resolution), resolution, "resolution must be a power of 2 and >= 8.");
+        }
+
+        var grid = new float[(int)(resolution * resolution)];
+        if (worldTriangleVertices.Count < 3)
+        {
+            worldMinXZ = new Vector2(-1.0f, -1.0f);
+            worldSizeXZ = new Vector2(2.0f, 2.0f);
+            return grid;
+        }
+
+        var minX = float.PositiveInfinity;
+        var maxX = float.NegativeInfinity;
+        var minZ = float.PositiveInfinity;
+        var maxZ = float.NegativeInfinity;
+        var minY = 0.0f;
+
+        for (var i = 0; i < worldTriangleVertices.Count; i++)
+        {
+            var p = worldTriangleVertices[i];
+            if (p.X < minX) minX = p.X;
+            if (p.X > maxX) maxX = p.X;
+            if (p.Z < minZ) minZ = p.Z;
+            if (p.Z > maxZ) maxZ = p.Z;
+            if (p.Y < minY) minY = p.Y;
+        }
+
+        // Square world footprint centered on the asset XZ bounds (matches SkyVisibilityMapInfo's uniform texel size).
+        const float marginM = 1.0f;
+        var spanX = MathF.Max(1.0f, maxX - minX);
+        var spanZ = MathF.Max(1.0f, maxZ - minZ);
+        var mapSizeM = MathF.Max(spanX, spanZ) + marginM * 2.0f;
+        var centerX = 0.5f * (minX + maxX);
+        var centerZ = 0.5f * (minZ + maxZ);
+        worldMinXZ = new Vector2(centerX - 0.5f * mapSizeM, centerZ - 0.5f * mapSizeM);
+        worldSizeXZ = new Vector2(mapSizeM, mapSizeM);
+
+        Array.Fill(grid, minY);
+
+        var resI = (int)resolution;
+        var invSize = resolution / mapSizeM;
+        var ox = worldMinXZ.X;
+        var oz = worldMinXZ.Y;
+
+        for (var i = 0; i + 2 < worldTriangleVertices.Count; i += 3)
+        {
+            var a = worldTriangleVertices[i + 0];
+            var b = worldTriangleVertices[i + 1];
+            var c = worldTriangleVertices[i + 2];
+            var triMaxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
+
+            var ax = (a.X - ox) * invSize;
+            var az = (a.Z - oz) * invSize;
+            var bx = (b.X - ox) * invSize;
+            var bz = (b.Z - oz) * invSize;
+            var cx = (c.X - ox) * invSize;
+            var cz = (c.Z - oz) * invSize;
+
+            var tMinX = Math.Clamp((int)MathF.Floor(MathF.Min(ax, MathF.Min(bx, cx))), 0, resI - 1);
+            var tMaxX = Math.Clamp((int)MathF.Ceiling(MathF.Max(ax, MathF.Max(bx, cx))), 0, resI - 1);
+            var tMinZ = Math.Clamp((int)MathF.Floor(MathF.Min(az, MathF.Min(bz, cz))), 0, resI - 1);
+            var tMaxZ = Math.Clamp((int)MathF.Ceiling(MathF.Max(az, MathF.Max(bz, cz))), 0, resI - 1);
+
+            var area = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+            if (MathF.Abs(area) < 1e-6f)
+            {
+                // Thin/vertical wall triangle: stamp its bounding line cells so walls still occlude horizons.
+                for (var z = tMinZ; z <= tMaxZ; z++)
+                {
+                    var row = z * resI;
+                    for (var x = tMinX; x <= tMaxX; x++)
+                    {
+                        if (triMaxY > grid[row + x])
+                        {
+                            grid[row + x] = triMaxY;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            var invArea = 1.0f / area;
+            for (var z = tMinZ; z <= tMaxZ; z++)
+            {
+                var pz = z + 0.5f;
+                var row = z * resI;
+                for (var x = tMinX; x <= tMaxX; x++)
+                {
+                    var px = x + 0.5f;
+                    var w0 = ((bx - px) * (cz - pz) - (bz - pz) * (cx - px)) * invArea;
+                    var w1 = ((cx - px) * (az - pz) - (cz - pz) * (ax - px)) * invArea;
+                    var w2 = 1.0f - w0 - w1;
+                    if (w0 >= -0.05f && w1 >= -0.05f && w2 >= -0.05f)
+                    {
+                        var h = w0 * a.Y + w1 * b.Y + w2 * c.Y;
+                        var cell = row + x;
+                        if (h > grid[cell])
+                        {
+                            grid[cell] = h;
+                        }
+                    }
+                }
+            }
+        }
+
+        return grid;
+    }
+
+    /// <summary>Packs a float height grid into <c>half2x16</c> words for <see cref="RecordScatterTile"/>.</summary>
+    public static uint[] PackHalf2x16(ReadOnlySpan<float> heightGrid)
+    {
+        var packed = new uint[(heightGrid.Length + 1) >> 1];
+        for (var i = 0; i < heightGrid.Length; i++)
+        {
+            var h = BitConverter.HalfToUInt16Bits((Half)heightGrid[i]);
+            if ((i & 1) == 0)
+            {
+                packed[i >> 1] |= h;
+            }
+            else
+            {
+                packed[i >> 1] |= (uint)h << 16;
+            }
+        }
+
+        return packed;
+    }
+
+    /// <summary>
+    /// One-shot helper that uploads a pre-built height grid, executes Stage 0 (ScatterTile),
+    /// Stage 1 (MaxMipDownsample), and Stage 2 (HorizonBake), waits for idle, and transitions
+    /// both <see cref="HeightOccTex"/> and <see cref="SkyVisTex"/> to <see cref="ResourceStates.PixelShaderResource"/>.
+    /// </summary>
+    public void BakeFromHeightGrid(
+        FensalirDevice fensalirDevice,
+        FrameRing frameRing,
+        ReadOnlySpan<float> heightGrid,
+        Vector2 worldMinXZ,
+        Vector2 worldSizeXZ)
+    {
+        ArgumentNullException.ThrowIfNull(fensalirDevice);
+        ArgumentNullException.ThrowIfNull(frameRing);
+
+        var expected = (int)(resolution * resolution);
+        if (heightGrid.Length != expected)
+        {
+            throw new ArgumentException($"heightGrid length {heightGrid.Length} must equal {expected}.", nameof(heightGrid));
+        }
+
+        var mapSizeM = MathF.Max(worldSizeXZ.X, worldSizeXZ.Y);
+        var mapInfo = new SkyVisibilityMapInfo(worldMinXZ.X, worldMinXZ.Y, mapSizeM, resolution);
+        var packed = PackHalf2x16(heightGrid);
+
+        var patchBytes = (ulong)packed.Length * sizeof(uint);
+        using var patchBuf = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(patchBytes),
+            ResourceStates.GenericRead);
+        patchBuf.Name = "Fensalir.SkyVisHeightPatchUpload";
+        var mapped = patchBuf.Map<uint>(0, packed.Length);
+        packed.AsSpan().CopyTo(mapped);
+        patchBuf.Unmap(0, null);
+
+        var patchSrv = bindless.AllocateSrv(patchBuf, new ShaderResourceViewDescription
+        {
+            Format = Format.Unknown,
+            ViewDimension = ShaderResourceViewDimension.Buffer,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Buffer = new BufferShaderResourceView
+            {
+                FirstElement = 0,
+                NumElements = (uint)packed.Length,
+                StructureByteStride = sizeof(uint),
+            },
+        });
+
+        try
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = fensalirDevice.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct,
+                slot.DirectAllocator);
+
+            RecordScatterTile(cmd, patchSrv, 0, 0, (int)resolution, (int)resolution, mapInfo, restoreToCommon: false);
+            RecordBuildMaxMips(cmd, mapInfo, restoreToCommon: false);
+            RecordHorizonBake(cmd, mapInfo, baseDemSrv: null, restoreToCommon: false);
+
+            heightOccTex!.Transition(cmd, ResourceStates.PixelShaderResource);
+            skyVisTex!.Transition(cmd, ResourceStates.PixelShaderResource);
+
+            cmd.Close();
+            fensalirDevice.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(fensalirDevice.DirectQueue);
+            fensalirDevice.WaitForIdle();
+        }
+        finally
+        {
+            bindless.Free(patchSrv);
+        }
+    }
+
     public void Dispose()
     {
         if (disposed)

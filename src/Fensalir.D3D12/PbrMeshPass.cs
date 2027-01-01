@@ -41,6 +41,15 @@ public struct FrameLightingDataGpu
     public uint ViewportHeight;
     public uint Pad0;
     public uint Pad1;
+    // Cut 18: SkyVisibilityPass indoor/horizon IBL occlusion + IblTint (16-byte aligned rows).
+    public uint SkyVisSrv;
+    public uint HeightOccSrv;
+    public Vector2 SkyVisWorldMinXZ;
+    public Vector2 SkyVisWorldInvSizeXZ;
+    public uint PadSkyVis0;
+    public uint PadSkyVis1;
+    public Vector3 IblTint;
+    public float PadSkyVis;
 }
 
 /// <summary>
@@ -451,8 +460,17 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? tileLightHeaderSrv,
         BindlessSrv? tileLightIndicesSrv,
         uint tileCountX,
-        uint lightCount)
+        uint lightCount,
+        BindlessSrv? skyVisSrv = null,
+        BindlessSrv? heightOccSrv = null,
+        Vector2 skyVisWorldMinXZ = default,
+        Vector2 skyVisWorldSizeXZ = default,
+        Vector3? iblTint = null)
     {
+        var invSizeXZ = (skyVisWorldSizeXZ.X > 1e-5f && skyVisWorldSizeXZ.Y > 1e-5f)
+            ? new Vector2(1.0f / skyVisWorldSizeXZ.X, 1.0f / skyVisWorldSizeXZ.Y)
+            : Vector2.Zero;
+
         var fl = new FrameLightingDataGpu
         {
             IrradianceSrv = ibl is not null ? ibl.IrradianceSrv.Index : uint.MaxValue,
@@ -469,6 +487,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
             LightCount = lightCount,
             ViewportWidth = Width,
             ViewportHeight = Height,
+            SkyVisSrv = skyVisSrv is { IsValid: true } sv ? sv.Index : uint.MaxValue,
+            HeightOccSrv = heightOccSrv is { IsValid: true } ho ? ho.Index : uint.MaxValue,
+            SkyVisWorldMinXZ = skyVisWorldMinXZ,
+            SkyVisWorldInvSizeXZ = invSizeXZ,
+            IblTint = iblTint ?? Vector3.One,
         };
         var flBuf = frameLightingBuffers[frameSlotIndex]!;
         var flMapped = (byte*)flBuf.Map<byte>(0);
@@ -696,7 +719,12 @@ public sealed unsafe class PbrMeshPass : IDisposable
         Matrix4x4? prevViewProj = null,
         Matrix4x4? viewProjJittered = null,
         Vector2? jitterNdc = null,
-        Vector2? prevJitterNdc = null)
+        Vector2? prevJitterNdc = null,
+        BindlessSrv? skyVisSrv = null,
+        BindlessSrv? heightOccSrv = null,
+        Vector2 skyVisWorldMinXZ = default,
+        Vector2 skyVisWorldSizeXZ = default,
+        Vector3? iblTint = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -722,7 +750,12 @@ public sealed unsafe class PbrMeshPass : IDisposable
             tileLightHeaderSrv,
             tileLightIndicesSrv,
             tileCountX,
-            lightCount);
+            lightCount,
+            skyVisSrv,
+            heightOccSrv,
+            skyVisWorldMinXZ,
+            skyVisWorldSizeXZ,
+            iblTint);
 
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);

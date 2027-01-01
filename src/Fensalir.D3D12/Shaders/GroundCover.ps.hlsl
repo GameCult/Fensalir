@@ -52,6 +52,14 @@ struct FrameLightingDataGpu
     uint ViewportHeight;
     uint Pad0;
     uint Pad1;
+    uint SkyVisSrv;
+    uint HeightOccSrv;
+    float2 SkyVisWorldMinXZ;
+    float2 SkyVisWorldInvSizeXZ;
+    uint PadSkyVis0;
+    uint PadSkyVis1;
+    float3 IblTint;
+    float PadSkyVis;
 };
 
 struct ShadowDataGpu

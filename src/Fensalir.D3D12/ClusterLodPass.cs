@@ -949,7 +949,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
             NearPlaneM = MathF.Max(1e-4f, frameParams.NearPlaneM),
             PxPerMeterAtUnitDist = frameParams.PxPerMeterAtUnitDist,
             MaxScreenErrorPx = frameParams.MaxScreenErrorPx,
-            HiZWidth = hiZ.HiZWidth,
+            HiZWidth = hiZ!.HiZWidth,
             HiZHeight = hiZ.HiZHeight,
             HiZMipCount = hiZ.MipCount,
             HasPrevHiZ = usePrevHiZ ? 1u : 0u,

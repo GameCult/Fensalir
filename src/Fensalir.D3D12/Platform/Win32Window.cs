@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using System.Numerics;
 using Fensalir.Contracts.Input;
 
-namespace Fensalir.Host.Platform;
+namespace Fensalir.D3D12.Platform;
 
 public sealed class Win32Window : IDisposable
 {

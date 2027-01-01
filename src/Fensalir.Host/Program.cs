@@ -2,7 +2,7 @@ using System.Diagnostics;
 using Fensalir.Contracts;
 using Fensalir.Contracts.Input;
 using Fensalir.D3D12;
-using Fensalir.Host.Platform;
+using Fensalir.D3D12.Platform;
 using Fensalir.Host.Runtime;
 
 namespace Fensalir.Host;

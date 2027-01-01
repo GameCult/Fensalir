@@ -2,7 +2,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using Fensalir.Contracts.Input;
 using Fensalir.Host;
-using Fensalir.Host.Platform;
+using Fensalir.D3D12.Platform;
 using Fensalir.Sample.Minimal;
 using StbImageSharp;
 

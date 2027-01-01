@@ -1,0 +1,514 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Fensalir.D3D12;
+using Vortice.Direct3D12;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+
+namespace Fensalir.Tests;
+
+[Collection("D3D12Gpu")]
+public sealed class VersePortalTests
+{
+    [Fact]
+    public void PortalHelpers_StructSizesAndTwoSidedSymmetry_AreExact()
+    {
+        Assert.Equal(208, Unsafe.SizeOf<PbrInstanceGpu>());
+        Assert.Equal(0, Unsafe.SizeOf<VerseEnvironmentGpu>() % 16);
+        Assert.Equal(0, Unsafe.SizeOf<PortalQuadGpu>() % 16);
+        Assert.Equal(9u, IndirectDrawPass.BaseInstanceRootConstantOffset);
+
+        var dummyItem = new PbrMeshPass.DrawItem(null!, Matrix4x4.Identity);
+        Assert.Equal(uint.MaxValue, dummyItem.VerseMask);
+
+        var portal = new PortalQuad
+        {
+            Center = new Vector3(0f, 0f, 0f),
+            Right = Vector3.UnitX,
+            Up = Vector3.UnitY,
+            HalfWidth = 2.0f,
+            HalfHeight = 2.0f,
+            VerseA = 0u,
+            VerseB = 1u,
+        };
+
+        var camFront = new Vector3(0f, 0f, 10f);
+        var camBack = new Vector3(0f, 0f, -10f);
+
+        Assert.True(PortalAperturePass.ResolvePortalDirection(in portal, 0u, camFront, out var targetFrom0, out var planeFromFront));
+        Assert.Equal(1u, targetFrom0);
+        // Plane normal must point away from camFront (+Z -> -Z), so point behind portal (-Z) has >= 0.
+        Assert.True(Vector4.Dot(new Vector4(0f, 0f, -5f, 1f), planeFromFront) > 0f);
+        Assert.True(Vector4.Dot(new Vector4(0f, 0f, 5f, 1f), planeFromFront) < 0f);
+
+        Assert.True(PortalAperturePass.ResolvePortalDirection(in portal, 1u, camBack, out var targetFrom1, out var planeFromBack));
+        Assert.Equal(0u, targetFrom1);
+        // From back (-Z), plane normal flips (+Z), so +Z is >= 0 and -Z is < 0.
+        Assert.True(Vector4.Dot(new Vector4(0f, 0f, 5f, 1f), planeFromBack) > 0f);
+        Assert.True(Vector4.Dot(new Vector4(0f, 0f, -5f, 1f), planeFromBack) < 0f);
+
+        Assert.False(PortalAperturePass.ResolvePortalDirection(in portal, 2u, camFront, out _, out _));
+
+        // Straddling geometry checks.
+        Assert.True(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(0f, 0f, 0.1f), 0.25f));
+        Assert.True(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(1.9f, -1.9f, -0.2f), 0.25f));
+        Assert.False(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(0f, 0f, 1.0f), 0.25f));
+        Assert.False(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(5.0f, 0f, 0.1f), 0.25f));
+        Assert.False(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(0f, 0f, 0.1f), 0.0f));
+    }
+
+    [Fact]
+    public void PortalAperture_OccludesByCloserCurrentVerse_ShowsTargetVerseAndSky_FlipsZeroMove()
+    {
+        const uint w = 256;
+        const uint h = 256;
+        const float nearPlane = 0.25f;
+        const float farPlane = 100.0f;
+        var fovY = 60.0f * (MathF.PI / 180.0f);
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var portalPass = new PortalAperturePass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.45f, -0.82f));
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
+        using var volumetricPass = new VolumetricPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var taaPass = new TaaPass(device, bindless, w, h);
+
+        using var redMesh = CreateBoxMesh(
+            device, bindless, "Verse0RedPillar",
+            new Vector3(0.6f, 2.5f, 0.5f),
+            new Vector3(0.95f, 0.06f, 0.06f),
+            new Vector3(2.4f, 0.04f, 0.04f));
+        using var rearWallMesh = CreateBoxMesh(
+            device, bindless, "Verse0RearWall",
+            new Vector3(5.0f, 1.0f, 0.3f),
+            new Vector3(0.90f, 0.22f, 0.08f),
+            new Vector3(1.8f, 0.25f, 0.05f));
+        using var cyanMesh = CreateBoxMesh(
+            device, bindless, "Verse1CyanPillar",
+            new Vector3(0.5f, 1.0f, 0.4f),
+            new Vector3(0.05f, 0.92f, 1.0f),
+            new Vector3(0.04f, 1.8f, 2.4f));
+        using var frontBlockerMesh = CreateBoxMesh(
+            device, bindless, "Verse1FrontBlocker",
+            new Vector3(0.35f, 0.6f, 0.35f),
+            new Vector3(0.95f, 0.95f, 0.05f),
+            new Vector3(3.0f, 3.0f, 0.05f));
+
+        var drawItems = new List<PbrMeshPass.DrawItem>
+        {
+            // Verse 0 outside right red pillar
+            new(redMesh, Matrix4x4.CreateTranslation(3.5f, 0f, 0f), VerseMask: 1u << 0),
+            // Verse 0 closer left occluder pillar overlapping portal left edge
+            new(redMesh, Matrix4x4.CreateTranslation(-1.2f, 0f, 3.0f), VerseMask: 1u << 0),
+            // Verse 0 rear wall behind portal
+            new(rearWallMesh, Matrix4x4.CreateTranslation(0f, -1.0f, -8.0f), VerseMask: 1u << 0),
+            // Verse 1 cyan pillar between portal (z=0) and rear wall (z=-8)
+            new(cyanMesh, Matrix4x4.CreateTranslation(0.6f, -0.7f, -3.0f), VerseMask: 1u << 1),
+            // Verse 1 front blocker closer than portal plane (z=+2.5), must be clipped by ClipPlane
+            new(frontBlockerMesh, Matrix4x4.CreateTranslation(1.3f, 0.6f, 2.5f), VerseMask: 1u << 1),
+        };
+
+        var envs = new VerseEnvironmentGpu[PortalAperturePass.MaxVerses];
+        Array.Fill(envs, VerseEnvironmentGpu.Default);
+        envs[0] = VerseEnvironmentGpu.Default;
+        envs[1] = VerseEnvironmentGpu.Default with
+        {
+            SkyOverrideColor = new Vector3(0.008f, 0.001f, 0.014f),
+            SkyZenithColor = new Vector3(0.004f, 0.0005f, 0.008f),
+            SkyOverrideBlend = 1.0f,
+            FogTint = new Vector3(0.35f, 0.10f, 0.55f),
+            FogDensityScale = 1.3f,
+            FogEmissionColor = new Vector3(0.004f, 0.0005f, 0.008f),
+            FogEmissionBoost = 0.01f,
+            IblTint = new Vector3(0.45f, 0.25f, 0.65f),
+        };
+
+        var portal = new PortalQuad
+        {
+            Center = Vector3.Zero,
+            Right = Vector3.UnitX,
+            Up = Vector3.UnitY,
+            HalfWidth = 2.0f,
+            HalfHeight = 2.0f,
+            VerseA = 0u,
+            VerseB = 1u,
+        };
+
+        var camPos = new Vector3(0f, 0f, 10f);
+        var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(fovY, 1.0f, nearPlane, farPlane);
+        var viewProj = view * proj;
+        Assert.True(Matrix4x4.Invert(viewProj, out var invViewProj));
+
+        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrSize);
+        var verseFootprint = GetPlacedFootprint(PortalAperturePass.VerseIdFormat, w, h, out var verseSize);
+
+        using var hdrReadback = CreateReadback(device.Device, hdrSize);
+        using var verseReadback = CreateReadback(device.Device, verseSize);
+        using var straddleHdrReadback = CreateReadback(device.Device, hdrSize);
+        using var straddleVerseReadback = CreateReadback(device.Device, verseSize);
+        using var taaPrevReadback = CreateReadback(device.Device, hdrSize);
+        using var taaMovedReadback = CreateReadback(device.Device, hdrSize);
+        using var flippedHdrReadback = CreateReadback(device.Device, hdrSize);
+        using var flippedVerseReadback = CreateReadback(device.Device, verseSize);
+
+        void RenderFrame(
+            uint currentVerse,
+            Vector3 frameCamPos,
+            Matrix4x4 frameViewProj,
+            Matrix4x4 frameInvViewProj,
+            ReadOnlySpan<PortalQuad> framePortals,
+            uint taaFrameIndex,
+            bool runVolumetrics,
+            ID3D12Resource? outHdrReadback,
+            ID3D12Resource? outVerseReadback,
+            bool readTaaOutput = false)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct, slot.DirectAllocator);
+
+            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
+
+            pbrPass.Record(
+                cmd, slot.Index, frameViewProj, frameCamPos, drawItems,
+                new Color4(0f, 0f, 0f, 1f),
+                iblTint: envs[currentVerse].IblTint,
+                activeVerse: currentVerse,
+                clearTargets: true);
+
+            var visibleVerses = portalPass.RecordMaskAndResetDepth(
+                cmd, slot.Index, pbrPass, currentVerse,
+                frameViewProj, frameCamPos, nearPlane, framePortals, envs);
+
+            var portalBufSrv = portalPass.GetPortalBufferSrv(slot.Index);
+            foreach (var targetVerse in visibleVerses)
+            {
+                pbrPass.Record(
+                    cmd, slot.Index, frameViewProj, frameCamPos, drawItems,
+                    new Color4(0f, 0f, 0f, 1f),
+                    iblTint: envs[targetVerse].IblTint,
+                    activeVerse: targetVerse,
+                    verseIdSrv: portalPass.VerseIdSrv,
+                    portalBufferSrv: portalBufSrv,
+                    clearTargets: false);
+            }
+
+            portalPass.RecordVerseSky(
+                cmd, slot.Index, pbrPass, frameInvViewProj,
+                atmospherePass, sunDir, sunIntensity: 18f, skyExposure: 3.0f);
+
+            if (runVolumetrics)
+            {
+                var camSrv = pbrPass.GetFrameCameraSrv(slot.Index);
+                pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                volumetricPass.RecordAsyncCompute(
+                    cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                    HeightFogParamsGpu.None, CloudParamsGpu.None, [],
+                    sunDir, sunIntensity: 18f, frameIndex: taaFrameIndex);
+                volumetricPass.RecordResolve(
+                    cmd, slot.Index, camSrv, pbrPass,
+                    verseIdSrv: portalPass.VerseIdSrv,
+                    verseEnvSrv: portalPass.GetVerseEnvSrv(slot.Index));
+            }
+
+            taaPass.Record(
+                cmd,
+                pbrPass.GetFrameCameraSrv(slot.Index),
+                pbrPass.HdrColor,
+                pbrPass.HdrColorSrv,
+                pbrPass.DepthTarget,
+                pbrPass.DepthSrv,
+                pbrPass.VelocityTarget,
+                pbrPass.VelocitySrv,
+                taaFrameIndex,
+                verseIdSrv: portalPass.VerseIdSrv);
+
+            if (outHdrReadback is not null)
+            {
+                var srcHdr = readTaaOutput ? taaPass.ResolvedHdr : pbrPass.HdrColor;
+                CopyTex2D(cmd, srcHdr, outHdrReadback, hdrFootprint);
+            }
+            if (outVerseReadback is not null)
+            {
+                CopyTex2D(cmd, portalPass.VerseIdTex, outVerseReadback, verseFootprint);
+            }
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Frame A: CurrentVerse = 0 with portal at X = 0.
+        RenderFrame(0u, camPos, viewProj, invViewProj, [portal], 0u, runVolumetrics: true, hdrReadback, verseReadback, readTaaOutput: false);
+
+        var hdrPixels = ReadRgba16F(hdrReadback, hdrFootprint, (int)w, (int)h);
+        var versePixels = ReadRg8UInt(verseReadback, verseFootprint, (int)w, (int)h);
+
+        // (1) Outside portal right red pillar (210, 128) & outside ClearSion sky (24, 24).
+        Assert.Equal((0, 0), SampleVerse(versePixels, w, 210, 128));
+        var outsideRed = SampleHdr(hdrPixels, w, 210, 128);
+        Assert.True(outsideRed.X > outsideRed.Y * 2.0f && outsideRed.X > outsideRed.Z * 2.0f, $"Expected Verse 0 red pillar outside portal, got {outsideRed}");
+
+        Assert.Equal((0, 0), SampleVerse(versePixels, w, 24, 24));
+        var clearSionSky = SampleHdr(hdrPixels, w, 24, 24);
+        Assert.True(clearSionSky.Z > clearSionSky.X && clearSionSky.Length() > 0.12f, $"Expected bright ClearSion sky outside portal, got {clearSionSky}");
+
+        // (2) Left portal region occluded by closer Verse 0 pillar (96, 128) stays Verse 0 red.
+        Assert.Equal((0, 0), SampleVerse(versePixels, w, 96, 128));
+        var occludedRed = SampleHdr(hdrPixels, w, 96, 128);
+        Assert.True(occludedRed.X > occludedRed.Y * 2.0f && occludedRed.X > occludedRed.Z * 2.0f, $"Expected closer Verse 0 occluder to block portal, got {occludedRed}");
+
+        // (3) Open portal interior (138, 140) shows Verse 1 cyan pillar even behind Verse 0 rear wall.
+        Assert.Equal((1, 1), SampleVerse(versePixels, w, 138, 140));
+        var cyanPillar = SampleHdr(hdrPixels, w, 138, 140);
+        Assert.True(cyanPillar.Y > cyanPillar.X * 2.0f && cyanPillar.Z > cyanPillar.X * 2.0f, $"Expected Verse 1 cyan pillar inside portal, got {cyanPillar}");
+
+        // (4) Portal sky pixel (140, 100) is dark purple Drift sky vs bright ClearSion outside.
+        Assert.Equal((1, 1), SampleVerse(versePixels, w, 140, 100));
+        var driftSky = SampleHdr(hdrPixels, w, 140, 100);
+        Assert.True(driftSky.Z > driftSky.Y && driftSky.X > driftSky.Y, $"Expected purple Drift sky inside portal, got {driftSky}");
+        Assert.True(driftSky.Length() < clearSionSky.Length(), $"Expected Drift sky darker than ClearSion sky ({driftSky} vs {clearSionSky})");
+
+        // (5) Verse 1 front blocker closer than portal plane (166, 110) is clipped by ClipPlane (shows Drift sky, not yellow-green).
+        Assert.Equal((1, 1), SampleVerse(versePixels, w, 166, 110));
+        var clippedSpot = SampleHdr(hdrPixels, w, 166, 110);
+        Assert.True(clippedSpot.Z > clippedSpot.Y && clippedSpot.Y < 0.25f, $"Expected front-of-portal Verse 1 geometry clipped, got {clippedSpot}");
+
+        // (6) Straddling camera (camPos.z = 0.10 < nearPlane = 0.25) produces valid VerseId=1 NearCap=255 frame with zero flash.
+        var straddleCamPos = new Vector3(0f, 0f, 0.10f);
+        var straddleView = Matrix4x4.CreateLookAt(straddleCamPos, new Vector3(0f, 0f, -5f), Vector3.UnitY);
+        var straddleViewProj = straddleView * proj;
+        Assert.True(Matrix4x4.Invert(straddleViewProj, out var straddleInvViewProj));
+        Assert.True(PortalAperturePass.IsCameraStraddlingPortal(in portal, straddleCamPos, nearPlane));
+        taaPass.ResetHistory();
+        RenderFrame(0u, straddleCamPos, straddleViewProj, straddleInvViewProj, [portal], 0u, runVolumetrics: false, straddleHdrReadback, straddleVerseReadback, readTaaOutput: false);
+
+        var straddleHdr = ReadRgba16F(straddleHdrReadback, hdrFootprint, (int)w, (int)h);
+        var straddleVerse = ReadRg8UInt(straddleVerseReadback, verseFootprint, (int)w, (int)h);
+        var straddleCenterVerse = SampleVerse(straddleVerse, w, 128, 128);
+        Assert.Equal((1, 255), straddleCenterVerse);
+        var straddleCenterColor = SampleHdr(straddleHdr, w, 128, 128);
+        Assert.True(float.IsFinite(straddleCenterColor.X) && straddleCenterColor.Length() > 0.02f, $"Expected valid non-blank straddling pixel, got {straddleCenterColor}");
+
+        // (7) Moving portal rim TAA history rejection: Frame 0 at X=0, Frame 1 portal shifts right to X=+3.2.
+        taaPass.ResetHistory();
+        RenderFrame(0u, camPos, viewProj, invViewProj, [portal], 0u, runVolumetrics: false, taaPrevReadback, null, readTaaOutput: true);
+        var movedPortal = portal with { Center = new Vector3(3.2f, 0f, 0f) };
+        RenderFrame(0u, camPos, viewProj, invViewProj, [movedPortal], 1u, runVolumetrics: false, taaMovedReadback, null, readTaaOutput: true);
+
+        var taaPrev = ReadRgba16F(taaPrevReadback, hdrFootprint, (int)w, (int)h);
+        var taaMoved = ReadRgba16F(taaMovedReadback, hdrFootprint, (int)w, (int)h);
+        // Pixel (140, 100) was Verse 1 Drift sky on Frame 0, and becomes Verse 0 ClearSion sky on Frame 1.
+        var prevAt140 = SampleHdr(taaPrev, w, 140, 100);
+        var movedAt140 = SampleHdr(taaMoved, w, 140, 100);
+        Assert.True(prevAt140.X > prevAt140.Y && prevAt140.Z > prevAt140.Y, $"Expected Frame 0 Drift sky at (140,100), got {prevAt140}");
+        Assert.True(movedAt140.Z > movedAt140.Y && movedAt140.Y > movedAt140.X && movedAt140.Length() > prevAt140.Length() * 1.5f,
+            $"Expected TAA to reject cross-verse history at moving rim (140,100), got {movedAt140} vs prev {prevAt140}");
+        // Pixel (178, 100) (X=+2.26 at z=0) was Verse 0 ClearSion sky on Frame 0, and becomes Verse 1 Drift sky on Frame 1.
+        var movedAt178 = SampleHdr(taaMoved, w, 178, 100);
+        Assert.True(movedAt178.X > movedAt178.Y && movedAt178.Z > movedAt178.Y && movedAt178.Length() < clearSionSky.Length(),
+            $"Expected TAA to reject ClearSion bleed into Verse 1 at (178,100), got {movedAt178}");
+
+        // (8) Flipping CurrentVerse 0 -> 1 with zero camera move flips the whole frame.
+        taaPass.ResetHistory();
+        RenderFrame(1u, camPos, viewProj, invViewProj, [portal], 0u, runVolumetrics: false, flippedHdrReadback, flippedVerseReadback, readTaaOutput: false);
+
+        var flippedHdr = ReadRgba16F(flippedHdrReadback, hdrFootprint, (int)w, (int)h);
+        var flippedVerse = ReadRg8UInt(flippedVerseReadback, verseFootprint, (int)w, (int)h);
+
+        // Outside portal is now Verse 1 dark purple Drift sky.
+        Assert.Equal((1, 0), SampleVerse(flippedVerse, w, 24, 24));
+        var flippedOutsideSky = SampleHdr(flippedHdr, w, 24, 24);
+        Assert.True(flippedOutsideSky.Z > flippedOutsideSky.Y && flippedOutsideSky.X > flippedOutsideSky.Y, $"Expected flipped outside sky to be Drift purple, got {flippedOutsideSky}");
+
+        // Open upper portal is now Verse 0 bright ClearSion sky.
+        Assert.Equal((0, 1), SampleVerse(flippedVerse, w, 140, 100));
+        var flippedPortalSky = SampleHdr(flippedHdr, w, 140, 100);
+        Assert.True(flippedPortalSky.Z > flippedPortalSky.X && flippedPortalSky.Length() > flippedOutsideSky.Length(),
+            $"Expected flipped portal sky to be bright ClearSion, got {flippedPortalSky}");
+
+        // (9) Zero D3D12 debug / GBV errors.
+        var validationErrors = device.DrainValidationErrors();
+        Assert.Empty(validationErrors);
+    }
+
+    private static GltfGpuMesh CreateBoxMesh(
+        FensalirDevice device,
+        BindlessHeap bindless,
+        string name,
+        Vector3 halfExtents,
+        Vector3 baseColor,
+        Vector3 emissive)
+    {
+        var hx = halfExtents.X;
+        var hy = halfExtents.Y;
+        var hz = halfExtents.Z;
+
+        var vertices = new PbrVertex[]
+        {
+            // +Z front
+            new() { Position = new Vector3(-hx, -hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx, -hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx,  hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx,  hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(0, 0) },
+            // -Z back
+            new() { Position = new Vector3( hx, -hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3(-hx, -hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3(-hx,  hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3( hx,  hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(0, 0) },
+            // +X right
+            new() { Position = new Vector3( hx, -hy,  hz), Normal = Vector3.UnitX, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx, -hy, -hz), Normal = Vector3.UnitX, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx,  hy, -hz), Normal = Vector3.UnitX, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3( hx,  hy,  hz), Normal = Vector3.UnitX, Uv = new Vector2(0, 0) },
+            // -X left
+            new() { Position = new Vector3(-hx, -hy, -hz), Normal = -Vector3.UnitX, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3(-hx, -hy,  hz), Normal = -Vector3.UnitX, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3(-hx,  hy,  hz), Normal = -Vector3.UnitX, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx,  hy, -hz), Normal = -Vector3.UnitX, Uv = new Vector2(0, 0) },
+            // +Y top
+            new() { Position = new Vector3(-hx,  hy,  hz), Normal = Vector3.UnitY, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx,  hy,  hz), Normal = Vector3.UnitY, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx,  hy, -hz), Normal = Vector3.UnitY, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx,  hy, -hz), Normal = Vector3.UnitY, Uv = new Vector2(0, 0) },
+            // -Y bottom
+            new() { Position = new Vector3(-hx, -hy, -hz), Normal = -Vector3.UnitY, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx, -hy, -hz), Normal = -Vector3.UnitY, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx, -hy,  hz), Normal = -Vector3.UnitY, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx, -hy,  hz), Normal = -Vector3.UnitY, Uv = new Vector2(0, 0) },
+        };
+
+        var indices = new uint[36];
+        for (uint f = 0; f < 6; f++)
+        {
+            var v = f * 4;
+            var i = f * 6;
+            indices[i + 0] = v + 0;
+            indices[i + 1] = v + 1;
+            indices[i + 2] = v + 2;
+            indices[i + 3] = v + 0;
+            indices[i + 4] = v + 2;
+            indices[i + 5] = v + 3;
+        }
+
+        var mat = new PbrMaterialGpu
+        {
+            BaseColorFactor = new Vector4(baseColor, 1.0f),
+            EmissiveFactorAndMetallic = new Vector4(emissive, 0.0f),
+            RoughnessFactor = 0.6f,
+            NormalScale = 1.0f,
+            BaseColorSrv = uint.MaxValue,
+            MetallicRoughnessSrv = uint.MaxValue,
+            NormalSrv = uint.MaxValue,
+            EmissiveSrv = uint.MaxValue,
+            DoubleSided = 0u,
+            AlphaMode = 0u,
+            AlphaCutoff = 0.5f,
+        };
+
+        return GltfMeshLoader.CreateProcedural(device, bindless, name, vertices, indices, mat);
+    }
+
+    private static PlacedSubresourceFootPrint GetPlacedFootprint(Format format, uint width, uint height, out ulong totalBytes)
+    {
+        var bpp = format switch
+        {
+            Format.R16G16B16A16_Float => 8u,
+            Format.R8G8_UInt => 2u,
+            _ => throw new NotSupportedException($"Unsupported format {format}."),
+        };
+        var rowPitch = ((width * bpp) + 255u) & ~255u;
+        totalBytes = (ulong)rowPitch * height;
+        return new PlacedSubresourceFootPrint
+        {
+            Offset = 0,
+            Footprint = new SubresourceFootPrint(format, width, height, 1, rowPitch),
+        };
+    }
+
+    private static ID3D12Resource CreateReadback(ID3D12Device device, ulong byteSize)
+    {
+        return device.CreateCommittedResource(
+            HeapType.Readback,
+            ResourceDescription.Buffer(byteSize),
+            ResourceStates.CopyDest);
+    }
+
+    private static void CopyTex2D(
+        ID3D12GraphicsCommandList cmd,
+        D3D12TrackedResource tex,
+        ID3D12Resource readback,
+        PlacedSubresourceFootPrint footprint)
+    {
+        var prevState = tex.State;
+        tex.Transition(cmd, ResourceStates.CopySource);
+        cmd.CopyTextureRegion(
+            new TextureCopyLocation(readback, footprint),
+            0, 0, 0,
+            new TextureCopyLocation(tex.Resource, 0),
+            null);
+        tex.Transition(cmd, prevState == ResourceStates.CopySource ? ResourceStates.Common : prevState);
+    }
+
+    private static float[] ReadRgba16F(ID3D12Resource readback, PlacedSubresourceFootPrint fp, int width, int height)
+    {
+        var result = new float[width * height * 4];
+        var pitch = (int)fp.Footprint.RowPitch;
+        var span = readback.Map<byte>(0, pitch * height);
+        try
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(span.Slice(y * pitch, width * 8));
+                var dstIdx = y * width * 4;
+                for (var x = 0; x < width * 4; x++)
+                {
+                    result[dstIdx + x] = (float)row[x];
+                }
+            }
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
+        return result;
+    }
+
+    private static (byte VerseId, byte PortalSlot)[] ReadRg8UInt(ID3D12Resource readback, PlacedSubresourceFootPrint fp, int width, int height)
+    {
+        var result = new (byte, byte)[width * height];
+        var pitch = (int)fp.Footprint.RowPitch;
+        var span = readback.Map<byte>(0, pitch * height);
+        try
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var row = span.Slice(y * pitch, width * 2);
+                var dstIdx = y * width;
+                for (var x = 0; x < width; x++)
+                {
+                    result[dstIdx + x] = (row[x * 2], row[x * 2 + 1]);
+                }
+            }
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
+        return result;
+    }
+
+    private static Vector3 SampleHdr(float[] pixels, uint width, int x, int y)
+    {
+        var idx = (y * (int)width + x) * 4;
+        return new Vector3(pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+    }
+
+    private static (byte VerseId, byte PortalSlot) SampleVerse((byte VerseId, byte PortalSlot)[] pixels, uint width, int x, int y) =>
+        pixels[y * (int)width + x];
+}

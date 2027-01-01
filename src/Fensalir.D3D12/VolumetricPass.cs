@@ -764,7 +764,9 @@ public sealed unsafe class VolumetricPass : IDisposable
         BindlessSrv frameCameraSrv,
         PbrMeshPass pbrPass,
         D3D12TrackedResource? srcHdrResource = null,
-        BindlessSrv? srcHdrSrv = null)
+        BindlessSrv? srcHdrSrv = null,
+        BindlessSrv? verseIdSrv = null,
+        BindlessSrv? verseEnvSrv = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
@@ -806,15 +808,17 @@ public sealed unsafe class VolumetricPass : IDisposable
         commandList.SetComputeRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(resolvePso!);
 
-        var rc = new FiveUints
+        var rc = new ResolveRootConstants
         {
-            A = paramsSrvs[frameSlotIndex].Index,
-            B = frameCameraSrv.Index,
-            C = pbrPass.HdrColorUav.Index,
-            D = pbrPass.DepthSrv.Index,
-            E = useExternalSrc ? srcHdrSrv!.Value.Index : BindlessSrv.Invalid.Index,
+            ParamsSrv = paramsSrvs[frameSlotIndex].Index,
+            FrameCameraSrv = frameCameraSrv.Index,
+            HdrUav = pbrPass.HdrColorUav.Index,
+            DepthSrv = pbrPass.DepthSrv.Index,
+            VerseIdSrv = verseIdSrv is { IsValid: true } vs ? vs.Index : BindlessSrv.Invalid.Index,
+            VerseEnvSrv = verseEnvSrv is { IsValid: true } es ? es.Index : BindlessSrv.Invalid.Index,
+            SrcHdrSrv = useExternalSrc ? srcHdrSrv!.Value.Index : BindlessSrv.Invalid.Index,
         };
-        commandList.SetComputeRoot32BitConstants(0, 5, &rc, 0);
+        commandList.SetComputeRoot32BitConstants(0, 7, &rc, 0);
         commandList.Dispatch((pbrPass.Width + 7u) / 8u, (pbrPass.Height + 7u) / 8u, 1);
 
         // Leave HdrColor ready for TaaPass (in-place mode) or PostPass (external-source post-TAA mode)
@@ -1042,12 +1046,14 @@ public sealed unsafe class VolumetricPass : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct FiveUints
+    private struct ResolveRootConstants
     {
-        public uint A;
-        public uint B;
-        public uint C;
-        public uint D;
-        public uint E;
+        public uint ParamsSrv;
+        public uint FrameCameraSrv;
+        public uint HdrUav;
+        public uint DepthSrv;
+        public uint VerseIdSrv;
+        public uint VerseEnvSrv;
+        public uint SrcHdrSrv;
     }
 }

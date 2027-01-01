@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using Fensalir.Contracts.Input;
 using Fensalir.D3D12;
 using Fensalir.D3D12.Thing;
-using Fensalir.Host.Platform;
+using Fensalir.D3D12.Platform;
 using Vortice.Direct3D12;
 using Vortice.Mathematics;
 
@@ -802,6 +802,7 @@ public static class SponzaShowcaseRunner
                             if (kV && !prevV)
                             {
                                 volEnabled = !volEnabled;
+                                volumetricPass.ResetHistory();
                                 hudDirty = true;
                             }
                             prevV = kV;

@@ -43,7 +43,7 @@ public struct PbrInstanceGpu
     public Matrix4x4 PrevWorld;
     public Matrix4x4 NormalMatrix;
     public uint MaterialIndex;
-    public uint Pad0;
+    public uint VerseMask;
     public uint Pad1;
     public uint Pad2;
 }
@@ -426,6 +426,62 @@ public sealed unsafe class GltfMeshLoader
             textures,
             boundsMin,
             boundsMax);
+    }
+
+    /// <summary>
+    /// Creates and uploads a procedural GPU PBR mesh from caller-supplied vertices, indices, and material.
+    /// </summary>
+    public static GltfGpuMesh CreateProcedural(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless,
+        string name,
+        ReadOnlySpan<PbrVertex> vertices,
+        ReadOnlySpan<uint> indices,
+        PbrMaterialGpu material,
+        bool doubleSided = false)
+    {
+        ArgumentNullException.ThrowIfNull(fensalirDevice);
+        ArgumentNullException.ThrowIfNull(bindless);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (vertices.IsEmpty)
+        {
+            throw new ArgumentException("Procedural mesh requires at least one vertex.", nameof(vertices));
+        }
+        if (indices.IsEmpty)
+        {
+            throw new ArgumentException("Procedural mesh requires at least one index.", nameof(indices));
+        }
+
+        var boundsMin = new Vector3(float.MaxValue);
+        var boundsMax = new Vector3(float.MinValue);
+        var vertexList = new List<PbrVertex>(vertices.Length);
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            var v = vertices[i];
+            vertexList.Add(v);
+            boundsMin = Vector3.Min(boundsMin, v.Position);
+            boundsMax = Vector3.Max(boundsMax, v.Position);
+        }
+
+        var indexList = new List<uint>(indices.Length);
+        for (var i = 0; i < indices.Length; i++)
+        {
+            indexList.Add(indices[i]);
+        }
+
+        var resolvedDoubleSided = doubleSided || material.DoubleSided != 0u;
+        material.DoubleSided = resolvedDoubleSided ? 1u : 0u;
+
+        var decoded = new DecodedGltfAsset(
+            name,
+            vertexList,
+            indexList,
+            [material],
+            [new PbrSubMesh(0u, (uint)indices.Length, 0u, Matrix4x4.Identity, resolvedDoubleSided, material.AlphaMode)],
+            [],
+            boundsMin,
+            boundsMax);
+        return UploadToGpu(fensalirDevice, bindless, decoded);
     }
 
     /// <summary>

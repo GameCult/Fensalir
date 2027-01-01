@@ -23,10 +23,25 @@ struct PbrRootConstants
     uint FirstIndex;       // 8
     uint BaseInstance;     // 9
     uint IndirectMode;     // 10
-    uint Pad0;             // 11
+    uint ActiveVerse;      // 11
+    uint VerseIdSrv;       // 12
+    uint PortalBufferSrv;  // 13
+    uint Pad0;             // 14
+    uint Pad1;             // 15
 };
 
 ConstantBuffer<PbrRootConstants> gRoot : register(b0);
+
+struct PortalQuadGpu
+{
+    float3 Center;
+    float HalfWidth;
+    float3 Right;
+    float HalfHeight;
+    float3 Up;
+    uint TargetVerse;
+    float4 ClipPlane;
+};
 
 struct PbrFrameCameraGpu
 {
@@ -292,6 +307,24 @@ float ComputeSpecularOcclusion(float nDotV, float ao, float roughness)
 
 PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
 {
+    if (gRoot.VerseIdSrv != INVALID_BINDLESS && gRoot.ActiveVerse != INVALID_BINDLESS)
+    {
+        Texture2D<uint2> verseIdTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
+        uint2 vp = verseIdTex.Load(int3(input.Position.xy, 0));
+        if (vp.x != gRoot.ActiveVerse)
+        {
+            discard;
+        }
+        if (gRoot.PortalBufferSrv != INVALID_BINDLESS && vp.y >= 1u && vp.y <= 254u)
+        {
+            StructuredBuffer<PortalQuadGpu> portals = ResourceDescriptorHeap[gRoot.PortalBufferSrv];
+            if (dot(float4(input.WorldPos, 1.0f), portals[vp.y - 1u].ClipPlane) < 0.0f)
+            {
+                discard;
+            }
+        }
+    }
+
     StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
     PbrFrameCameraGpu cam = camBuf[0];
 

@@ -24,4 +24,9 @@ public interface IFrameEncoder
     /// Enqueue a GPU-side wait on the direct queue for a compute token before subsequent graphics work.
     /// </summary>
     void WaitForCompute(ComputeToken token);
+
+    /// <summary>
+    /// Clears the current frame's render target to the specified RGBA color.
+    /// </summary>
+    void ClearColor(float r, float g, float b, float a = 1.0f);
 }

@@ -2,13 +2,19 @@ using System.Runtime.InteropServices;
 using System.Numerics;
 using Fensalir.Contracts.Input;
 
-namespace Fensalir.Host.Platform;
+namespace Fensalir.D3D12.Platform;
 
 public sealed class Win32Window : IDisposable
 {
     private const int CW_USEDEFAULT = unchecked((int)0x80000000);
     private const uint WM_DESTROY = 0x0002;
+    private const uint WM_SIZE = 0x0005;
+    private const uint WM_ACTIVATE = 0x0006;
+    private const uint WM_SETFOCUS = 0x0007;
+    private const uint WM_KILLFOCUS = 0x0008;
     private const uint WM_CLOSE = 0x0010;
+    private const uint WM_ACTIVATEAPP = 0x001C;
+    private const uint WM_INPUT = 0x00FF;
     private const uint WM_KEYDOWN = 0x0100;
     private const uint WM_KEYUP = 0x0101;
     private const uint WM_CHAR = 0x0102;
@@ -21,6 +27,16 @@ public sealed class Win32Window : IDisposable
     private const uint WM_MBUTTONDOWN = 0x0207;
     private const uint WM_MBUTTONUP = 0x0208;
     private const uint WM_MOUSEWHEEL = 0x020A;
+    private const uint WM_ENTERSIZEMOVE = 0x0231;
+    private const uint WM_EXITSIZEMOVE = 0x0232;
+    private const int WA_INACTIVE = 0;
+    private const int SIZE_MINIMIZED = 1;
+    private const uint RID_INPUT = 0x10000003;
+    private const uint RIDEV_REMOVE = 0x00000001;
+    private const uint RIM_TYPEMOUSE = 0;
+    private const ushort MOUSE_MOVE_ABSOLUTE = 0x01;
+    private const ushort HID_USAGE_PAGE_GENERIC = 0x01;
+    private const ushort HID_USAGE_GENERIC_MOUSE = 0x02;
     private const uint PM_REMOVE = 0x0001;
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
     private const uint WS_POPUP = 0x80000000;
@@ -83,6 +99,8 @@ public sealed class Win32Window : IDisposable
     private const int VK_HOME = 0x24;
     private const int VK_END = 0x23;
     private const int VK_SHIFT = 0x10;
+    private const int VK_ESCAPE = 0x1B;
+    private const int VK_SPACE = 0x20;
     private const int WHEEL_DELTA = 120;
 
     private readonly WndProc windowProcedure;
@@ -96,6 +114,15 @@ public sealed class Win32Window : IDisposable
     private bool isBorderlessFullscreen;
     private RECT savedWindowedRect;
     private bool hasSavedWindowedRect;
+    private bool pointerLockRequested;
+    private bool isPointerLocked;
+    private bool isFocused;
+    private bool isMinimized;
+    private bool isInSizeMove;
+    private bool rawMouseRegistered;
+    private bool cursorHidden;
+    private RECT lastClipRect;
+    private bool hasClipRect;
     private bool disposed;
 
     private Win32Window(
@@ -138,6 +165,63 @@ public sealed class Win32Window : IDisposable
 
     public bool IsBorderlessFullscreen => isBorderlessFullscreen;
 
+    public bool IsPointerLocked => isPointerLocked;
+
+    public bool IsFocused => isFocused;
+
+    public bool IsMinimized => isMinimized;
+
+    public void SetPointerLock(bool requested)
+    {
+        pointerLockRequested = requested;
+        SyncPointerLockState();
+    }
+
+    internal readonly record struct PolledWindowFocusUpdate(
+        bool IsFocused,
+        bool IsMinimized,
+        bool ShouldSyncInputFocus,
+        bool ShouldReleasePointerLock);
+
+    internal static bool ShouldEngagePointerLock(bool requested, bool isFocused, bool isMinimized, bool isInSizeMove) =>
+        requested && isFocused && !isMinimized && !isInSizeMove;
+
+    internal static PolledWindowFocusUpdate EvaluatePolledWindowFocus(
+        bool foregroundFocused,
+        bool iconic,
+        bool currentFocused,
+        bool currentMinimized,
+        bool currentPointerLocked,
+        bool inputFocused,
+        bool inputPointerLocked)
+    {
+        var nextFocused = foregroundFocused && !iconic;
+        if (!nextFocused)
+        {
+            var needsRelease = currentFocused
+                || currentMinimized != iconic
+                || currentPointerLocked
+                || inputFocused
+                || inputPointerLocked;
+            return new PolledWindowFocusUpdate(false, iconic, needsRelease, needsRelease);
+        }
+
+        var syncInputFocus = !currentFocused || !inputFocused;
+        return new PolledWindowFocusUpdate(true, false, syncInputFocus, false);
+    }
+
+    internal static bool TryExtractRelativeRawMouseDelta(ushort flags, int lastX, int lastY, out Vector2 delta)
+    {
+        if ((flags & MOUSE_MOVE_ABSOLUTE) != 0)
+        {
+            delta = Vector2.Zero;
+            return false;
+        }
+
+        delta = new Vector2(lastX, lastY);
+        return true;
+    }
+
     public static Win32Window Create(
         string title,
         int width,
@@ -158,6 +242,7 @@ public sealed class Win32Window : IDisposable
         var classNamePointer = Marshal.StringToHGlobalUni(className);
         var titlePointer = Marshal.StringToHGlobalUni(title);
         WndProc? windowProcedure = null;
+        Win32Window? createdWindow = null;
 
         try
         {
@@ -169,8 +254,40 @@ public sealed class Win32Window : IDisposable
                         DestroyWindow(handle);
                         return IntPtr.Zero;
                     case WM_DESTROY:
+                        createdWindow?.ReleasePointerLock();
                         PostQuitMessage(0);
                         return IntPtr.Zero;
+                    case WM_SETFOCUS:
+                        createdWindow?.OnFocusChanged(true);
+                        break;
+                    case WM_KILLFOCUS:
+                        createdWindow?.OnFocusChanged(false);
+                        break;
+                    case WM_ACTIVATE:
+                        createdWindow?.OnActivate((int)((long)wParam & 0xFFFF), handle);
+                        break;
+                    case WM_ACTIVATEAPP:
+                        if (wParam == IntPtr.Zero)
+                        {
+                            createdWindow?.OnFocusChanged(false);
+                        }
+                        else
+                        {
+                            createdWindow?.SyncPointerLockState();
+                        }
+                        break;
+                    case WM_SIZE:
+                        createdWindow?.OnSize((int)((long)wParam & 0xFFFF), lParam);
+                        break;
+                    case WM_ENTERSIZEMOVE:
+                        createdWindow?.OnSizeMoveChanged(true);
+                        break;
+                    case WM_EXITSIZEMOVE:
+                        createdWindow?.OnSizeMoveChanged(false);
+                        break;
+                    case WM_INPUT:
+                        createdWindow?.HandleRawInput(lParam);
+                        break;
                     case WM_MOUSEMOVE:
                         input.SetMousePosition(new Vector2(GetSignedLowWord(lParam), GetSignedHighWord(lParam)));
                         return IntPtr.Zero;
@@ -287,6 +404,30 @@ public sealed class Win32Window : IDisposable
                 throw new InvalidOperationException($"CreateWindowEx failed: {Marshal.GetLastWin32Error()}");
             }
 
+            var clientW = winW;
+            var clientH = winH;
+            if (GetClientRect(handle, out var initialClientRect))
+            {
+                clientW = Math.Max(1, initialClientRect.right - initialClientRect.left);
+                clientH = Math.Max(1, initialClientRect.bottom - initialClientRect.top);
+            }
+
+            createdWindow = new Win32Window(
+                handle,
+                className,
+                windowProcedure,
+                input,
+                clientW,
+                clientH,
+                useBorderless,
+                savedRect,
+                hasSavedWindowedRect: true,
+                largeIcon,
+                smallIcon,
+                splashBitmap,
+                splashBitmapWidth,
+                splashBitmapHeight);
+
             if (visible)
             {
                 ShowWindow(handle, SW_SHOW);
@@ -309,29 +450,8 @@ public sealed class Win32Window : IDisposable
 
             SetWindowText(handle, title);
 
-            var clientW = winW;
-            var clientH = winH;
-            if (GetClientRect(handle, out var clientRect))
-            {
-                clientW = Math.Max(1, clientRect.right - clientRect.left);
-                clientH = Math.Max(1, clientRect.bottom - clientRect.top);
-            }
-
-            return new Win32Window(
-                handle,
-                className,
-                windowProcedure,
-                input,
-                clientW,
-                clientH,
-                useBorderless,
-                savedRect,
-                hasSavedWindowedRect: true,
-                largeIcon,
-                smallIcon,
-                splashBitmap,
-                splashBitmapWidth,
-                splashBitmapHeight);
+            createdWindow.SyncInitialFocusAndClientSize();
+            return createdWindow;
         }
         finally
         {
@@ -478,6 +598,7 @@ public sealed class Win32Window : IDisposable
         {
             if (message.message == 0x0012)
             {
+                ReleasePointerLock();
                 return false;
             }
 
@@ -491,6 +612,39 @@ public sealed class Win32Window : IDisposable
             ClientHeight = Math.Max(1, rect.bottom - rect.top);
         }
 
+        var foregroundFocused = Handle != IntPtr.Zero && GetForegroundWindow() == Handle;
+        var iconic = Handle != IntPtr.Zero && IsIconic(Handle);
+        var focusUpdate = EvaluatePolledWindowFocus(
+            foregroundFocused,
+            iconic,
+            isFocused,
+            isMinimized,
+            isPointerLocked,
+            input.IsFocused,
+            input.IsPointerLocked);
+        if (focusUpdate.ShouldReleasePointerLock)
+        {
+            isFocused = focusUpdate.IsFocused;
+            isMinimized = focusUpdate.IsMinimized;
+            if (focusUpdate.ShouldSyncInputFocus)
+            {
+                input.SetFocused(focusUpdate.IsFocused);
+            }
+
+            ReleasePointerLock();
+        }
+        else if (focusUpdate.IsFocused)
+        {
+            isMinimized = focusUpdate.IsMinimized;
+            if (focusUpdate.ShouldSyncInputFocus)
+            {
+                isFocused = focusUpdate.IsFocused;
+                input.SetFocused(focusUpdate.IsFocused);
+            }
+
+            SyncPointerLockState();
+        }
+
         return true;
     }
 
@@ -502,6 +656,7 @@ public sealed class Win32Window : IDisposable
         }
 
         disposed = true;
+        ReleasePointerLock();
 
         if (Handle != IntPtr.Zero)
         {
@@ -954,6 +1109,290 @@ public sealed class Win32Window : IDisposable
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr handle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ClientToScreen(IntPtr handle, ref POINT point);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ClipCursor(ref RECT rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ClipCursor(IntPtr rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern int ShowCursor([MarshalAs(UnmanagedType.Bool)] bool show);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RegisterRawInputDevices(
+        [In] RawInputDevice[] rawInputDevices,
+        uint numDevices,
+        uint size);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetRawInputData(
+        IntPtr rawInput,
+        uint command,
+        IntPtr data,
+        ref uint size,
+        uint sizeHeader);
+
+    private void SyncInitialFocusAndClientSize()
+    {
+        if (GetClientRect(Handle, out var clientRect))
+        {
+            ClientWidth = Math.Max(1, clientRect.right - clientRect.left);
+            ClientHeight = Math.Max(1, clientRect.bottom - clientRect.top);
+        }
+
+        isMinimized = IsIconic(Handle);
+        isFocused = GetForegroundWindow() == Handle && !isMinimized;
+        input.SetFocused(isFocused);
+    }
+
+    private void OnFocusChanged(bool focused)
+    {
+        isFocused = focused && !isMinimized;
+        input.SetFocused(isFocused);
+        SyncPointerLockState();
+    }
+
+    private void OnActivate(int activeState, IntPtr handle)
+    {
+        if (activeState == WA_INACTIVE)
+        {
+            isFocused = false;
+            input.SetFocused(false);
+        }
+        else
+        {
+            isMinimized = IsIconic(handle);
+            isFocused = !isMinimized;
+            input.SetFocused(isFocused);
+        }
+
+        SyncPointerLockState();
+    }
+
+    private void OnSize(int sizeType, IntPtr lParam)
+    {
+        isMinimized = sizeType == SIZE_MINIMIZED;
+        if (isMinimized)
+        {
+            ReleasePointerLock();
+            return;
+        }
+
+        ClientWidth = Math.Max(1, (int)GetSignedLowWord(lParam));
+        ClientHeight = Math.Max(1, (int)GetSignedHighWord(lParam));
+        SyncPointerLockState();
+    }
+
+    private void OnSizeMoveChanged(bool inSizeMove)
+    {
+        isInSizeMove = inSizeMove;
+        SyncPointerLockState();
+    }
+
+    private unsafe void HandleRawInput(IntPtr lParam)
+    {
+        if (!isPointerLocked)
+        {
+            return;
+        }
+
+        uint dataSize = 0;
+        var headerSize = (uint)Marshal.SizeOf<RawInputHeader>();
+        if (GetRawInputData(lParam, RID_INPUT, IntPtr.Zero, ref dataSize, headerSize) != 0)
+        {
+            return;
+        }
+
+        var minSize = headerSize + (uint)Marshal.SizeOf<RawMouse>();
+        if (dataSize < minSize || dataSize > 512)
+        {
+            return;
+        }
+
+        byte* buffer = stackalloc byte[(int)dataSize];
+        if (GetRawInputData(lParam, RID_INPUT, (IntPtr)buffer, ref dataSize, headerSize) != dataSize)
+        {
+            return;
+        }
+
+        var header = *(RawInputHeader*)buffer;
+        if (header.Type != RIM_TYPEMOUSE)
+        {
+            return;
+        }
+
+        var mouse = *(RawMouse*)(buffer + headerSize);
+        if (TryExtractRelativeRawMouseDelta(mouse.Flags, mouse.LastX, mouse.LastY, out var rawDelta)
+            && rawDelta != Vector2.Zero)
+        {
+            input.AddRawMouseDelta(rawDelta);
+        }
+    }
+
+    private void SyncPointerLockState()
+    {
+        var shouldLock = !disposed
+            && Handle != IntPtr.Zero
+            && ShouldEngagePointerLock(pointerLockRequested, isFocused, isMinimized, isInSizeMove);
+        if (shouldLock)
+        {
+            EngagePointerLock();
+        }
+        else
+        {
+            ReleasePointerLock();
+        }
+    }
+
+    private void EngagePointerLock()
+    {
+        if (!TryGetClientScreenRect(Handle, out var clipRect))
+        {
+            ReleasePointerLock();
+            return;
+        }
+
+        if (!rawMouseRegistered)
+        {
+            var devices = new[]
+            {
+                new RawInputDevice
+                {
+                    UsagePage = HID_USAGE_PAGE_GENERIC,
+                    Usage = HID_USAGE_GENERIC_MOUSE,
+                    Flags = 0,
+                    Target = Handle,
+                },
+            };
+
+            if (!RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RawInputDevice>()))
+            {
+                ReleasePointerLock();
+                return;
+            }
+
+            rawMouseRegistered = true;
+        }
+
+        var wasLocked = isPointerLocked;
+        if (!wasLocked || !hasClipRect || !RectsEqual(clipRect, lastClipRect))
+        {
+            if (!ClipCursor(ref clipRect))
+            {
+                ReleasePointerLock();
+                return;
+            }
+
+            lastClipRect = clipRect;
+            hasClipRect = true;
+        }
+
+        if (!wasLocked)
+        {
+            SetCursorPos((clipRect.left + clipRect.right) / 2, (clipRect.top + clipRect.bottom) / 2);
+            if (!cursorHidden)
+            {
+                ShowCursor(false);
+                cursorHidden = true;
+            }
+
+            isPointerLocked = true;
+            input.SetPointerLocked(true);
+        }
+    }
+
+    private void ReleasePointerLock()
+    {
+        if (rawMouseRegistered)
+        {
+            var devices = new[]
+            {
+                new RawInputDevice
+                {
+                    UsagePage = HID_USAGE_PAGE_GENERIC,
+                    Usage = HID_USAGE_GENERIC_MOUSE,
+                    Flags = RIDEV_REMOVE,
+                    Target = IntPtr.Zero,
+                },
+            };
+
+            RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RawInputDevice>());
+            rawMouseRegistered = false;
+        }
+
+        if (hasClipRect || isPointerLocked || disposed)
+        {
+            ClipCursor(IntPtr.Zero);
+            hasClipRect = false;
+            lastClipRect = default;
+        }
+
+        if (cursorHidden)
+        {
+            ShowCursor(true);
+            cursorHidden = false;
+        }
+
+        if (isPointerLocked || input.IsPointerLocked)
+        {
+            isPointerLocked = false;
+            input.SetPointerLocked(false);
+        }
+    }
+
+    private static bool TryGetClientScreenRect(IntPtr handle, out RECT screenRect)
+    {
+        if (!GetClientRect(handle, out var clientRect))
+        {
+            screenRect = default;
+            return false;
+        }
+
+        var topLeft = new POINT { x = clientRect.left, y = clientRect.top };
+        var bottomRight = new POINT { x = clientRect.right, y = clientRect.bottom };
+        if (!ClientToScreen(handle, ref topLeft) || !ClientToScreen(handle, ref bottomRight))
+        {
+            screenRect = default;
+            return false;
+        }
+
+        if (bottomRight.x <= topLeft.x || bottomRight.y <= topLeft.y)
+        {
+            screenRect = default;
+            return false;
+        }
+
+        screenRect = new RECT
+        {
+            left = topLeft.x,
+            top = topLeft.y,
+            right = bottomRight.x,
+            bottom = bottomRight.y,
+        };
+        return true;
+    }
+
+    private static bool RectsEqual(RECT a, RECT b) =>
+        a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+
     private static void SetKey(InputState input, IntPtr virtualKey, bool isDown)
     {
         switch (virtualKey.ToInt32())
@@ -1029,6 +1468,12 @@ public sealed class Win32Window : IDisposable
                 break;
             case VK_SHIFT:
                 input.SetKey(KeyCode.Shift, isDown);
+                break;
+            case VK_ESCAPE:
+                input.SetKey(KeyCode.Escape, isDown);
+                break;
+            case VK_SPACE:
+                input.SetKey(KeyCode.Space, isDown);
                 break;
         }
     }
@@ -1111,6 +1556,35 @@ public sealed class Win32Window : IDisposable
         public ushort bmPlanes;
         public ushort bmBitsPixel;
         public IntPtr bmBits;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RawInputHeader
+    {
+        public uint Type;
+        public uint Size;
+        public IntPtr Device;
+        public UIntPtr WParam;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RawMouse
+    {
+        public ushort Flags;
+        public uint Buttons;
+        public uint RawButtons;
+        public int LastX;
+        public int LastY;
+        public uint ExtraInformation;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RawInputDevice
+    {
+        public ushort UsagePage;
+        public ushort Usage;
+        public uint Flags;
+        public IntPtr Target;
     }
 
     [StructLayout(LayoutKind.Sequential)]

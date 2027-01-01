@@ -262,7 +262,8 @@ public sealed unsafe class ShadowPass : IDisposable
         IReadOnlyList<PbrMeshPass.DrawItem> drawItems,
         float lambda = 0.75f,
         float normalOffset = 0.04f,
-        float depthBias = 0.0008f)
+        float depthBias = 0.0008f,
+        uint activeVerse = uint.MaxValue)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -342,6 +343,7 @@ public sealed unsafe class ShadowPass : IDisposable
                     World = world,
                     NormalMatrix = Matrix4x4.Identity,
                     MaterialIndex = sub.MaterialIndex,
+                    VerseMask = item.VerseMask,
                 });
 
                 if (sub.DoubleSided || sub.AlphaMode == 1u)
@@ -406,6 +408,7 @@ public sealed unsafe class ShadowPass : IDisposable
                         SamplerIdx = anisoWrapSampler.Index,
                         FirstIndex = sub.FirstIndex,
                         BaseInstance = baseInst,
+                        ActiveVerse = activeVerse,
                     };
                     commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
                     commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
@@ -427,6 +430,7 @@ public sealed unsafe class ShadowPass : IDisposable
                         SamplerIdx = anisoWrapSampler.Index,
                         FirstIndex = sub.FirstIndex,
                         BaseInstance = baseInst,
+                        ActiveVerse = activeVerse,
                     };
                     commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
                     commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
@@ -579,6 +583,6 @@ public sealed unsafe class ShadowPass : IDisposable
         public uint SamplerIdx;
         public uint FirstIndex;
         public uint BaseInstance;
-        public uint Pad0;
+        public uint ActiveVerse;
     }
 }

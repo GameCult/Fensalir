@@ -5,6 +5,8 @@
 // - Karis/luminance weighting to suppress specular fireflies
 // - Clean reset on frame 0 or out-of-bounds reprojection, NaN/Inf guarded
 
+static const uint INVALID_BINDLESS = 0xffffffffu;
+
 struct TaaRootConstants
 {
     uint FrameCameraSrv;
@@ -19,6 +21,9 @@ struct TaaRootConstants
     uint FrameIndex;
     float Alpha;
     float VarianceGamma;
+    uint CurrVerseSrv;
+    uint PrevVerseSrv;
+    uint OutVerseUav;
 };
 
 ConstantBuffer<TaaRootConstants> gRoot : register(b0);
@@ -121,6 +126,16 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float3 currColor = SanitizeHdr(currTex.Load(int3(px, 0)).rgb);
 
+    uint currVid = 0u;
+    bool hasVerse = (gRoot.CurrVerseSrv != INVALID_BINDLESS && gRoot.OutVerseUav != INVALID_BINDLESS);
+    if (hasVerse)
+    {
+        Texture2D<uint2> currVerseTex = ResourceDescriptorHeap[gRoot.CurrVerseSrv];
+        RWTexture2D<uint> outVerseTex = ResourceDescriptorHeap[gRoot.OutVerseUav];
+        currVid = currVerseTex.Load(int3(px, 0)).x;
+        outVerseTex[px] = currVid;
+    }
+
     if (gRoot.FrameIndex == 0u)
     {
         outTex[px] = float4(currColor, 1.0f);
@@ -144,14 +159,21 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         for (int dx = -1; dx <= 1; dx++)
         {
             int2 p = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
+            bool sameVerse = true;
+            if (hasVerse)
+            {
+                Texture2D<uint2> currVerseTex = ResourceDescriptorHeap[gRoot.CurrVerseSrv];
+                sameVerse = (currVerseTex.Load(int3(p, 0)).x == currVid);
+            }
+
             float d = depthTex.Load(int3(p, 0));
-            if (d > closestDepth)
+            if (sameVerse && d > closestDepth)
             {
                 closestDepth = d;
                 closestPx = p;
             }
 
-            float3 s = SanitizeHdr(currTex.Load(int3(p, 0)).rgb);
+            float3 s = sameVerse ? SanitizeHdr(currTex.Load(int3(p, 0)).rgb) : currColor;
             float3 ycc = RgbToYCoCg(s);
             m1 += ycc;
             m2 += ycc * ycc;
@@ -195,6 +217,38 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
+    int2 prevPx = clamp(int2(prevUv * texSize), int2(0, 0), maxPx);
+    bool useCatmullRom = true;
+    if (hasVerse && gRoot.PrevVerseSrv != INVALID_BINDLESS)
+    {
+        Texture2D<uint> prevVerseTex = ResourceDescriptorHeap[gRoot.PrevVerseSrv];
+        uint prevVid = prevVerseTex.Load(int3(prevPx, 0));
+        if (currVid != prevVid)
+        {
+            outTex[px] = float4(currColor, 1.0f);
+            return;
+        }
+
+        // Guard Catmull-Rom's 5-tap bilinear cross footprint (12 texels around prevUv)
+        // so moving portal rims never bleed 1-2px opposite-verse history.
+        int2 p1 = int2(floor(prevUv * texSize - 0.5f));
+        uint mismatch = 0u;
+        [unroll]
+        for (int dy = -1; dy <= 2; dy++)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 2; dx++)
+            {
+                if (!((dx == -1 || dx == 2) && (dy == -1 || dy == 2)))
+                {
+                    int2 tapPx = clamp(p1 + int2(dx, dy), int2(0, 0), maxPx);
+                    mismatch |= (prevVerseTex.Load(int3(tapPx, 0)) != currVid) ? 1u : 0u;
+                }
+            }
+        }
+        useCatmullRom = (mismatch == 0u);
+    }
+
     // YCoCg variance clipping.
     const float inv9 = 1.0f / 9.0f;
     float3 mean = m1 * inv9;
@@ -203,7 +257,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 clipMin = max(nMin, mean - gRoot.VarianceGamma * stddev);
     float3 clipMax = min(nMax, mean + gRoot.VarianceGamma * stddev);
 
-    float3 histRgb = SampleHistoryCatmullRom(histTex, clampSmp, prevUv, texSize, invTexSize);
+    float3 histRgb = useCatmullRom
+        ? SampleHistoryCatmullRom(histTex, clampSmp, prevUv, texSize, invTexSize)
+        : SanitizeHdr(histTex.Load(int3(prevPx, 0)).rgb);
     float3 histYcc = clamp(RgbToYCoCg(histRgb), clipMin, clipMax);
     float3 clampedHistRgb = SanitizeHdr(YCoCgToRgb(histYcc));
 

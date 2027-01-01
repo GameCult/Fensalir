@@ -50,7 +50,7 @@ struct IndirectInstanceGpu
     float BoundsRadius;
     uint MeshIndex;
     uint MaterialIndex;
-    uint Pad0;
+    uint VerseMask;
     uint Pad1;
 };
 

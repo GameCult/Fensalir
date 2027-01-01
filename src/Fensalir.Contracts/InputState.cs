@@ -14,7 +14,13 @@ public sealed class InputState
 
     public Vector2 MouseDelta { get; private set; }
 
+    public Vector2 RawMouseDelta { get; private set; }
+
     public float WheelDelta { get; private set; }
+
+    public bool IsPointerLocked { get; private set; }
+
+    public bool IsFocused { get; private set; }
 
     public IReadOnlyList<char> TextInput => textInput;
 
@@ -35,10 +41,47 @@ public sealed class InputState
     public void BeginFrame()
     {
         MouseDelta = Vector2.Zero;
+        RawMouseDelta = Vector2.Zero;
         WheelDelta = 0.0f;
         pressedKeys.Clear();
         pressedMouseButtons.Clear();
         textInput.Clear();
+    }
+
+    public void AddRawMouseDelta(Vector2 delta)
+    {
+        RawMouseDelta += delta;
+    }
+
+    public void SetPointerLocked(bool locked)
+    {
+        IsPointerLocked = locked;
+        if (!locked)
+        {
+            RawMouseDelta = Vector2.Zero;
+        }
+    }
+
+    public void SetFocused(bool focused)
+    {
+        IsFocused = focused;
+        if (!focused)
+        {
+            ClearHeldInput();
+            SetPointerLocked(false);
+        }
+    }
+
+    public void ClearHeldInput()
+    {
+        downKeys.Clear();
+        pressedKeys.Clear();
+        downMouseButtons.Clear();
+        pressedMouseButtons.Clear();
+        textInput.Clear();
+        MouseDelta = Vector2.Zero;
+        RawMouseDelta = Vector2.Zero;
+        WheelDelta = 0.0f;
     }
 
     public void SetMousePosition(Vector2 position)
@@ -132,4 +175,6 @@ public enum KeyCode
     Home,
     End,
     Shift,
+    Escape,
+    Space,
 }

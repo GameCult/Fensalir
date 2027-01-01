@@ -530,7 +530,11 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                         float mt = float(prevR.M);
                         float p_c_yc = cur.TargetPdf;
                         bool prevValid = prevR.LightIdx < totalLights;
-                        RestirLightGpu prevLight = prevValid ? LoadLight(prevR.LightIdx, p, cpuLights) : (RestirLightGpu)0;
+                        RestirLightGpu prevLight = (RestirLightGpu)0;
+                        if (prevValid)
+                        {
+                            prevLight = LoadLight(prevR.LightIdx, p, cpuLights);
+                        }
                         float p_c_yt = prevValid
                             ? EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, prevLight)
                             : 0.0f;

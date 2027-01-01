@@ -2038,6 +2038,46 @@ float EvalFluidSunSelfShadow(
     return tau;
 }
 
+void FlushFluidSpanFog(
+    float3 ro,
+    float3 rayDir,
+    float dStart,
+    float dEnd,
+    float jitter,
+    VolumetricFrameParams params,
+    float3 sunDir,
+    inout float3 L_fluid,
+    inout float3 T_fluid)
+{
+    float ds = dEnd - dStart;
+    if (ds <= 1e-4f || max(T_fluid.x, max(T_fluid.y, T_fluid.z)) < 0.02f)
+    {
+        return;
+    }
+    float dMid = dStart + jitter * ds;
+    if (params.HeightFog.MaxDistance > 0.0f && dMid > params.HeightFog.MaxDistance)
+    {
+        return;
+    }
+    float3 fS, fT, fL, fE;
+    EvalHeightFogMedium(
+        ro + rayDir * dMid,
+        rayDir,
+        params.HeightFog,
+        params.ClampSamplerIdx,
+        sunDir,
+        params.SunColor,
+        params.SunIntensity,
+        1.0f,
+        fS, fT, fL, fE);
+    MediumSample fm;
+    fm.SigmaS = fS;
+    fm.SigmaT = fT;
+    fm.InScatter = fL;
+    fm.Emission = fE;
+    IntegrateStep(fm, ds, L_fluid, T_fluid);
+}
+
 void MarchSparseFluid(
     float3 ro,
     float3 rayDir,
@@ -2045,10 +2085,20 @@ void MarchSparseFluid(
     float tExit,
     float jitter,
     float pixelAngle,
+    bool includeFog,
     VolumetricFrameParams params,
     inout float3 L_near,
     inout float3 T_near)
 {
+    if (tExit <= tEnter + 1e-4f || max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+    {
+        return;
+    }
+
+    float3 sunDir = normalize(params.SunDir);
+    float3 L_fluid = float3(0.0f, 0.0f, 0.0f);
+    float3 T_fluid = float3(1.0f, 1.0f, 1.0f);
+
     if (params.FluidParamsSrv == INVALID_VOL_SRV ||
         params.FluidBrickMetaSrv == INVALID_VOL_SRV ||
         params.FluidScalarAtlasSrv == INVALID_VOL_SRV ||
@@ -2058,6 +2108,12 @@ void MarchSparseFluid(
         params.FluidIndirSrv2 == INVALID_VOL_SRV ||
         params.FluidIndirSrv3 == INVALID_VOL_SRV)
     {
+        if (includeFog)
+        {
+            FlushFluidSpanFog(ro, rayDir, tEnter, tExit, jitter, params, sunDir, L_fluid, T_fluid);
+            L_near += T_near * L_fluid;
+            T_near *= T_fluid;
+        }
         return;
     }
 
@@ -2065,202 +2121,244 @@ void MarchSparseFluid(
     FluidParams fp = fluidParamsBuf[0];
     if (fp.Counts0.x == 0u || fp.FluidAabbMin.w < 0.5f)
     {
-        return;
-    }
-
-    float clampedEnter = max(tEnter, 0.35f);
-    if (tExit <= clampedEnter + 1e-4f || max(T_near.x, max(T_near.y, T_near.z)) < 0.025f)
-    {
-        return;
-    }
-
-    StructuredBuffer<FluidBrickMeta> brickMetas = ResourceDescriptorHeap[params.FluidBrickMetaSrv];
-    Texture3D<float4> scalarAtlas = ResourceDescriptorHeap[params.FluidScalarAtlasSrv];
-    Texture3D<uint> macroMaskTex = ResourceDescriptorHeap[params.FluidMacroMaskSrv];
-    uint sampIdx = (fp.LinearClampSampler != INVALID_VOL_SRV) ? fp.LinearClampSampler : params.ClampSamplerIdx;
-    SamplerState fluidSamp = SamplerDescriptorHeap[sampIdx];
-
-    float3 invRd = float3(
-        abs(rayDir.x) > 1e-6f ? 1.0f / rayDir.x : 1e30f,
-        abs(rayDir.y) > 1e-6f ? 1.0f / rayDir.y : 1e30f,
-        abs(rayDir.z) > 1e-6f ? 1.0f / rayDir.z : 1e30f);
-
-    float3 worldOrigin = fp.WorldOriginAndTime.xyz;
-    int3 macroDim = int3(fp.MacroDimAndFrame.xyz);
-
-    float3 sunDir = normalize(params.SunDir);
-    float cosTheta = dot(rayDir, sunDir);
-    float phase = lerp(FluidHgPhase(cosTheta, 0.62f), FluidHgPhase(cosTheta, -0.22f), 0.25f);
-    float3 sunRad = params.SunColor * params.SunIntensity;
-    float3 ambRad = float3(0.18f, 0.21f, 0.26f);
-    float extScale = 1.0f;
-    float tierStepScale = clamp(fp.DemFallbackAndJacobi.z, 0.5f, 2.0f);
-    int shadowSteps = clamp(int(fp.DemFallbackAndJacobi.w + 0.5f), 2, 4);
-
-    float3 pStart = ro + rayDir * (clampedEnter + 1e-4f);
-    int3 cell = clamp(int3(floor((pStart - worldOrigin) / 32.0f)), int3(0, 0, 0), macroDim - int3(1, 1, 1));
-    int3 stepDir = int3(rayDir.x >= 0.0f ? 1 : -1, rayDir.y >= 0.0f ? 1 : -1, rayDir.z >= 0.0f ? 1 : -1);
-    float3 tDelta = float3(
-        abs(rayDir.x) > 1e-6f ? abs(32.0f * invRd.x) : 1e30f,
-        abs(rayDir.y) > 1e-6f ? abs(32.0f * invRd.y) : 1e30f,
-        abs(rayDir.z) > 1e-6f ? abs(32.0f * invRd.z) : 1e30f);
-
-    float3 nextWall = worldOrigin + float3(
-        float(cell.x + (stepDir.x > 0 ? 1 : 0)),
-        float(cell.y + (stepDir.y > 0 ? 1 : 0)),
-        float(cell.z + (stepDir.z > 0 ? 1 : 0))) * 32.0f;
-
-    float3 tMax = float3(
-        abs(rayDir.x) > 1e-6f ? (nextWall.x - ro.x) * invRd.x : 1e30f,
-        abs(rayDir.y) > 1e-6f ? (nextWall.y - ro.y) * invRd.y : 1e30f,
-        abs(rayDir.z) > 1e-6f ? (nextWall.z - ro.z) * invRd.z : 1e30f);
-
-    float tCellEnter = clampedEnter;
-    int totalSamples = 0;
-    int emptySteps = 0;
-    static const int MAX_TOTAL_SAMPLES = 256;
-    static const int MAX_EMPTY_STEPS = 512;
-
-    for (int ddaIter = 0;
-         ddaIter < 216 && tCellEnter < tExit && max(T_near.x, max(T_near.y, T_near.z)) >= 0.025f &&
-         totalSamples < MAX_TOTAL_SAMPLES && emptySteps < MAX_EMPTY_STEPS;
-         ddaIter++)
-    {
-        float tNextBoundary = min(tMax.x, min(tMax.y, tMax.z));
-        float tCellExit = min(tExit, tNextBoundary);
-
-        uint mask = macroMaskTex.Load(int4(cell, 0)) & 0xFu;
-        if (mask != 0u && tCellExit > tCellEnter + 1e-4f)
+        if (includeFog)
         {
-            uint finestLod = firstbitlow(mask);
-            float finestDx = 0.25f * exp2(float(finestLod));
-            float finestBrickSize = finestDx * 16.0f;
-            float baseStep = max(finestDx * tierStepScale, tCellEnter * pixelAngle * 1.15f);
-            baseStep = clamp(baseStep, 0.16f, 4.5f);
-            float emptyStep = max(baseStep * 4.0f, finestBrickSize * 0.5f);
+            FlushFluidSpanFog(ro, rayDir, tEnter, tExit, jitter, params, sunDir, L_fluid, T_fluid);
+            L_near += T_near * L_fluid;
+            T_near *= T_fluid;
+        }
+        return;
+    }
 
-            float t = tCellEnter;
-            while (t < tCellExit && max(T_near.x, max(T_near.y, T_near.z)) >= 0.025f &&
-                   totalSamples < MAX_TOTAL_SAMPLES && emptySteps < MAX_EMPTY_STEPS)
+    float dFogPrev = tEnter;
+    float fogStride = max((tExit - tEnter) / 6.0f, 1.5f);
+    float clampedEnter = max(tEnter, 0.35f);
+    if (tExit > clampedEnter + 1e-4f)
+    {
+        StructuredBuffer<FluidBrickMeta> brickMetas = ResourceDescriptorHeap[params.FluidBrickMetaSrv];
+        Texture3D<float4> scalarAtlas = ResourceDescriptorHeap[params.FluidScalarAtlasSrv];
+        Texture3D<uint> macroMaskTex = ResourceDescriptorHeap[params.FluidMacroMaskSrv];
+        uint sampIdx = (fp.LinearClampSampler != INVALID_VOL_SRV) ? fp.LinearClampSampler : params.ClampSamplerIdx;
+        SamplerState fluidSamp = SamplerDescriptorHeap[sampIdx];
+
+        float3 invRd = float3(
+            abs(rayDir.x) > 1e-6f ? 1.0f / rayDir.x : 1e30f,
+            abs(rayDir.y) > 1e-6f ? 1.0f / rayDir.y : 1e30f,
+            abs(rayDir.z) > 1e-6f ? 1.0f / rayDir.z : 1e30f);
+
+        float3 worldOrigin = fp.WorldOriginAndTime.xyz;
+        int3 macroDim = int3(fp.MacroDimAndFrame.xyz);
+
+        float cosTheta = dot(rayDir, sunDir);
+        float phase = lerp(FluidHgPhase(cosTheta, 0.62f), FluidHgPhase(cosTheta, -0.22f), 0.25f);
+        float3 sunRad = params.SunColor * params.SunIntensity;
+        float3 ambRad = float3(0.18f, 0.21f, 0.26f);
+        float extScale = 1.0f;
+        float tierStepScale = clamp(fp.DemFallbackAndJacobi.z, 0.5f, 2.0f);
+        int shadowSteps = clamp(int(fp.DemFallbackAndJacobi.w + 0.5f), 2, 4);
+
+        float3 pStart = ro + rayDir * (clampedEnter + 1e-4f);
+        int3 cell = clamp(int3(floor((pStart - worldOrigin) / 32.0f)), int3(0, 0, 0), macroDim - int3(1, 1, 1));
+        int3 stepDir = int3(rayDir.x >= 0.0f ? 1 : -1, rayDir.y >= 0.0f ? 1 : -1, rayDir.z >= 0.0f ? 1 : -1);
+        float3 tDelta = float3(
+            abs(rayDir.x) > 1e-6f ? abs(32.0f * invRd.x) : 1e30f,
+            abs(rayDir.y) > 1e-6f ? abs(32.0f * invRd.y) : 1e30f,
+            abs(rayDir.z) > 1e-6f ? abs(32.0f * invRd.z) : 1e30f);
+
+        float3 nextWall = worldOrigin + float3(
+            float(cell.x + (stepDir.x > 0 ? 1 : 0)),
+            float(cell.y + (stepDir.y > 0 ? 1 : 0)),
+            float(cell.z + (stepDir.z > 0 ? 1 : 0))) * 32.0f;
+
+        float3 tMax = float3(
+            abs(rayDir.x) > 1e-6f ? (nextWall.x - ro.x) * invRd.x : 1e30f,
+            abs(rayDir.y) > 1e-6f ? (nextWall.y - ro.y) * invRd.y : 1e30f,
+            abs(rayDir.z) > 1e-6f ? (nextWall.z - ro.z) * invRd.z : 1e30f);
+
+        float tCellEnter = clampedEnter;
+        int totalSamples = 0;
+        int emptySteps = 0;
+        bool wasInFluid = false;
+        static const int MAX_TOTAL_SAMPLES = 256;
+        static const int MAX_EMPTY_STEPS = 512;
+
+        [loop]
+        for (int ddaIter = 0;
+             ddaIter < 216 && tCellEnter < tExit && max(T_fluid.x, max(T_fluid.y, T_fluid.z)) >= 0.025f &&
+             totalSamples < MAX_TOTAL_SAMPLES && emptySteps < MAX_EMPTY_STEPS;
+             ddaIter++)
+        {
+            float tNextBoundary = min(tMax.x, min(tMax.y, tMax.z));
+            float tCellExit = min(tExit, tNextBoundary);
+
+            uint mask = macroMaskTex.Load(int4(cell, 0)) & 0xFu;
+            if (mask != 0u && tCellExit > tCellEnter + 1e-4f)
             {
-                float dsStep = min(baseStep, tCellExit - t);
-                if (dsStep <= 1e-4f)
+                uint finestLod = firstbitlow(mask);
+                float finestDx = 0.25f * exp2(float(finestLod));
+                float finestBrickSize = finestDx * 16.0f;
+                float baseStep = max(finestDx * tierStepScale, tCellEnter * pixelAngle * 1.15f);
+                baseStep = clamp(baseStep, 0.16f, 4.5f);
+                float emptyStep = max(baseStep * 4.0f, finestBrickSize * 0.5f);
+
+                float t = tCellEnter;
+                [loop]
+                while (t < tCellExit && max(T_fluid.x, max(T_fluid.y, T_fluid.z)) >= 0.025f &&
+                       totalSamples < MAX_TOTAL_SAMPLES && emptySteps < MAX_EMPTY_STEPS)
                 {
-                    break;
-                }
-
-                float tEval = t + jitter * dsStep;
-                float3 worldP = ro + rayDir * tEval;
-
-                float4 sc;
-                float3 dustTint;
-                bool hitAnyBrick = SampleSparseFluid(
-                    fp, brickMetas, scalarAtlas, fluidSamp, params, worldP, mask, sc, dustTint);
-                if (!hitAnyBrick)
-                {
-                    float skipStep = min(emptyStep, tCellExit - t);
-                    t += max(skipStep, dsStep);
-                    emptySteps++;
-                    continue;
-                }
-
-                float nearFade = smoothstep(0.40f, 1.85f, tEval);
-                float soot = sc.r * nearFade;
-                float dust = sc.g * nearFade;
-                float temp = sc.b * nearFade;
-
-                float totalDens = soot + dust;
-                if (totalDens > 1e-4f || temp > 0.08f)
-                {
-                    float3 flowDetail = EvalFluidFlowNoiseDetail(worldP, totalDens, temp, tEval * pixelAngle, fp);
-                    float sootMul = lerp(flowDetail.x, max(flowDetail.x, 1.32f), flowDetail.z);
-                    soot *= sootMul;
-                    dust *= flowDetail.x;
-                    temp *= flowDetail.y;
-                }
-
-                float sigmaSoot = soot * 1.45f * extScale;
-                float sigmaDust = dust * 1.05f * extScale;
-                float sigmaT = sigmaSoot + sigmaDust;
-
-                if (sigmaT > 1e-4f || temp > 0.10f)
-                {
-                    float3 sootAlbedo = float3(0.085f, 0.085f, 0.095f);
-                    float3 dustAlbedo = clamp(dustTint, 0.14f, 0.90f) * 0.78f;
-                    float3 sigmaS = sigmaSoot * sootAlbedo + sigmaDust * dustAlbedo;
-
-                    float tauSun = EvalFluidSunSelfShadow(
-                        fp, brickMetas, scalarAtlas, macroMaskTex, fluidSamp, params,
-                        worldP, sunDir, finestDx, extScale, shadowSteps);
-                    float directSunT = exp(-tauSun);
-                    float multiSunT = 0.42f * exp(-tauSun * 0.28f);
-                    float ambOcc = 0.42f + 0.58f * exp(-tauSun * 0.65f);
-
-                    float3 fireEmit = float3(0.0f, 0.0f, 0.0f);
-                    if (temp > 0.12f)
+                    float dsStep = min(baseStep, tCellExit - t);
+                    if (dsStep <= 1e-4f)
                     {
-                        float fireGate = smoothstep(0.12f, 0.48f, temp);
-                        float tComp = (temp * 3.2f) / (temp + 2.2f);
-                        float emitIntensity = fireGate * (1.25f + 0.65f * tComp);
-                        fireEmit = BlackbodyRamp(tComp) * emitIntensity;
+                        break;
                     }
 
-                    float3 inScatter = sigmaS * (sunRad * (directSunT * phase + multiSunT * 0.25f) + ambRad * ambOcc) + fireEmit;
+                    float tEval = t + jitter * dsStep;
+                    float3 worldP = ro + rayDir * tEval;
 
-                    float stepT = exp(-sigmaT * dsStep);
-                    float3 stepL = (sigmaT > 1e-5f)
-                        ? (inScatter * (1.0f - stepT) / sigmaT)
-                        : (inScatter * dsStep);
-
-                    if (all(isfinite(stepL)) && isfinite(stepT))
+                    float4 sc;
+                    float3 dustTint;
+                    bool hitAnyBrick = SampleSparseFluid(
+                        fp, brickMetas, scalarAtlas, fluidSamp, params, worldP, mask, sc, dustTint);
+                    if (!hitAnyBrick)
                     {
-                        L_near += T_near * max(stepL, 0.0f);
-                        T_near *= saturate(stepT);
+                        wasInFluid = false;
+                        float skipStep = min(emptyStep, tCellExit - t);
+                        float tJump = min(t + max(skipStep, dsStep), tCellExit);
+                        if (includeFog && (tJump - dFogPrev) >= fogStride)
+                        {
+                            FlushFluidSpanFog(ro, rayDir, dFogPrev, tJump, jitter, params, sunDir, L_fluid, T_fluid);
+                            dFogPrev = tJump;
+                        }
+                        t = tJump;
+                        emptySteps++;
+                        continue;
                     }
-                    totalSamples++;
-                }
-                else
-                {
-                    emptySteps++;
-                }
 
-                t += dsStep;
+                    float nearFade = smoothstep(0.40f, 1.85f, tEval);
+                    float soot = sc.r * nearFade;
+                    float dust = sc.g * nearFade;
+                    float temp = sc.b * nearFade;
+
+                    float totalDens = soot + dust;
+                    if (totalDens > 1e-4f || temp > 0.08f)
+                    {
+                        float3 flowDetail = EvalFluidFlowNoiseDetail(worldP, totalDens, temp, tEval * pixelAngle, fp);
+                        float sootMul = lerp(flowDetail.x, max(flowDetail.x, 1.32f), flowDetail.z);
+                        soot *= sootMul;
+                        dust *= flowDetail.x;
+                        temp *= flowDetail.y;
+                    }
+
+                    float sigmaSoot = soot * 1.45f * extScale;
+                    float sigmaDust = dust * 1.05f * extScale;
+                    float sigmaT = sigmaSoot + sigmaDust;
+
+                    if (sigmaT > 1e-4f || temp > 0.10f)
+                    {
+                        if (includeFog && (!wasInFluid ? (t > dFogPrev + 1e-3f) : ((t - dFogPrev) >= fogStride)))
+                        {
+                            FlushFluidSpanFog(ro, rayDir, dFogPrev, t, jitter, params, sunDir, L_fluid, T_fluid);
+                            dFogPrev = t;
+                        }
+                        wasInFluid = true;
+
+                        float3 sootAlbedo = float3(0.085f, 0.085f, 0.095f);
+                        float3 dustAlbedo = clamp(dustTint, 0.14f, 0.90f) * 0.78f;
+                        float3 sigmaS = sigmaSoot * sootAlbedo + sigmaDust * dustAlbedo;
+
+                        float tauSun = EvalFluidSunSelfShadow(
+                            fp, brickMetas, scalarAtlas, macroMaskTex, fluidSamp, params,
+                            worldP, sunDir, finestDx, extScale, shadowSteps);
+                        float directSunT = exp(-tauSun);
+                        float multiSunT = 0.42f * exp(-tauSun * 0.28f);
+                        float ambOcc = 0.42f + 0.58f * exp(-tauSun * 0.65f);
+
+                        float3 fireEmit = float3(0.0f, 0.0f, 0.0f);
+                        if (temp > 0.12f)
+                        {
+                            float fireGate = smoothstep(0.12f, 0.48f, temp);
+                            float tComp = (temp * 3.2f) / (temp + 2.2f);
+                            float emitIntensity = fireGate * (1.25f + 0.65f * tComp);
+                            fireEmit = BlackbodyRamp(tComp) * emitIntensity;
+                        }
+
+                        float3 inScatter = sigmaS * (sunRad * (directSunT * phase + multiSunT * 0.25f) + ambRad * ambOcc) + fireEmit;
+
+                        float stepT = exp(-sigmaT * dsStep);
+                        float3 stepL = (sigmaT > 1e-5f)
+                            ? (inScatter * (1.0f - stepT) / sigmaT)
+                            : (inScatter * dsStep);
+
+                        if (all(isfinite(stepL)) && isfinite(stepT))
+                        {
+                            L_fluid += T_fluid * max(stepL, 0.0f);
+                            T_fluid *= saturate(stepT);
+                        }
+                        totalSamples++;
+                    }
+                    else
+                    {
+                        wasInFluid = false;
+                        if (includeFog && ((t + dsStep) - dFogPrev) >= fogStride)
+                        {
+                            FlushFluidSpanFog(ro, rayDir, dFogPrev, t + dsStep, jitter, params, sunDir, L_fluid, T_fluid);
+                            dFogPrev = t + dsStep;
+                        }
+                        emptySteps++;
+                    }
+
+                    t += dsStep;
+                }
+            }
+            else if (includeFog && (tCellExit - dFogPrev) >= fogStride)
+            {
+                wasInFluid = false;
+                FlushFluidSpanFog(ro, rayDir, dFogPrev, tCellExit, jitter, params, sunDir, L_fluid, T_fluid);
+                dFogPrev = tCellExit;
+            }
+
+            tCellEnter = max(tCellEnter, tCellExit);
+            if (tMax.x <= tMax.y && tMax.x <= tMax.z)
+            {
+                cell.x += stepDir.x;
+                tMax.x += tDelta.x;
+            }
+            else if (tMax.y <= tMax.z)
+            {
+                cell.y += stepDir.y;
+                tMax.y += tDelta.y;
+            }
+            else
+            {
+                cell.z += stepDir.z;
+                tMax.z += tDelta.z;
+            }
+
+            if (any(cell < 0) || any(cell >= macroDim))
+            {
+                break;
             }
         }
-
-        tCellEnter = max(tCellEnter, tCellExit);
-        if (tMax.x <= tMax.y && tMax.x <= tMax.z)
-        {
-            cell.x += stepDir.x;
-            tMax.x += tDelta.x;
-        }
-        else if (tMax.y <= tMax.z)
-        {
-            cell.y += stepDir.y;
-            tMax.y += tDelta.y;
-        }
-        else
-        {
-            cell.z += stepDir.z;
-            tMax.z += tDelta.z;
-        }
-
-        if (any(cell < 0) || any(cell >= macroDim))
-        {
-            break;
-        }
     }
 
-    if (any(isnan(L_near)) || any(isinf(L_near)))
+    if (includeFog && tExit > dFogPrev + 1e-3f && max(T_fluid.x, max(T_fluid.y, T_fluid.z)) >= 0.02f)
     {
-        L_near = float3(0.0f, 0.0f, 0.0f);
+        FlushFluidSpanFog(ro, rayDir, dFogPrev, tExit, jitter, params, sunDir, L_fluid, T_fluid);
     }
-    if (any(isnan(T_near)) || any(isinf(T_near)))
+
+    if (any(isnan(L_fluid)) || any(isinf(L_fluid)))
     {
-        T_near = float3(1.0f, 1.0f, 1.0f);
+        L_fluid = float3(0.0f, 0.0f, 0.0f);
     }
-    L_near = clamp(L_near, 0.0f, 24.0f);
-    T_near = saturate(T_near);
+    if (any(isnan(T_fluid)) || any(isinf(T_fluid)))
+    {
+        T_fluid = float3(1.0f, 1.0f, 1.0f);
+    }
+    L_fluid = clamp(L_fluid, 0.0f, 24.0f);
+    T_fluid = saturate(T_fluid);
+
+    L_near += T_near * L_fluid;
+    T_near *= T_fluid;
 }
 
 #endif // FENSALIR_VOLUMETRIC_COMMON_HLSL

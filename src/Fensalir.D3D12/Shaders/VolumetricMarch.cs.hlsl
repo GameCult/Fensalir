@@ -290,6 +290,7 @@ void MarchCoarseFogSegment(
     float safeStart = max(dStart, 0.05f);
     float ratio = pow(max(clampedEnd / safeStart, 1.0f), 1.0f / float(maxSteps));
     float dCur = dStart;
+    [loop]
     for (int i = 0; i < maxSteps && dCur < clampedEnd; i++)
     {
         float dNext = (i == maxSteps - 1) ? clampedEnd : min(max(dCur, safeStart) * ratio, clampedEnd);
@@ -354,6 +355,7 @@ void MarchNearBrickmapSegment(
     uint prevBrickCascade = INVALID_VOL_SRV;
 
     float dCur = dBrickEnter;
+    [loop]
     for (uint i = 0u; i < 192u && dCur < dBrickExit; i++)
     {
         float3 probePos = camPos + rayDir * dCur;
@@ -627,105 +629,91 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float3 fBoxMax = min(fp.FluidAabbMax.xyz, fWorldMax);
                 if (all(fBoxMax >= fBoxMin) && RayAabbIntersect(cam.CameraPos, rayDir, fBoxMin, fBoxMax, dFluidEnter, dFluidExit))
                 {
-                    dFluidEnter = max(dFluidEnter, max(dNearStart, 0.35f));
+                    dFluidEnter = max(dFluidEnter, dNearStart);
                     dFluidExit = min(dFluidExit, dNearEnd);
                     hitFluidAabb = dFluidExit > dFluidEnter + 1e-4f;
                 }
             }
         }
 
-        if (hitBrickAabb && !hitFluidAabb)
+        float bp[6] = { dNearStart, dNearEnd, dNearEnd, dNearEnd, dNearEnd, dNearEnd };
+        uint bpCount = 2u;
+        if (hitBrickAabb)
         {
-            // (a) Coarse height fog + PSSM godrays BEFORE active emitter bounds (<= 3 steps).
-            if (hasFog && dBrickEnter > dNearStart)
-            {
-                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dNearStart, dBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-            }
-
-            // (b) Single monotonic front-to-back march across [dBrickEnter, dBrickExit].
-            MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-
-            // (c) Coarse height fog + PSSM godrays AFTER active emitter bounds (<= 3 steps).
-            if (hasFog && dNearEnd > dBrickExit)
-            {
-                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dBrickExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-            }
+            bp[bpCount++] = clamp(dBrickEnter, dNearStart, dNearEnd);
+            bp[bpCount++] = clamp(dBrickExit, dNearStart, dNearEnd);
         }
-        else if (!hitBrickAabb && hitFluidAabb)
+        if (hitFluidAabb)
         {
-            if (hasFog && dFluidEnter > dNearStart)
-            {
-                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dNearStart, dFluidEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-            }
-
-            MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
-
-            if (hasFog && dNearEnd > dFluidExit)
-            {
-                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dFluidExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-            }
+            bp[bpCount++] = clamp(dFluidEnter, dNearStart, dNearEnd);
+            bp[bpCount++] = clamp(dFluidExit, dNearStart, dNearEnd);
         }
-        else if (hitBrickAabb && hitFluidAabb)
+
+        for (uint bi = 1u; bi < bpCount; ++bi)
         {
-            float dFirstEnter = min(dBrickEnter, dFluidEnter);
-            float dLastExit = max(dBrickExit, dFluidExit);
-            if (hasFog && dFirstEnter > dNearStart)
+            float key = bp[bi];
+            int bj = int(bi) - 1;
+            while (bj >= 0 && bp[bj] > key)
             {
-                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dNearStart, dFirstEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                bp[bj + 1] = bp[bj];
+                bj--;
+            }
+            bp[bj + 1] = key;
+        }
+
+        int fogSteps = (!hitBrickAabb && !hitFluidAabb) ? 8 : 3;
+        [loop]
+        for (uint seg = 0u; seg + 1u < bpCount; ++seg)
+        {
+            if (max(T_near.x, max(T_near.y, T_near.z)) <= 0.004f)
+            {
+                break;
             }
 
-            if (dFluidExit <= dBrickEnter)
+            float segStart = bp[seg];
+            float segEnd = bp[seg + 1u];
+            if (segEnd - segStart <= 1e-4f)
             {
-                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
-                if (hasFog && dBrickEnter > dFluidExit)
+                continue;
+            }
+
+            float mid = 0.5f * (segStart + segEnd);
+            bool inBrick = hitBrickAabb && (mid >= dBrickEnter && mid <= dBrickExit);
+            bool inFluid = hitFluidAabb && (mid >= dFluidEnter && mid <= dFluidExit);
+
+            if (!inBrick && !inFluid)
+            {
+                if (hasFog)
                 {
                     MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                        dFluidExit, dBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                        segStart, segEnd, fogSteps, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                 }
-                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-            }
-            else if (dBrickExit <= dFluidEnter)
-            {
-                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                if (hasFog && dFluidEnter > dBrickExit)
-                {
-                    MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                        dBrickExit, dFluidEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                }
-                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
-            }
-            else if (dFluidEnter < dBrickEnter)
-            {
-                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
-                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
             }
             else
             {
-                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
+                uint subSteps = (inBrick && inFluid) ? clamp((uint)ceil((segEnd - segStart) / 4.0f), 1u, 16u) : 1u;
+                float subDt = (segEnd - segStart) / float(subSteps);
+                [loop]
+                for (uint s = 0u; s < subSteps; ++s)
+                {
+                    if (max(T_near.x, max(T_near.y, T_near.z)) <= 0.004f)
+                    {
+                        break;
+                    }
+                    float a = segStart + float(s) * subDt;
+                    float b = (s + 1u == subSteps) ? segEnd : (a + subDt);
+                    if (inBrick)
+                    {
+                        MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                            a, b, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    }
+                    if (inFluid)
+                    {
+                        MarchSparseFluid(cam.CameraPos, rayDir, a, b, jitter, pixelAngle,
+                            (!inBrick && hasFog), params, L_near, T_near);
+                    }
+                }
             }
-
-            if (hasFog && dNearEnd > dLastExit)
-            {
-                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                    dLastExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-            }
-        }
-        else if (hasFog)
-        {
-            // No active brickmap/fluid overlap: fast 8-step logarithmic coarse height fog + PSSM godray march.
-            MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                dNearStart, dNearEnd, 8, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
         }
     }
 

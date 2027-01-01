@@ -108,7 +108,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float wSky = (isSky == halfIsSky) ? 1.0f : 0.001f;
                 // Only engage luminance edge-stopping when high-emissive media (fire) is nearby.
                 float lumActive = max(centerLum, tapLum) > 0.25f ? 1.0f : 0.0f;
-                float wLum = lerp(1.0f, exp(-dLogLum * dLogLum * 0.85f), lumActive);
+                float wLum = lerp(1.0f, exp(-dLogLum * dLogLum * 1.45f), lumActive);
                 float w = max(wSpatial * wDepth * wSky * wLum, 1e-6f);
 
                 accum += tapSample * w;

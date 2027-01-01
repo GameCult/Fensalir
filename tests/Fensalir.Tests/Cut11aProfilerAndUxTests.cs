@@ -162,7 +162,7 @@ public sealed class Cut11aProfilerAndUxTests
         };
 
         var emitters = SponzaShowcaseRunner.BuildEmitters(basins, bowls);
-        Assert.Equal(6, emitters.Length);
+        Assert.Equal(basins.Length * 5 + bowls.Length, emitters.Length);
 
         for (var i = 0; i < basins.Length; i++)
         {
@@ -170,9 +170,17 @@ public sealed class Cut11aProfilerAndUxTests
             Assert.InRange(basins[i].Z, expectedCenters[i].Y - 0.02f, expectedCenters[i].Y + 0.02f);
             Assert.InRange(basins[i].Y, basinRimY - 0.01f, basinRimY + 0.01f);
 
-            // Flame base must start just below the stone rim and well inside the inner lip radius.
-            Assert.InRange(emitters[i].PosA.Y, basinRimY - 0.12f, basinRimY);
-            Assert.True(emitters[i].RadiusA < innerLipRadius * 0.75f);
+            // Every capsule in the 5-capsule hearth cluster must start near/below the stone rim
+            // and sit inside the inner lip radius (base center + radius <= inner lip).
+            var basinCenterXZ = new Vector2(basins[i].X, basins[i].Z);
+            for (var k = 0; k < 5; k++)
+            {
+                var e = emitters[i * 5 + k];
+                Assert.InRange(e.PosA.Y, basinRimY - 0.12f, basinRimY);
+                var radialOffset = Vector2.Distance(new Vector2(e.PosA.X, e.PosA.Z), basinCenterXZ);
+                Assert.True(radialOffset + e.RadiusA < innerLipRadius,
+                    $"Basin {i} tongue {k} clips inner lip: offset={radialOffset:F3} + r={e.RadiusA:F3} >= {innerLipRadius:F3}");
+            }
         }
 
         var vpls = SponzaShowcaseRunner.BuildBrazierVpls(basins, bowls, timeSeconds: 2.0f);

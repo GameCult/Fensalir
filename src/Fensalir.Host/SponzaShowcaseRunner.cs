@@ -1274,19 +1274,74 @@ public static class SponzaShowcaseRunner
 
     public static VolumetricEmitterGpu[] BuildEmitters(Vector3[] cornerBasins, Vector3[] distantCourtyardBowls)
     {
-        var emitters = new List<VolumetricEmitterGpu>(cornerBasins.Length + distantCourtyardBowls.Length);
-        foreach (var rimCenter in cornerBasins)
+        var emitters = new List<VolumetricEmitterGpu>(cornerBasins.Length * 5 + distantCourtyardBowls.Length);
+        for (var i = 0; i < cornerBasins.Length; i++)
         {
-            // Start cleanly inside the upper cavity (just below the 1.064m stone rim) so zero fire clips the stone sides.
+            var rimCenter = cornerBasins[i];
+            // Start cleanly inside the upper cavity (just below the 1.064m stone rim, inner lip r=0.4345m)
+            // so the 5-capsule asymmetric hearth cluster fills the stone basin with zero outer-wall clipping.
             var basePos = rimCenter + new Vector3(0f, -0.06f, 0f);
+
+            // Rotate cluster per corner basin so each hearth looks unique.
+            // Basin 0 (NW) is viewed from +X looking -X, where screen-right is -Z:
+            // angle = 0 maps local +X (right) -> world -Z, local +Z (depth) -> world -X.
+            var yaw = i * 1.5707963f;
+            var cosY = MathF.Cos(yaw);
+            var sinY = MathF.Sin(yaw);
+            Vector3 Local(float right, float up, float depth) => new(
+                -right * sinY - depth * cosY,
+                up,
+                -right * cosY + depth * sinY);
+
+            // 1. Core fuel-bed & tall twisted main tongue (slightly off-center left).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos,
-                basePos + new Vector3(0f, 0.88f, 0f),
-                baseRadius: 0.23f,
+                basePos + Local(-0.04f, 0.00f, 0.02f),
+                basePos + Local(-0.06f, 0.86f, -0.03f),
+                baseRadius: 0.24f,
                 tipRadius: 0.08f,
+                tempK: 2650f,
+                density: 1.15f,
+                emissiveBoost: 7.4f));
+
+            // 2. Dramatic leaning right-hand curling side tongue (forked notch separation from main tongue).
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.12f, 0.02f, -0.04f),
+                basePos + Local(0.32f, 0.68f, 0.04f),
+                baseRadius: 0.15f,
+                tipRadius: 0.045f,
+                tempK: 2550f,
+                density: 1.12f,
+                emissiveBoost: 7.2f));
+
+            // 3. Lower/mid fuel-bed tongue (front-left churn).
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(-0.14f, 0.00f, -0.08f),
+                basePos + Local(-0.18f, 0.50f, -0.04f),
+                baseRadius: 0.18f,
+                tipRadius: 0.065f,
                 tempK: 2600f,
                 density: 1.10f,
                 emissiveBoost: 7.2f));
+
+            // 4. Lower/mid fuel-bed tongue (rear-left flare).
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(-0.08f, -0.01f, 0.15f),
+                basePos + Local(-0.12f, 0.36f, 0.18f),
+                baseRadius: 0.17f,
+                tipRadius: 0.06f,
+                tempK: 2550f,
+                density: 1.08f,
+                emissiveBoost: 7.0f));
+
+            // 5. Lower/mid fuel-bed tongue (front-right base roll).
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.14f, -0.01f, 0.11f),
+                basePos + Local(0.20f, 0.42f, 0.08f),
+                baseRadius: 0.16f,
+                tipRadius: 0.055f,
+                tempK: 2550f,
+                density: 1.08f,
+                emissiveBoost: 7.0f));
         }
 
         foreach (var center in distantCourtyardBowls)

@@ -81,7 +81,8 @@ public sealed unsafe class FensalirSplashPass : IDisposable
 
         try
         {
-            // Thing 2.1 cathedral pass (pure vector art, no font atlas needed)
+            // Thing 2.1 cathedral pass (pure vector art, no font atlas needed; 4x atlas headroom for 4K / multi-frame-in-flight dynamic path ring)
+            const uint splashAtlasTexels = ThingOverlayPass.DefaultAtlasTotalTexels * 4u;
             cathedralThingPass = new ThingOverlayPass(
                 fensalirDevice,
                 bindless,
@@ -89,9 +90,10 @@ public sealed unsafe class FensalirSplashPass : IDisposable
                 this.height,
                 clientName: FensalirSplashScreen.ProviderId + ".cathedral",
                 fontPath: null,
+                totalTexels: splashAtlasTexels,
                 frameCount: this.frameCount);
 
-            // Thing 2.1 foreground overlay pass (reeds + HarfBuzz typography)
+            // Thing 2.1 foreground overlay pass (reeds + HarfBuzz typography; dense cubic-Bezier paths use ~19k dynamic ring texels/frame)
             foregroundThingPass = new ThingOverlayPass(
                 fensalirDevice,
                 bindless,
@@ -99,6 +101,7 @@ public sealed unsafe class FensalirSplashPass : IDisposable
                 this.height,
                 clientName: FensalirSplashScreen.ProviderId + ".foreground",
                 fontPath: fontPath,
+                totalTexels: splashAtlasTexels,
                 frameCount: this.frameCount);
             FensalirSplashScreen.ConfigureForegroundTheme(foregroundThingPass);
 

@@ -9,8 +9,12 @@ using Vortice.Mathematics;
 
 namespace Fensalir.Tests;
 
-public sealed class Cut2aVfxPrimitiveCpuTests
+[Collection("D3D12Gpu")]
+public sealed class Cut2aVfxPrimitiveTests
 {
+    private const float NearPlane = 0.25f;
+    private const float FarPlane = 100.0f;
+
     [Fact]
     [Trait("Category", "Cpu")]
     public void GpuLayouts_MatchExactStrideAndOffsets()
@@ -74,16 +78,9 @@ public sealed class Cut2aVfxPrimitiveCpuTests
             Vector3.Zero, 1.0f, color, shapeMode: VfxShapeMode.Textured, textureSrv: validSrv);
         Assert.Equal(42u, textured.TextureSrv);
     }
-}
-
-[Collection("D3D12Gpu")]
-[Trait("Category", "Gpu")]
-public sealed class Cut2aVfxPrimitiveTests
-{
-    private const float NearPlane = 0.25f;
-    private const float FarPlane = 100.0f;
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void BlendModes_PreserveHdrAlpha_AndMatchAdditiveVsAlphaMath()
     {
         const uint w = 128;
@@ -167,6 +164,7 @@ public sealed class Cut2aVfxPrimitiveTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void DepthOcclusion_NoDepthTest_AndSoftDepthFade_RespectBlockerAndSky()
     {
         const uint w = 128;
@@ -274,6 +272,7 @@ public sealed class Cut2aVfxPrimitiveTests
     }
 
     [Fact]
+    [Trait("Category", "Gpu")]
     public void AllFivePrimitiveKinds_AndEmptyOrMultiRecord_ProduceValidHdrPixels()
     {
         const uint w = 256;

@@ -38,6 +38,7 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly ID3D12PipelineState? clearIndirectionPso;
     private readonly ID3D12PipelineState? allocateBricksPso;
     private readonly ID3D12PipelineState? fillAllocatedBricksPso;
+    private readonly ID3D12PipelineState? fluidMarchPso;
     private readonly ID3D12PipelineState? marchPso;
     private readonly ID3D12PipelineState? temporalPso;
     private readonly ID3D12PipelineState? resolvePso;
@@ -93,6 +94,14 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly ID3D12Resource? zeroIndirectArgsUpload;
 
     // Lightweight screen-proportional per-pixel raymarch output + double-buffered temporal AA history & linear viewZ depth
+    private D3D12TrackedResource? fluidScatterTex;
+    private BindlessSrv fluidScatterSrv = BindlessSrv.Invalid;
+    private BindlessUav fluidScatterUav = BindlessUav.Invalid;
+
+    private D3D12TrackedResource? fluidSpanTex;
+    private BindlessSrv fluidSpanSrv = BindlessSrv.Invalid;
+    private BindlessUav fluidSpanUav = BindlessUav.Invalid;
+
     private D3D12TrackedResource? marchResultTex;
     private BindlessSrv marchResultSrv = BindlessSrv.Invalid;
     private BindlessUav marchResultUav = BindlessUav.Invalid;
@@ -177,6 +186,7 @@ public sealed unsafe class VolumetricPass : IDisposable
             clearIndirectionPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "ClearIndirection", "Fensalir.BrickClearPso");
             allocateBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "AllocateBricks", "Fensalir.BrickAllocatePso");
             fillAllocatedBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "FillAllocatedBricks", "Fensalir.BrickFillPso");
+            fluidMarchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricFluidMarch.cs.hlsl"), "main", "Fensalir.VolumetricFluidMarchPso");
             marchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricMarch.cs.hlsl"), "main", "Fensalir.VolumetricMarchPso");
             temporalPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricTemporal.cs.hlsl"), "main", "Fensalir.VolumetricTemporalPso");
             resolvePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricResolve.cs.hlsl"), "main", "Fensalir.VolumetricResolvePso");
@@ -333,6 +343,10 @@ public sealed unsafe class VolumetricPass : IDisposable
             zeroIndirectArgsUpload.Unmap(0);
 
             // Screen-proportional per-pixel raymarch output + double-buffered temporal AA history & linear viewZ depth (Common)
+            (fluidScatterTex, fluidScatterSrv, fluidScatterUav) = CreateTex2D(
+                device, Format.R16G16B16A16_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricFluidScatter");
+            (fluidSpanTex, fluidSpanSrv, fluidSpanUav) = CreateTex2D(
+                device, Format.R32_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricFluidSpan");
             (marchResultTex, marchResultSrv, marchResultUav) = CreateTex2D(
                 device, Format.R16G16B16A16_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricMarchResult");
             for (var h = 0; h < 2; h++)
@@ -540,14 +554,10 @@ public sealed unsafe class VolumetricPass : IDisposable
             ResolvedMarchSrv = marchHistorySrvs[currHistory].Index,
             ShadowDataSrv = shadowDataSrv?.Index ?? BindlessSrv.Invalid.Index,
             LightBufferSrv = lightBufferSrv?.Index ?? BindlessSrv.Invalid.Index,
-            FluidParamsSrv = hasFluid ? fluidPass!.GetParamsSrv(frameSlotIndex).Index : BindlessSrv.InvalidIndex,
-            FluidBrickMetaSrv = hasFluid ? fluidPass!.GetBrickMetaSrv(frameSlotIndex).Index : BindlessSrv.InvalidIndex,
-            FluidScalarAtlasSrv = hasFluid ? fluidPass!.ScalarAtlasSrv.Index : BindlessSrv.InvalidIndex,
-            FluidMacroMaskSrv = hasFluid ? fluidPass!.MacroMaskSrv.Index : BindlessSrv.InvalidIndex,
-            FluidIndirSrv0 = hasFluid ? fluidPass!.GetIndirSrv(0).Index : BindlessSrv.InvalidIndex,
-            FluidIndirSrv1 = hasFluid ? fluidPass!.GetIndirSrv(1).Index : BindlessSrv.InvalidIndex,
-            FluidIndirSrv2 = hasFluid ? fluidPass!.GetIndirSrv(2).Index : BindlessSrv.InvalidIndex,
-            FluidIndirSrv3 = hasFluid ? fluidPass!.GetIndirSrv(3).Index : BindlessSrv.InvalidIndex,
+            FluidScatterSrv = hasFluid ? fluidScatterSrv.Index : BindlessSrv.InvalidIndex,
+            FluidSpanSrv = hasFluid ? fluidSpanSrv.Index : BindlessSrv.InvalidIndex,
+            FluidPad0 = BindlessSrv.InvalidIndex,
+            FluidPad1 = BindlessSrv.InvalidIndex,
         };
 
         void* pMapped = null;
@@ -688,6 +698,36 @@ public sealed unsafe class VolumetricPass : IDisposable
         brickAllocCounter.Transition(commandList, ResourceStates.NonPixelShaderResource);
 
         // 4. Unified per-pixel raymarch (Full or Half resolution)
+        if (hasFluid)
+        {
+            fluidPass!.TransitionForVolumeRead(commandList);
+            fluidScatterTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+            fluidSpanTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+
+            commandList.SetPipelineState(fluidMarchPso!);
+            var rcFluid = new FluidMarchRootConstants
+            {
+                VolParamsSrv = paramsSrvIdx,
+                FrameCameraSrv = frameCameraSrv.Index,
+                FluidParamsSrv = fluidPass.GetParamsSrv(frameSlotIndex).Index,
+                FluidBrickMetaSrv = fluidPass.GetBrickMetaSrv(frameSlotIndex).Index,
+                FluidScalarAtlasSrv = fluidPass.ScalarAtlasSrv.Index,
+                FluidMacroMaskSrv = fluidPass.MacroMaskSrv.Index,
+                FluidIndirSrv0 = fluidPass.GetIndirSrv(0).Index,
+                FluidIndirSrv1 = fluidPass.GetIndirSrv(1).Index,
+                FluidIndirSrv2 = fluidPass.GetIndirSrv(2).Index,
+                FluidIndirSrv3 = fluidPass.GetIndirSrv(3).Index,
+                OutFluidScatterUav = fluidScatterUav.Index,
+                OutFluidSpanUav = fluidSpanUav.Index,
+            };
+            commandList.SetComputeRoot32BitConstants(0, 12, &rcFluid, 0);
+            commandList.Dispatch((MarchWidth + 7u) / 8u, (MarchHeight + 7u) / 8u, 1);
+
+            fluidScatterTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            fluidSpanTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            fluidPass.RestoreFromVolumeRead(commandList);
+        }
+
         shapeNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         detailNoiseTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         weatherMapTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -696,10 +736,6 @@ public sealed unsafe class VolumetricPass : IDisposable
         atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
         marchResultTex!.Transition(commandList, ResourceStates.UnorderedAccess);
         marchDepthTex[currHistory]!.Transition(commandList, ResourceStates.UnorderedAccess);
-        if (hasFluid)
-        {
-            fluidPass!.TransitionForVolumeRead(commandList);
-        }
 
         commandList.SetPipelineState(marchPso!);
         var rcMarch = new FourUints
@@ -738,7 +774,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         // Restore all cross-queue resources to Common.
         if (hasFluid)
         {
-            fluidPass!.RestoreFromVolumeRead(commandList);
+            fluidSpanTex!.Transition(commandList, ResourceStates.Common);
+            fluidScatterTex!.Transition(commandList, ResourceStates.Common);
         }
         marchHistoryTex[currHistory]!.Transition(commandList, ResourceStates.Common);
         marchDepthTex[prevHistory]!.Transition(commandList, ResourceStates.Common);
@@ -973,6 +1010,16 @@ public sealed unsafe class VolumetricPass : IDisposable
         marchResultTex?.Dispose();
         marchResultTex = null;
 
+        if (fluidSpanUav.IsValid) { bindless.Free(fluidSpanUav); fluidSpanUav = BindlessUav.Invalid; }
+        if (fluidSpanSrv.IsValid) { bindless.Free(fluidSpanSrv); fluidSpanSrv = BindlessSrv.Invalid; }
+        fluidSpanTex?.Dispose();
+        fluidSpanTex = null;
+
+        if (fluidScatterUav.IsValid) { bindless.Free(fluidScatterUav); fluidScatterUav = BindlessUav.Invalid; }
+        if (fluidScatterSrv.IsValid) { bindless.Free(fluidScatterSrv); fluidScatterSrv = BindlessSrv.Invalid; }
+        fluidScatterTex?.Dispose();
+        fluidScatterTex = null;
+
         zeroIndirectArgsUpload?.Dispose();
         if (brickIndirectArgsUav.IsValid) { bindless.Free(brickIndirectArgsUav); brickIndirectArgsUav = BindlessUav.Invalid; }
         brickIndirectArgs?.Dispose();
@@ -1038,6 +1085,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         resolvePso?.Dispose();
         temporalPso?.Dispose();
         marchPso?.Dispose();
+        fluidMarchPso?.Dispose();
         fillAllocatedBricksPso?.Dispose();
         allocateBricksPso?.Dispose();
         clearIndirectionPso?.Dispose();
@@ -1073,5 +1121,22 @@ public sealed unsafe class VolumetricPass : IDisposable
         public uint VerseIdSrv;
         public uint VerseEnvSrv;
         public uint SrcHdrSrv;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FluidMarchRootConstants
+    {
+        public uint VolParamsSrv;
+        public uint FrameCameraSrv;
+        public uint FluidParamsSrv;
+        public uint FluidBrickMetaSrv;
+        public uint FluidScalarAtlasSrv;
+        public uint FluidMacroMaskSrv;
+        public uint FluidIndirSrv0;
+        public uint FluidIndirSrv1;
+        public uint FluidIndirSrv2;
+        public uint FluidIndirSrv3;
+        public uint OutFluidScatterUav;
+        public uint OutFluidSpanUav;
     }
 }

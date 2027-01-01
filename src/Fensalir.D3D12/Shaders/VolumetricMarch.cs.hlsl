@@ -572,16 +572,21 @@ void main(uint3 dtid : SV_DispatchThreadID)
         (params.HeightFog.Density > 0.0f || params.HeightFog.FillDensity > 0.0f || params.HeightFog.PatchDensity > 0.0f);
     // Half-res mode skips brickmap here so VolumetricResolve marches fire/bricks at 1:1 full resolution.
     bool hasBricks = (params.MarchScale <= 1u) && params.BrickEnabled != 0u && params.IndirectionSrv2 != INVALID_VOL_SRV;
-    bool hasFluid = params.FluidParamsSrv != INVALID_VOL_SRV &&
-        params.FluidBrickMetaSrv != INVALID_VOL_SRV &&
-        params.FluidScalarAtlasSrv != INVALID_VOL_SRV &&
-        params.FluidMacroMaskSrv != INVALID_VOL_SRV &&
-        params.FluidIndirSrv0 != INVALID_VOL_SRV &&
-        params.FluidIndirSrv1 != INVALID_VOL_SRV &&
-        params.FluidIndirSrv2 != INVALID_VOL_SRV &&
-        params.FluidIndirSrv3 != INVALID_VOL_SRV;
 
-    if (hasFog || hasBricks || hasFluid)
+    float4 fluidSample = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float dFluidHit = 1e30f;
+    bool hasFluidSample = false;
+    if (params.FluidScatterSrv != INVALID_VOL_SRV && params.FluidSpanSrv != INVALID_VOL_SRV)
+    {
+        Texture2D<float4> fluidScatterTex = ResourceDescriptorHeap[params.FluidScatterSrv];
+        Texture2D<float> fluidSpanTex = ResourceDescriptorHeap[params.FluidSpanSrv];
+        fluidSample = fluidScatterTex.Load(int3(dtid.xy, 0));
+        dFluidHit = fluidSpanTex.Load(int3(dtid.xy, 0));
+        float dNearEndCheck = min(viewZ, params.ZFar) * invCos;
+        hasFluidSample = (dFluidHit < dNearEndCheck) && (fluidSample.a < 0.9999f || any(fluidSample.rgb > 1e-6f));
+    }
+
+    if (hasFog || hasBricks || hasFluidSample)
     {
         float dNearStart = params.ZNear * invCos;
         float dNearEnd = min(viewZ, params.ZFar) * invCos;
@@ -613,106 +618,49 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        // Intersect ray with sparse fluid AABB clamped to world domain.
-        float dFluidEnter = 0.0f;
-        float dFluidExit = 0.0f;
-        bool hitFluidAabb = false;
-        if (hasFluid)
-        {
-            StructuredBuffer<FluidParams> fpBuf = ResourceDescriptorHeap[params.FluidParamsSrv];
-            FluidParams fp = fpBuf[0];
-            if (fp.Counts0.x > 0u && fp.FluidAabbMin.w >= 0.5f)
-            {
-                float3 fWorldOrigin = fp.WorldOriginAndTime.xyz;
-                float3 fWorldMax = fWorldOrigin + float3(fp.MacroDimAndFrame.xyz) * 32.0f;
-                float3 fBoxMin = max(fp.FluidAabbMin.xyz, fWorldOrigin);
-                float3 fBoxMax = min(fp.FluidAabbMax.xyz, fWorldMax);
-                if (all(fBoxMax >= fBoxMin) && RayAabbIntersect(cam.CameraPos, rayDir, fBoxMin, fBoxMax, dFluidEnter, dFluidExit))
-                {
-                    dFluidEnter = max(dFluidEnter, dNearStart);
-                    dFluidExit = min(dFluidExit, dNearEnd);
-                    hitFluidAabb = dFluidExit > dFluidEnter + 1e-4f;
-                }
-            }
-        }
-
-        float bp[6] = { dNearStart, dNearEnd, dNearEnd, dNearEnd, dNearEnd, dNearEnd };
-        uint bpCount = 2u;
-        if (hitBrickAabb)
-        {
-            bp[bpCount++] = clamp(dBrickEnter, dNearStart, dNearEnd);
-            bp[bpCount++] = clamp(dBrickExit, dNearStart, dNearEnd);
-        }
-        if (hitFluidAabb)
-        {
-            bp[bpCount++] = clamp(dFluidEnter, dNearStart, dNearEnd);
-            bp[bpCount++] = clamp(dFluidExit, dNearStart, dNearEnd);
-        }
-
-        for (uint bi = 1u; bi < bpCount; ++bi)
-        {
-            float key = bp[bi];
-            int bj = int(bi) - 1;
-            while (bj >= 0 && bp[bj] > key)
-            {
-                bp[bj + 1] = bp[bj];
-                bj--;
-            }
-            bp[bj + 1] = key;
-        }
-
-        int fogSteps = (!hitBrickAabb && !hitFluidAabb) ? 8 : 3;
+        float dSplit = hasFluidSample ? clamp(dFluidHit, dNearStart, dNearEnd) : dNearEnd;
+        uint passCount = hasFluidSample ? 2u : 1u;
         [loop]
-        for (uint seg = 0u; seg + 1u < bpCount; ++seg)
+        for (uint passIdx = 0u; passIdx < passCount; ++passIdx)
         {
-            if (max(T_near.x, max(T_near.y, T_near.z)) <= 0.004f)
-            {
-                break;
-            }
+            float segStart = (passIdx == 0u) ? dNearStart : dSplit;
+            float segEnd = (passIdx == 0u) ? dSplit : dNearEnd;
 
-            float segStart = bp[seg];
-            float segEnd = bp[seg + 1u];
-            if (segEnd - segStart <= 1e-4f)
+            if (segEnd > segStart + 1e-4f && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
-                continue;
-            }
+                float segBrickEnter = max(dBrickEnter, segStart);
+                float segBrickExit = min(dBrickExit, segEnd);
+                bool segHasBrick = hitBrickAabb && (segBrickExit > segBrickEnter + 1e-4f);
 
-            float mid = 0.5f * (segStart + segEnd);
-            bool inBrick = hitBrickAabb && (mid >= dBrickEnter && mid <= dBrickExit);
-            bool inFluid = hitFluidAabb && (mid >= dFluidEnter && mid <= dFluidExit);
-
-            if (!inBrick && !inFluid)
-            {
-                if (hasFog)
+                if (segHasBrick)
                 {
+                    if (hasFog && segBrickEnter > segStart)
+                    {
+                        MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                            segStart, segBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    }
+
+                    MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                        segBrickEnter, segBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+
+                    if (hasFog && segEnd > segBrickExit)
+                    {
+                        MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                            segBrickExit, segEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                    }
+                }
+                else if (hasFog)
+                {
+                    int fogSteps = hitBrickAabb ? 3 : 8;
                     MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
                         segStart, segEnd, fogSteps, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                 }
             }
-            else
+
+            if (passIdx == 0u && hasFluidSample)
             {
-                uint subSteps = (inBrick && inFluid) ? clamp((uint)ceil((segEnd - segStart) / 4.0f), 1u, 16u) : 1u;
-                float subDt = (segEnd - segStart) / float(subSteps);
-                [loop]
-                for (uint s = 0u; s < subSteps; ++s)
-                {
-                    if (max(T_near.x, max(T_near.y, T_near.z)) <= 0.004f)
-                    {
-                        break;
-                    }
-                    float a = segStart + float(s) * subDt;
-                    float b = (s + 1u == subSteps) ? segEnd : (a + subDt);
-                    if (inBrick)
-                    {
-                        MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                            a, b, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                    }
-                    if (inFluid)
-                    {
-                        MarchSparseFluid(cam.CameraPos, rayDir, a, b, jitter, pixelAngle,
-                            (!inBrick && hasFog), params, L_near, T_near);
-                    }
-                }
+                L_near += T_near * max(fluidSample.rgb, 0.0f);
+                T_near *= saturate(fluidSample.a);
             }
         }
     }

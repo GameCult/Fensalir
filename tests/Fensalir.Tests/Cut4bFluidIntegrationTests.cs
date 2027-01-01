@@ -19,27 +19,19 @@ public sealed class Cut4bFluidIntegrationTests
     [Trait("Category", "Cpu")]
     public void GpuParamStructs_HaveExactSizesAlignment_AndInvalidDefaults()
     {
-        Assert.Equal(688, Marshal.SizeOf<VolumetricFrameParamsGpu>());
-        Assert.Equal(688, Unsafe.SizeOf<VolumetricFrameParamsGpu>());
+        Assert.Equal(672, Marshal.SizeOf<VolumetricFrameParamsGpu>());
+        Assert.Equal(672, Unsafe.SizeOf<VolumetricFrameParamsGpu>());
         Assert.Equal(0, Marshal.SizeOf<VolumetricFrameParamsGpu>() % 16);
-        Assert.Equal(656, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidParamsSrv)));
-        Assert.Equal(660, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidBrickMetaSrv)));
-        Assert.Equal(664, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidScalarAtlasSrv)));
-        Assert.Equal(668, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidMacroMaskSrv)));
-        Assert.Equal(672, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidIndirSrv0)));
-        Assert.Equal(676, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidIndirSrv1)));
-        Assert.Equal(680, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidIndirSrv2)));
-        Assert.Equal(684, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidIndirSrv3)));
+        Assert.Equal(656, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidScatterSrv)));
+        Assert.Equal(660, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidSpanSrv)));
+        Assert.Equal(664, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidPad0)));
+        Assert.Equal(668, (int)Marshal.OffsetOf<VolumetricFrameParamsGpu>(nameof(VolumetricFrameParamsGpu.FluidPad1)));
 
         var defaultVol = new VolumetricFrameParamsGpu();
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidParamsSrv);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidBrickMetaSrv);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidScalarAtlasSrv);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidMacroMaskSrv);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidIndirSrv0);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidIndirSrv1);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidIndirSrv2);
-        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidIndirSrv3);
+        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidScatterSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidSpanSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidPad0);
+        Assert.Equal(BindlessSrv.InvalidIndex, defaultVol.FluidPad1);
 
         Assert.Equal(112, Marshal.SizeOf<RestirDiPass.RestirParamsGpu>());
         Assert.Equal(112, Unsafe.SizeOf<RestirDiPass.RestirParamsGpu>());
@@ -52,7 +44,7 @@ public sealed class Cut4bFluidIntegrationTests
 
     [Fact]
     [Trait("Category", "Gpu")]
-    public void VolumetricPass_NullFluid_IsByteIdentical()
+    public void VolumetricPass_SparseFluid_NullByteIdentical_SmokeFire_FogAndOverlap_ZeroGbvErrors()
     {
         const uint w = 128;
         const uint h = 128;
@@ -64,23 +56,37 @@ public sealed class Cut4bFluidIntegrationTests
         using var skyPass = new SkyPass(device, bindless);
         var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.72f, -0.55f));
         using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
-        using var volumetricPass = new VolumetricPass(device, bindless, w, h, VolumetricMarchScale.Half, frameCount: frameRing.FrameCount);
-        using var emptyFluidPass = new SparseFluidPass(device, bindless, SparseFluidQualityTier.Low, frameRing.FrameCount);
+        using var volumetricPass = new VolumetricPass(device, bindless, w, h, VolumetricMarchScale.Full, frameCount: frameRing.FrameCount);
+        using var fluidPass = new SparseFluidPass(device, bindless, SparseFluidQualityTier.Low, frameRing.FrameCount);
 
         var fluidMgr = new SparseFluidBrickManager(SparseFluidQualityTier.Low);
-        var camPos = new Vector3(0f, 4f, 14f);
+        var actScratch = new SparseFluidActivityGpu[fluidMgr.Capacity];
+
+        var camPos = new Vector3(0f, 4f, 16f);
         var target = new Vector3(0f, 4f, 0f);
         var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
         var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1.0f, 0.25f, 200f);
         var viewProj = view * proj;
         Assert.True(Matrix4x4.Invert(viewProj, out var invViewProj));
+        const float pixelAngle = 0.008f;
+        const float dt = 1f / 60f;
 
-        var fog = HeightFogParamsGpu.FromValleyFog(density: 0.015f, maxDistance: 180f);
         var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
         using var rbNull = CreateReadback(device.Device, hdrBytes);
         using var rbEmptyFluid = CreateReadback(device.Device, hdrBytes);
+        using var rbSky = CreateReadback(device.Device, hdrBytes);
+        using var rbSmoke = CreateReadback(device.Device, hdrBytes);
+        using var rbFire = CreateReadback(device.Device, hdrBytes);
+        using var rbLightSmokeNoFog = CreateReadback(device.Device, hdrBytes);
+        using var rbLightSmokeWithFog = CreateReadback(device.Device, hdrBytes);
+        using var rbFrontFireOverBackSmoke = CreateReadback(device.Device, hdrBytes);
+        using var rbRearFireUnoccluded = CreateReadback(device.Device, hdrBytes);
+        using var rbFrontSmokeOverRearFire = CreateReadback(device.Device, hdrBytes);
 
-        // 1. Baseline with fluidPass: null
+        // ====================================================================
+        // Scenario 1: Null / 0-brick fluid pass is byte-identical
+        // ====================================================================
+        var valleyFog = HeightFogParamsGpu.FromValleyFog(density: 0.015f, maxDistance: 180f);
         volumetricPass.ResetHistory();
         {
             var slot = frameRing.BeginFrame();
@@ -97,7 +103,7 @@ public sealed class Cut4bFluidIntegrationTests
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
                 cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
-                fog, CloudParamsGpu.None, [],
+                valleyFog, CloudParamsGpu.None, [],
                 sunDir, sunIntensity: 18f, frameIndex: 0u, timeSeconds: 0.25f, cameraPos: camPos,
                 fluidPass: null);
             volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
@@ -108,21 +114,19 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // 2. Empty fluid pass (ActiveBrickCount == 0)
         volumetricPass.ResetHistory();
         {
             var slot = frameRing.BeginFrame();
-            fluidMgr.StepLifecycle(camPos, 0.004f, 1f / 60f, ReadOnlySpan<SparseFluidInjectorGpu>.Empty, ReadOnlySpan<SparseFluidActivityGpu>.Empty);
+            fluidMgr.StepLifecycle(camPos, pixelAngle, dt, ReadOnlySpan<SparseFluidInjectorGpu>.Empty, ReadOnlySpan<SparseFluidActivityGpu>.Empty);
             Assert.Equal(0, fluidMgr.ActiveBrickCount);
 
-            var fp = SparseFluidParamsGpu.Default(1f / 60f, 1f / 60f);
+            var fp = SparseFluidParamsGpu.Default(dt, dt);
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
 
-            emptyFluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, ReadOnlySpan<SparseFluidInjectorGpu>.Empty);
-            Assert.Equal(0u, emptyFluidPass.ActiveBrickCount);
+            fluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, ReadOnlySpan<SparseFluidInjectorGpu>.Empty);
+            Assert.Equal(0u, fluidPass.ActiveBrickCount);
 
-            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
@@ -132,9 +136,9 @@ public sealed class Cut4bFluidIntegrationTests
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
                 cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
-                fog, CloudParamsGpu.None, [],
+                valleyFog, CloudParamsGpu.None, [],
                 sunDir, sunIntensity: 18f, frameIndex: 0u, timeSeconds: 0.25f, cameraPos: camPos,
-                fluidPass: emptyFluidPass);
+                fluidPass: fluidPass);
             volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             CopyTex2D(cmd, pbrPass.HdrColor, rbEmptyFluid, hdrFootprint);
@@ -143,56 +147,15 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        device.WaitForIdle();
-        AssertNoDebugErrors(device);
-
-        var bytesNull = ReadRawBytes(rbNull, hdrBytes);
-        var bytesEmpty = ReadRawBytes(rbEmptyFluid, hdrBytes);
-        Assert.Equal(bytesNull, bytesEmpty);
-    }
-
-    [Fact]
-    [Trait("Category", "Gpu")]
-    public void VolumetricPass_RendersSparseFluidSmokeAndFire()
-    {
-        const uint w = 128;
-        const uint h = 128;
-
-        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
-        using var bindless = new BindlessHeap(device.Device);
-        using var frameRing = new FrameRing(device.Device);
-        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
-        using var skyPass = new SkyPass(device, bindless);
-        var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.72f, -0.55f));
-        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
-        using var volumetricPass = new VolumetricPass(device, bindless, w, h, VolumetricMarchScale.Half, frameCount: frameRing.FrameCount);
-        using var fluidPass = new SparseFluidPass(device, bindless, SparseFluidQualityTier.Low, frameRing.FrameCount);
-
-        var fluidMgr = new SparseFluidBrickManager(SparseFluidQualityTier.Low);
-        var actScratch = new SparseFluidActivityGpu[fluidMgr.Capacity];
-
-        var camPos = new Vector3(0f, 4f, 14f);
-        var target = new Vector3(0f, 4f, 0f);
-        var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
-        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1.0f, 0.25f, 200f);
-        var viewProj = view * proj;
-        Assert.True(Matrix4x4.Invert(viewProj, out var invViewProj));
-        const float pixelAngle = 0.008f;
-        const float dt = 1f / 60f;
-
-        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
-        using var rbSky = CreateReadback(device.Device, hdrBytes);
-        using var rbSmoke = CreateReadback(device.Device, hdrBytes);
-        using var rbFire = CreateReadback(device.Device, hdrBytes);
-
-        // 1. Baseline clear sky with fluidPass: null
+        // ====================================================================
+        // Scenario 2: Dense cold smoke attenuation + hot fireball orange HDR
+        // ====================================================================
         volumetricPass.ResetHistory();
         {
             var slot = frameRing.BeginFrame();
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
 
-            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
@@ -213,7 +176,6 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // 2. Dense cold smoke plume centered at (0, 4, 2) -> attenuates background sky
         var smokeInj = new[]
         {
             SparseFluidInjectorGpu.Create(
@@ -233,6 +195,7 @@ public sealed class Cut4bFluidIntegrationTests
                 priority: 180),
         };
 
+        fluidMgr.Reset();
         volumetricPass.ResetHistory();
         for (var f = 0; f < 6; f++)
         {
@@ -246,7 +209,6 @@ public sealed class Cut4bFluidIntegrationTests
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
 
             fluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, smokeInj);
-
             if (f == 5)
             {
                 pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
@@ -271,9 +233,6 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // 3. Hot fireball centered at (0, 4, 2) -> warm orange HDR emission (R > B, above clear sky)
-        fluidMgr.Reset();
-        volumetricPass.ResetHistory();
         var fireInj = new[]
         {
             SparseFluidInjectorGpu.Create(
@@ -293,6 +252,8 @@ public sealed class Cut4bFluidIntegrationTests
                 priority: 220),
         };
 
+        fluidMgr.Reset();
+        volumetricPass.ResetHistory();
         for (var f = 0; f < 6; f++)
         {
             var slot = frameRing.BeginFrame();
@@ -305,7 +266,6 @@ public sealed class Cut4bFluidIntegrationTests
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
 
             fluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, fireInj);
-
             if (f == 5)
             {
                 pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
@@ -330,118 +290,33 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        device.WaitForIdle();
-        AssertNoDebugErrors(device);
-
-        var skyPx = ReadRgba16fAssertFinite(rbSky, hdrFootprint, w, h);
-        var smokePx = ReadRgba16fAssertFinite(rbSmoke, hdrFootprint, w, h);
-        var firePx = ReadRgba16fAssertFinite(rbFire, hdrFootprint, w, h);
-
-        var skyCenter = AverageRegion(skyPx, w, 56, 56, 72, 72);
-        var smokeCenter = AverageRegion(smokePx, w, 56, 56, 72, 72);
-        var fireCenter = AverageRegion(firePx, w, 56, 56, 72, 72);
-
-        var skyLuma = Luma(skyCenter);
-        var smokeLuma = Luma(smokeCenter);
-        Assert.True(skyLuma > 0.1f, $"Expected bright baseline sky luma > 0.1, got {skyLuma:F4}");
-        Assert.True(
-            smokeLuma < skyLuma * 0.70f,
-            $"Expected dense cold smoke to attenuate sky (T < 0.70), got smokeLuma={smokeLuma:F4} vs skyLuma={skyLuma:F4}");
-
-        Assert.True(
-            fireCenter.X > fireCenter.Z && fireCenter.X > skyCenter.X + 0.50f,
-            $"Expected hot fireball warm orange HDR radiance (R > B, R > skyR + 0.5), got fire=({fireCenter.X:F3},{fireCenter.Y:F3},{fireCenter.Z:F3}) vs sky=({skyCenter.X:F3},{skyCenter.Y:F3},{skyCenter.Z:F3})");
-    }
-
-    [Fact]
-    [Trait("Category", "Gpu")]
-    public void VolumetricPass_InterleavesFogAcrossFluidSpan_AndOrdersOverlappingBrickmapWithFluid()
-    {
-        const uint w = 128;
-        const uint h = 128;
-
-        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
-        using var bindless = new BindlessHeap(device.Device);
-        using var frameRing = new FrameRing(device.Device);
-        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
-        var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.72f, -0.55f));
-        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
-        using var volumetricPass = new VolumetricPass(device, bindless, w, h, VolumetricMarchScale.Full, frameCount: frameRing.FrameCount);
-        using var fluidPass = new SparseFluidPass(device, bindless, SparseFluidQualityTier.Low, frameRing.FrameCount);
-
-        var fluidMgr = new SparseFluidBrickManager(SparseFluidQualityTier.Low);
-        var actScratch = new SparseFluidActivityGpu[fluidMgr.Capacity];
-
-        var camPos = new Vector3(0f, 4f, 16f);
-        var target = new Vector3(0f, 4f, 0f);
-        var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
-        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1.0f, 0.25f, 200f);
-        var viewProj = view * proj;
-        const float pixelAngle = 0.008f;
-        const float dt = 1f / 60f;
-
-        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
-        using var rbFogOnly = CreateReadback(device.Device, hdrBytes);
-        using var rbFogWithFluidAabb = CreateReadback(device.Device, hdrBytes);
-        using var rbFrontFireOverBackSmoke = CreateReadback(device.Device, hdrBytes);
-        using var rbRearFireUnoccluded = CreateReadback(device.Device, hdrBytes);
-        using var rbFrontSmokeOverRearFire = CreateReadback(device.Device, hdrBytes);
-
-        // 1. Height fog across a large fluid AABB whose center ray passes through empty space (no fog tunnel).
-        var fog = HeightFogParamsGpu.FromValleyFog(density: 0.14f, baseY: 0f, heightFalloff: 0.08f, maxDistance: 120f);
-        volumetricPass.ResetHistory();
-        {
-            var slot = frameRing.BeginFrame();
-            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
-            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-
-            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
-            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
-            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
-            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
-            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
-
-            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
-            volumetricPass.RecordAsyncCompute(
-                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
-                fog, CloudParamsGpu.None, [],
-                sunDir, sunIntensity: 18f, frameIndex: 0u, timeSeconds: 0.1f, cameraPos: camPos,
-                fluidPass: null);
-            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
-
-            CopyTex2D(cmd, pbrPass.HdrColor, rbFogOnly, hdrFootprint);
-            cmd.Close();
-            device.DirectQueue.ExecuteCommandList(cmd);
-            frameRing.EndFrame(device.DirectQueue);
-        }
-
-        // Two off-axis smoke bricks span fluid AABB [-8..8] in X and [-6..8] in Z while leaving center ray clear.
-        var offAxisInj = new[]
+        // ====================================================================
+        // Scenario 3: Fog across active fluid span + overlapping brickmap ordering
+        // ====================================================================
+        var lightSmokeInj = new[]
         {
             SparseFluidInjectorGpu.Create(
-                SparseFluidInjectorMode.Sphere, new Vector3(-6.5f, 4f, -4f), new Vector3(-6.5f, 4f, -4f),
-                radius: 0.8f, velDir: Vector3.UnitY, speed: 0.5f, soot: 2.0f, dust: 0f, temp: 0f, fuel: 0f,
-                dustTint: Vector3.One, minLod: 0, maxLod: 0, priority: 180),
-            SparseFluidInjectorGpu.Create(
-                SparseFluidInjectorMode.Sphere, new Vector3(6.5f, 4f, 6f), new Vector3(6.5f, 4f, 6f),
-                radius: 0.8f, velDir: Vector3.UnitY, speed: 0.5f, soot: 2.0f, dust: 0f, temp: 0f, fuel: 0f,
-                dustTint: Vector3.One, minLod: 0, maxLod: 0, priority: 180),
+                SparseFluidInjectorMode.Sphere, new Vector3(0f, 4f, 2f), new Vector3(0f, 4f, 2f),
+                radius: 2.0f, velDir: Vector3.UnitY, speed: 1.0f, soot: 0.45f, dust: 0.35f, temp: 0f, fuel: 0f,
+                dustTint: new Vector3(0.55f, 0.52f, 0.48f), minLod: 0, maxLod: 0, priority: 180),
         };
+        var denseFog = HeightFogParamsGpu.FromValleyFog(density: 0.14f, baseY: 0f, heightFalloff: 0.08f, maxDistance: 120f);
 
+        fluidMgr.Reset();
         volumetricPass.ResetHistory();
-        for (var f = 0; f < 3; f++)
+        for (var f = 0; f < 4; f++)
         {
             var slot = frameRing.BeginFrame();
             var hasAct = fluidPass.TryConsumeActivity(slot.Index, actScratch, out var actCnt);
             var activeAct = hasAct ? actScratch.AsSpan(0, actCnt) : ReadOnlySpan<SparseFluidActivityGpu>.Empty;
-            fluidMgr.StepLifecycle(camPos, pixelAngle, dt, offAxisInj, activeAct);
+            fluidMgr.StepLifecycle(camPos, pixelAngle, dt, lightSmokeInj, activeAct);
 
             var fp = SparseFluidParamsGpu.Default(dt, (f + 1) * dt);
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
 
-            fluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, offAxisInj);
-            if (f == 2)
+            fluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, lightSmokeInj);
+            if (f == 3)
             {
                 pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
                 pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
@@ -451,12 +326,11 @@ public sealed class Cut4bFluidIntegrationTests
                 pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
                 volumetricPass.RecordAsyncCompute(
                     cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
-                    fog, CloudParamsGpu.None, [],
+                    HeightFogParamsGpu.None, CloudParamsGpu.None, [],
                     sunDir, sunIntensity: 18f, frameIndex: 0u, timeSeconds: 0.1f, cameraPos: camPos,
                     fluidPass: fluidPass);
                 volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
-
-                CopyTex2D(cmd, pbrPass.HdrColor, rbFogWithFluidAabb, hdrFootprint);
+                CopyTex2D(cmd, pbrPass.HdrColor, rbLightSmokeNoFog, hdrFootprint);
             }
 
             cmd.Close();
@@ -464,8 +338,37 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // 2. Overlapping brickmap + fluid ordering:
-        //    (a) Foreground analytic fireball at z=+6 in front of dense fluid smoke at z=-2 stays bright.
+        volumetricPass.ResetHistory();
+        {
+            var slot = frameRing.BeginFrame();
+            var hasAct = fluidPass.TryConsumeActivity(slot.Index, actScratch, out var actCnt);
+            var activeAct = hasAct ? actScratch.AsSpan(0, actCnt) : ReadOnlySpan<SparseFluidActivityGpu>.Empty;
+            fluidMgr.StepLifecycle(camPos, pixelAngle, dt, lightSmokeInj, activeAct);
+
+            var fp = SparseFluidParamsGpu.Default(dt, 5f * dt);
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            fluidPass.RecordStep(cmd, slot.Index, fluidMgr, in fp, lightSmokeInj);
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            volumetricPass.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                denseFog, CloudParamsGpu.None, [],
+                sunDir, sunIntensity: 18f, frameIndex: 0u, timeSeconds: 0.1f, cameraPos: camPos,
+                fluidPass: fluidPass);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+            CopyTex2D(cmd, pbrPass.HdrColor, rbLightSmokeWithFog, hdrFootprint);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
         var overlapBrickCfg = new VolumetricBrickmapConfig(new Vector3(-16f, -2f, -16f), 1.0f);
         var frontAnalyticFire = new[]
         {
@@ -517,7 +420,6 @@ public sealed class Cut4bFluidIntegrationTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        //    (b) Rear analytic fireball at z=-2 (unoccluded baseline vs occluded by front dense fluid smoke at z=+6).
         var rearAnalyticFire = new[]
         {
             VolumetricEmitterGpu.CreateFireball(new Vector3(0f, 4f, -2f), radius: 1.6f, tempK: 2800f, density: 2.2f, emissiveBoost: 8.0f),
@@ -596,18 +498,39 @@ public sealed class Cut4bFluidIntegrationTests
         device.WaitForIdle();
         AssertNoDebugErrors(device);
 
-        var fogOnlyPx = ReadRgba16fAssertFinite(rbFogOnly, hdrFootprint, w, h);
-        var fogFluidPx = ReadRgba16fAssertFinite(rbFogWithFluidAabb, hdrFootprint, w, h);
+        // Scenario 1 assertions
+        Assert.Equal(ReadRawBytes(rbNull, hdrBytes), ReadRawBytes(rbEmptyFluid, hdrBytes));
+
+        // Scenario 2 assertions
+        var skyPx = ReadRgba16fAssertFinite(rbSky, hdrFootprint, w, h);
+        var smokePx = ReadRgba16fAssertFinite(rbSmoke, hdrFootprint, w, h);
+        var firePx = ReadRgba16fAssertFinite(rbFire, hdrFootprint, w, h);
+        var skyCenter = AverageRegion(skyPx, w, 56, 56, 72, 72);
+        var smokeCenter = AverageRegion(smokePx, w, 56, 56, 72, 72);
+        var fireCenter = AverageRegion(firePx, w, 56, 56, 72, 72);
+
+        var skyLuma = Luma(skyCenter);
+        var smokeLuma = Luma(smokeCenter);
+        Assert.True(skyLuma > 0.1f, $"Expected bright baseline sky luma > 0.1, got {skyLuma:F4}");
+        Assert.True(
+            smokeLuma < skyLuma * 0.70f,
+            $"Expected dense cold smoke to attenuate sky (T < 0.70), got smokeLuma={smokeLuma:F4} vs skyLuma={skyLuma:F4}");
+        Assert.True(
+            fireCenter.X > fireCenter.Z && fireCenter.X > skyCenter.X + 0.50f,
+            $"Expected hot fireball warm orange HDR radiance (R > B, R > skyR + 0.5), got fire=({fireCenter.X:F3},{fireCenter.Y:F3},{fireCenter.Z:F3}) vs sky=({skyCenter.X:F3},{skyCenter.Y:F3},{skyCenter.Z:F3})");
+
+        // Scenario 3 assertions
+        var lightSmokeNoFogPx = ReadRgba16fAssertFinite(rbLightSmokeNoFog, hdrFootprint, w, h);
+        var lightSmokeWithFogPx = ReadRgba16fAssertFinite(rbLightSmokeWithFog, hdrFootprint, w, h);
         var frontFirePx = ReadRgba16fAssertFinite(rbFrontFireOverBackSmoke, hdrFootprint, w, h);
         var rearFireUnoccPx = ReadRgba16fAssertFinite(rbRearFireUnoccluded, hdrFootprint, w, h);
         var frontSmokeRearFirePx = ReadRgba16fAssertFinite(rbFrontSmokeOverRearFire, hdrFootprint, w, h);
 
-        var fogOnlyLuma = Luma(AverageRegion(fogOnlyPx, w, 56, 56, 72, 72));
-        var fogFluidLuma = Luma(AverageRegion(fogFluidPx, w, 56, 56, 72, 72));
-        Assert.True(fogOnlyLuma > 0.02f, $"Expected non-trivial valley fog baseline, got {fogOnlyLuma:F4}");
+        var smokeNoFogLuma = Luma(AverageRegion(lightSmokeNoFogPx, w, 56, 56, 72, 72));
+        var smokeWithFogLuma = Luma(AverageRegion(lightSmokeWithFogPx, w, 56, 56, 72, 72));
         Assert.True(
-            fogFluidLuma >= fogOnlyLuma * 0.70f,
-            $"Expected height fog to accumulate across fluid span (no fog tunnel), got fogFluid={fogFluidLuma:F4} vs fogOnly={fogOnlyLuma:F4}");
+            smokeWithFogLuma > smokeNoFogLuma + 0.02f,
+            $"Expected height fog across fluid span to add radiance, got withFog={smokeWithFogLuma:F4} vs noFog={smokeNoFogLuma:F4}");
 
         var frontFireCenter = AverageRegion(frontFirePx, w, 58, 58, 70, 70);
         Assert.True(

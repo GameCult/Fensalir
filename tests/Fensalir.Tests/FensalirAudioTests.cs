@@ -311,12 +311,11 @@ public sealed class FensalirAudioTests
     }
 
     [Fact]
-    public unsafe void WasapiFormatAndNonWindowsGuardBehaveSafely()
+    public void WasapiFormatAndNonWindowsGuardBehaveSafely()
     {
         // Verify WAVE_FORMAT_EXTENSIBLE inspects SubFormat GUID rather than assuming 32-bit == Float32.
-        var buffer = stackalloc byte[40];
-        var span = new Span<byte>(buffer, 40);
-        span.Clear();
+        var bytes = new byte[40];
+        var span = bytes.AsSpan();
         BinaryPrimitives.WriteInt16LittleEndian(span.Slice(0, 2), -2); // WAVE_FORMAT_EXTENSIBLE
         BinaryPrimitives.WriteInt16LittleEndian(span.Slice(2, 2), 2);
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(4, 4), 48_000);
@@ -324,13 +323,23 @@ public sealed class FensalirAudioTests
         BinaryPrimitives.WriteInt16LittleEndian(span.Slice(14, 2), 32);
         BinaryPrimitives.WriteInt16LittleEndian(span.Slice(16, 2), 22);
 
-        new Guid("00000001-0000-0010-8000-00aa00389b71").TryWriteBytes(span.Slice(24, 16));
-        var pcm32Format = WasapiAudioOutput.WasapiFormat.FromPointer((IntPtr)buffer);
-        Assert.Equal(WasapiAudioOutput.WasapiSampleKind.Pcm32, pcm32Format.SampleKind);
+        var ptr = Marshal.AllocHGlobal(40);
+        try
+        {
+            new Guid("00000001-0000-0010-8000-00aa00389b71").TryWriteBytes(span.Slice(24, 16));
+            Marshal.Copy(bytes, 0, ptr, 40);
+            var pcm32Format = WasapiAudioOutput.WasapiFormat.FromPointer(ptr);
+            Assert.Equal(WasapiAudioOutput.WasapiSampleKind.Pcm32, pcm32Format.SampleKind);
 
-        new Guid("00000003-0000-0010-8000-00aa00389b71").TryWriteBytes(span.Slice(24, 16));
-        var float32Format = WasapiAudioOutput.WasapiFormat.FromPointer((IntPtr)buffer);
-        Assert.Equal(WasapiAudioOutput.WasapiSampleKind.Float32, float32Format.SampleKind);
+            new Guid("00000003-0000-0010-8000-00aa00389b71").TryWriteBytes(span.Slice(24, 16));
+            Marshal.Copy(bytes, 0, ptr, 40);
+            var float32Format = WasapiAudioOutput.WasapiFormat.FromPointer(ptr);
+            Assert.Equal(WasapiAudioOutput.WasapiSampleKind.Float32, float32Format.SampleKind);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
 
         if (!OperatingSystem.IsWindows())
         {

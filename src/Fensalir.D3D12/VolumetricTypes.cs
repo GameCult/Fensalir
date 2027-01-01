@@ -146,8 +146,9 @@ public struct HeightFogParamsGpu
     /// </summary>
     /// <remarks>
     /// When <see cref="HeightFogFlags.FlowDisplaceY"/> is set in <paramref name="flags"/>,
-    /// <paramref name="noiseScale"/> is interpreted as the world-space noise wavelength in meters
-    /// (Aetheria default <c>414.2167f</c>) rather than an inverse frequency multiplier.
+    /// both <paramref name="noiseScale"/> (Aetheria default <c>414.2167f</c>) and
+    /// <paramref name="flowScale"/> (Aetheria default <c>200.0f</c>) are interpreted as world-space
+    /// wavelengths in meters rather than inverse frequency multipliers.
     /// Optional bindless SRV indices default to <see cref="BindlessSrv.InvalidIndex"/> when omitted or null
     /// so unbound descriptors never alias slot 0.
     /// </remarks>
@@ -176,7 +177,7 @@ public struct HeightFogParamsGpu
         float noiseTime = 0f,
         float flowCycle = 8f,
         float flowPeriod = 16f,
-        float flowScale = 0.04f,
+        float flowScale = 200.0f,
         float flowAmplitude = 0.4f,
         float flowScroll = 0.1f,
         Vector4? gridTransform = null,

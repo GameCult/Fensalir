@@ -735,7 +735,7 @@ void EvalHeightFogMedium(
         }
 
         float evalY = worldPos.y;
-        if (useFlowDisp)
+        if (useFlowDisp && abs(fog.NoiseAmplitude) > 0.0f && fog.PatchDensity > 0.0f && patchMask > 1e-6f)
         {
             float dist = worldPos.y - floorH;
             if (fog.SafetyDistance <= 0.0f || dist < fog.SafetyDistance)
@@ -780,7 +780,7 @@ void EvalHeightFogMedium(
     sigmaS = tint * scatter;
     sigmaT = float3(extinct, extinct, extinct);
 
-    float sunScale = isNebulaEmissive ? fog.NebulaSunScatterScale : 1.0f;
+    float sunScale = isNebulaEmissive ? max(fog.NebulaSunScatterScale, 0.0f) : 1.0f;
     float3 ambient = (isNebulaEmissive ? float3(1.0f, 1.0f, 1.0f) : float3(0.08f, 0.10f, 0.14f)) * max(fog.Luminance, 0.0f);
     inScatter = sigmaS * (sunColor * sunIntensity * sunVisibility * phase * 0.25f * sunScale + ambient);
 }

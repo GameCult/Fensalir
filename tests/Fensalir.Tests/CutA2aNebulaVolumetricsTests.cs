@@ -58,6 +58,7 @@ public sealed class CutA2aNebulaVolumetricsTests
             safetyDistance: 10f);
         Assert.Equal((uint)(HeightFogFlags.NebulaEmissive | HeightFogFlags.FlowDisplaceY), nebula.Flags);
         Assert.Equal(414.2167f, nebula.NoiseScale);
+        Assert.Equal(200.0f, nebula.FlowScale);
         Assert.Equal(0f, nebula.FlowScrollY);
         Assert.Equal(0.0025f, nebula.NoiseSpeed);
         Assert.Equal(0f, nebula.NebulaSunScatterScale);

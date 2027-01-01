@@ -11,9 +11,31 @@ struct ResolveRootConstants
     uint FrameCameraSrv;
     uint HdrUav;
     uint DepthSrv;
+    uint VerseIdSrv;
+    uint VerseEnvSrv;
 };
 
 ConstantBuffer<ResolveRootConstants> gRoot : register(b0);
+
+struct VerseEnvironmentGpu
+{
+    float3 SkyTint;
+    float SunIntensityScale;
+    float3 SkyOverrideColor;
+    float SkyOverrideBlend;
+    float3 SkyZenithColor;
+    float SkyExposureScale;
+    float3 FogTint;
+    float FogDensityScale;
+    float3 FogEmissionColor;
+    float FogEmissionBoost;
+    uint SkyViewSrv;
+    uint TransmittanceSrv;
+    uint Pad0;
+    uint Pad1;
+    float3 IblTint;
+    float Pad2;
+};
 
 struct PbrFrameCameraGpu
 {
@@ -48,18 +70,22 @@ void main(uint3 dtid : SV_DispatchThreadID)
     Texture2D<float4> marchTex = ResourceDescriptorHeap[params.MarchResultSrv];
     RWTexture2D<float4> hdrTex = ResourceDescriptorHeap[gRoot.HdrUav];
 
-    float4 m;
-    if (params.MarchScale <= 1u)
+    bool hasVerse = (gRoot.VerseIdSrv != INVALID_VOL_SRV);
+    bool hasVerseEnv = (hasVerse && gRoot.VerseEnvSrv != INVALID_VOL_SRV);
+    uint vid = 0u;
+    if (hasVerse)
     {
-        m = marchTex.Load(int3(dtid.xy, 0));
+        Texture2D<uint2> verseTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
+        vid = verseTex.Load(int3(dtid.xy, 0)).x;
     }
-    else
+
+    bool isSky = false;
+    float viewZ = 50000.0f;
+    if (params.MarchScale > 1u || hasVerseEnv)
     {
         StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
         PbrFrameCameraGpu cam = camBuf[0];
-
         Texture2D<float> depthTex = ResourceDescriptorHeap[gRoot.DepthSrv];
-        Texture2D<float> marchDepthTex = ResourceDescriptorHeap[params.MarchDepthSrv];
 
         float rawDepth = depthTex.Load(int3(dtid.xy, 0));
         float2 uv = (float2(dtid.xy) + 0.5f) / float2(max(params.ViewportWidth, 1u), max(params.ViewportHeight, 1u));
@@ -69,15 +95,28 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 cFarH = mul(float4(0.0f, 0.0f, 0.0f, 1.0f), cam.InvViewProjUnjittered);
         float3 camFwd = normalize((cFarH.xyz / max(cFarH.w, 1e-6f)) - (cNearH.xyz / max(cNearH.w, 1e-6f)));
 
-        bool isSky = rawDepth <= 0.0f;
-        float viewZ = isSky ? 50000.0f : max(ReconstructViewZ(ndc, rawDepth, cam, camFwd), params.ZNear);
+        isSky = rawDepth <= 0.0f;
+        viewZ = isSky ? 50000.0f : max(ReconstructViewZ(ndc, rawDepth, cam, camFwd), params.ZNear);
+    }
+
+    float4 m;
+    if (params.MarchScale <= 1u)
+    {
+        m = marchTex.Load(int3(dtid.xy, 0));
+    }
+    else
+    {
+        Texture2D<float> depthTex = ResourceDescriptorHeap[gRoot.DepthSrv];
+        Texture2D<float> marchDepthTex = ResourceDescriptorHeap[params.MarchDepthSrv];
 
         float2 halfCoord = (float2(dtid.xy) + 0.5f) / float(params.MarchScale) - 0.5f;
         int2 baseCoord = int2(round(halfCoord));
         int2 maxHalf = int2(max(params.MarchWidth, 1u) - 1u, max(params.MarchHeight, 1u) - 1u);
+        uint2 maxFullPx = uint2(max(params.ViewportWidth, 1u) - 1u, max(params.ViewportHeight, 1u) - 1u);
 
         float4 accum = 0.0f;
         float totalW = 0.0f;
+        float matchedVerseW = 0.0f;
         float depthSigma = max(viewZ * 0.04f, 0.35f);
 
         [unroll]
@@ -94,18 +133,70 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float wSpatial = exp(-dot(dPos, dPos) * 1.1f);
                 float wDepth = exp(-abs(viewZ - halfZ) / depthSigma);
                 float wSky = (isSky == halfIsSky) ? 1.0f : 0.001f;
-                float w = max(wSpatial * wDepth * wSky, 1e-6f);
+
+                float wVerse = 1.0f;
+                if (hasVerse)
+                {
+                    Texture2D<uint2> verseTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
+                    uint2 basePx = uint2(tap) * params.MarchScale;
+                    uint2 p00 = min(basePx + uint2(0u, 0u), maxFullPx);
+                    uint2 p10 = min(basePx + uint2(1u, 0u), maxFullPx);
+                    uint2 p01 = min(basePx + uint2(0u, 1u), maxFullPx);
+                    uint2 p11 = min(basePx + uint2(1u, 1u), maxFullPx);
+
+                    float d00 = depthTex.Load(int3(p00, 0));
+                    float d10 = depthTex.Load(int3(p10, 0));
+                    float d01 = depthTex.Load(int3(p01, 0));
+                    float d11 = depthTex.Load(int3(p11, 0));
+                    uint2 tapFullPx = p00;
+                    float maxTapD = d00;
+                    if (d10 > maxTapD) { maxTapD = d10; tapFullPx = p10; }
+                    if (d01 > maxTapD) { maxTapD = d01; tapFullPx = p01; }
+                    if (d11 > maxTapD) { maxTapD = d11; tapFullPx = p11; }
+
+                    uint halfVid = verseTex.Load(int3(tapFullPx, 0)).x;
+                    if (halfVid == vid)
+                    {
+                        matchedVerseW += wSpatial * wDepth * wSky;
+                    }
+                    else
+                    {
+                        wVerse = 0.001f;
+                    }
+                }
+
+                float w = max(wSpatial * wDepth * wSky * wVerse, 1e-6f);
 
                 accum += marchTex.Load(int3(tap, 0)) * w;
                 totalW += w;
             }
         }
 
-        m = totalW > 0.0f ? (accum / totalW) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+        if (hasVerse && matchedVerseW <= 0.0f && isSky)
+        {
+            m = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        else
+        {
+            m = totalW > 0.0f ? (accum / totalW) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
     }
 
     float3 L_eff = max(m.rgb, 0.0f);
     float T_eff = saturate(m.a);
+
+    if (hasVerseEnv)
+    {
+        StructuredBuffer<VerseEnvironmentGpu> envs = ResourceDescriptorHeap[gRoot.VerseEnvSrv];
+        VerseEnvironmentGpu env = envs[min(vid, 31u)];
+        L_eff *= env.FogTint;
+        T_eff = pow(max(T_eff, 1e-4f), max(env.FogDensityScale, 0.0f));
+        if (env.FogEmissionBoost > 0.0f)
+        {
+            float distFactor = 1.0f - exp(-max(viewZ, 0.0f) * env.FogEmissionBoost);
+            L_eff += env.FogEmissionColor * distFactor;
+        }
+    }
 
     float4 hdr = hdrTex[dtid.xy];
     hdr.rgb = hdr.rgb * T_eff + L_eff;

@@ -24,6 +24,10 @@ public sealed unsafe class TaaPass : IDisposable
     private readonly BindlessSrv[] historySrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
     private readonly BindlessUav[] historyUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
 
+    private readonly D3D12TrackedResource?[] verseIdHistory = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] verseIdHistorySrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] verseIdHistoryUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
     private D3D12TrackedResource? rcasOutput;
     private BindlessSrv rcasOutputSrv = BindlessSrv.Invalid;
     private BindlessUav rcasOutputUav = BindlessUav.Invalid;
@@ -101,6 +105,8 @@ public sealed unsafe class TaaPass : IDisposable
 
             (historyTargets[0], historySrvs[0], historyUavs[0]) = CreateHdrTarget(device, Width, Height, "Fensalir.TaaHistory[0]");
             (historyTargets[1], historySrvs[1], historyUavs[1]) = CreateHdrTarget(device, Width, Height, "Fensalir.TaaHistory[1]");
+            (verseIdHistory[0], verseIdHistorySrvs[0], verseIdHistoryUavs[0]) = CreateTexture2DTarget(device, Format.R8_UInt, Width, Height, "Fensalir.TaaVerseHistory[0]");
+            (verseIdHistory[1], verseIdHistorySrvs[1], verseIdHistoryUavs[1]) = CreateTexture2DTarget(device, Format.R8_UInt, Width, Height, "Fensalir.TaaVerseHistory[1]");
             (rcasOutput, rcasOutputSrv, rcasOutputUav) = CreateHdrTarget(device, Width, Height, "Fensalir.TaaRcasOutput");
         }
         catch
@@ -138,7 +144,8 @@ public sealed unsafe class TaaPass : IDisposable
         uint frameIndex,
         float alpha = 0.10f,
         float varianceGamma = 1.15f,
-        float rcasSharpness = 0.30f)
+        float rcasSharpness = 0.30f,
+        BindlessSrv? verseIdSrv = null)
     {
         var prevIndex = activeHistoryIndex;
         var nextIndex = 1 - prevIndex;
@@ -152,6 +159,15 @@ public sealed unsafe class TaaPass : IDisposable
         var prevHistorySrv = historySrvs[prevIndex];
         var nextHistoryUav = historyUavs[nextIndex];
         var nextHistorySrv = historySrvs[nextIndex];
+
+        var hasVerse = verseIdSrv is { IsValid: true };
+        var prevVerse = verseIdHistory[prevIndex]!;
+        var nextVerse = verseIdHistory[nextIndex]!;
+        if (hasVerse)
+        {
+            prevVerse.Transition(commandList, ResourceStates.NonPixelShaderResource);
+            nextVerse.Transition(commandList, ResourceStates.UnorderedAccess);
+        }
 
         currentHdr.Transition(commandList, ResourceStates.NonPixelShaderResource);
         depthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -180,8 +196,11 @@ public sealed unsafe class TaaPass : IDisposable
             FrameIndex = effectiveFrameIndex,
             Alpha = alpha,
             VarianceGamma = varianceGamma,
+            CurrVerseSrv = hasVerse ? verseIdSrv!.Value.Index : uint.MaxValue,
+            PrevVerseSrv = hasVerse ? verseIdHistorySrvs[prevIndex].Index : uint.MaxValue,
+            OutVerseUav = hasVerse ? verseIdHistoryUavs[nextIndex].Index : uint.MaxValue,
         };
-        commandList.SetComputeRoot32BitConstants(0, 12, &taaRc, 0);
+        commandList.SetComputeRoot32BitConstants(0, 15, &taaRc, 0);
         commandList.Dispatch(groupsX, groupsY, 1);
 
         // RCAS sharpening: nextHistory -> rcasOutput
@@ -207,10 +226,18 @@ public sealed unsafe class TaaPass : IDisposable
         ID3D12Device device,
         uint w,
         uint h,
+        string name) =>
+        CreateTexture2DTarget(device, PbrMeshPass.HdrFormat, w, h, name);
+
+    private (D3D12TrackedResource Resource, BindlessSrv Srv, BindlessUav Uav) CreateTexture2DTarget(
+        ID3D12Device device,
+        Format format,
+        uint w,
+        uint h,
         string name)
     {
         var desc = ResourceDescription.Texture2D(
-            PbrMeshPass.HdrFormat,
+            format,
             w,
             h,
             arraySize: 1,
@@ -222,14 +249,14 @@ public sealed unsafe class TaaPass : IDisposable
         var tracked = new D3D12TrackedResource(res, ResourceStates.NonPixelShaderResource, name);
         var srv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
         {
-            Format = PbrMeshPass.HdrFormat,
+            Format = format,
             ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
             Shader4ComponentMapping = ShaderComponentMapping.Default,
             Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
         });
         var uav = bindless.AllocateUav(res, null, new UnorderedAccessViewDescription
         {
-            Format = PbrMeshPass.HdrFormat,
+            Format = format,
             ViewDimension = UnorderedAccessViewDimension.Texture2D,
             Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
         });
@@ -273,6 +300,19 @@ public sealed unsafe class TaaPass : IDisposable
 
         for (var i = 0; i < 2; i++)
         {
+            if (verseIdHistorySrvs[i].IsValid)
+            {
+                bindless.Free(verseIdHistorySrvs[i]);
+                verseIdHistorySrvs[i] = BindlessSrv.Invalid;
+            }
+            if (verseIdHistoryUavs[i].IsValid)
+            {
+                bindless.Free(verseIdHistoryUavs[i]);
+                verseIdHistoryUavs[i] = BindlessUav.Invalid;
+            }
+            verseIdHistory[i]?.Dispose();
+            verseIdHistory[i] = null;
+
             if (historySrvs[i].IsValid)
             {
                 bindless.Free(historySrvs[i]);
@@ -312,6 +352,9 @@ public sealed unsafe class TaaPass : IDisposable
         public uint FrameIndex;
         public float Alpha;
         public float VarianceGamma;
+        public uint CurrVerseSrv;
+        public uint PrevVerseSrv;
+        public uint OutVerseUav;
     }
 
     [StructLayout(LayoutKind.Sequential)]

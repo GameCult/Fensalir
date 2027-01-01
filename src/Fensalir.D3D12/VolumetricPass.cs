@@ -700,7 +700,9 @@ public sealed unsafe class VolumetricPass : IDisposable
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
         BindlessSrv frameCameraSrv,
-        PbrMeshPass pbrPass)
+        PbrMeshPass pbrPass,
+        BindlessSrv? verseIdSrv = null,
+        BindlessSrv? verseEnvSrv = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
@@ -723,14 +725,16 @@ public sealed unsafe class VolumetricPass : IDisposable
         commandList.SetComputeRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(resolvePso!);
 
-        var rc = new FourUints
+        var rc = new ResolveRootConstants
         {
-            A = paramsSrvs[frameSlotIndex].Index,
-            B = frameCameraSrv.Index,
-            C = pbrPass.HdrColorUav.Index,
-            D = pbrPass.DepthSrv.Index,
+            ParamsSrv = paramsSrvs[frameSlotIndex].Index,
+            FrameCameraSrv = frameCameraSrv.Index,
+            HdrUav = pbrPass.HdrColorUav.Index,
+            DepthSrv = pbrPass.DepthSrv.Index,
+            VerseIdSrv = verseIdSrv is { IsValid: true } vs ? vs.Index : uint.MaxValue,
+            VerseEnvSrv = verseEnvSrv is { IsValid: true } es ? es.Index : uint.MaxValue,
         };
-        commandList.SetComputeRoot32BitConstants(0, 4, &rc, 0);
+        commandList.SetComputeRoot32BitConstants(0, 6, &rc, 0);
         commandList.Dispatch((pbrPass.Width + 7u) / 8u, (pbrPass.Height + 7u) / 8u, 1);
 
         // Leave HdrColor ready for TaaPass and restore all cross-queue resources to Common.
@@ -929,5 +933,16 @@ public sealed unsafe class VolumetricPass : IDisposable
         public uint B;
         public uint C;
         public uint D;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ResolveRootConstants
+    {
+        public uint ParamsSrv;
+        public uint FrameCameraSrv;
+        public uint HdrUav;
+        public uint DepthSrv;
+        public uint VerseIdSrv;
+        public uint VerseEnvSrv;
     }
 }

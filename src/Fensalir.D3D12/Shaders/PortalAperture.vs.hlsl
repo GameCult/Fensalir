@@ -1,0 +1,53 @@
+// SM 6.6 Layer-Cutting Portal Aperture Vertex Shader
+// Pulls two-sided portal quad vertices from StructuredBuffer<PortalQuadGpu> via SV_VertexID + SV_InstanceID.
+
+struct PortalVsRootConstants
+{
+    row_major float4x4 ViewProj;
+    uint PortalBufferSrv;
+};
+
+ConstantBuffer<PortalVsRootConstants> gRoot : register(b0);
+
+struct PortalQuadGpu
+{
+    float3 Center;
+    float HalfWidth;
+    float3 Right;
+    float HalfHeight;
+    float3 Up;
+    uint TargetVerse;
+    float4 ClipPlane;
+};
+
+struct VsOut
+{
+    float4 Position : SV_Position;
+    nointerpolation uint TargetVerse : TEXCOORD0;
+    nointerpolation uint PortalSlot : TEXCOORD1;
+};
+
+static const float2 kQuadCorners[6] =
+{
+    float2(-1.0f, -1.0f),
+    float2( 1.0f, -1.0f),
+    float2( 1.0f,  1.0f),
+    float2(-1.0f, -1.0f),
+    float2( 1.0f,  1.0f),
+    float2(-1.0f,  1.0f),
+};
+
+VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+{
+    StructuredBuffer<PortalQuadGpu> portals = ResourceDescriptorHeap[gRoot.PortalBufferSrv];
+    PortalQuadGpu q = portals[instanceId];
+
+    float2 corner = kQuadCorners[vertexId];
+    float3 worldPos = q.Center + q.Right * (corner.x * q.HalfWidth) + q.Up * (corner.y * q.HalfHeight);
+
+    VsOut o;
+    o.Position = mul(float4(worldPos, 1.0f), gRoot.ViewProj);
+    o.TargetVerse = q.TargetVerse;
+    o.PortalSlot = instanceId + 1u;
+    return o;
+}

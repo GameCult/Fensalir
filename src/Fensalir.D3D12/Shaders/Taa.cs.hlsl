@@ -5,6 +5,8 @@
 // - Karis/luminance weighting to suppress specular fireflies
 // - Clean reset on frame 0 or out-of-bounds reprojection, NaN/Inf guarded
 
+static const uint INVALID_BINDLESS = 0xffffffffu;
+
 struct TaaRootConstants
 {
     uint FrameCameraSrv;
@@ -19,6 +21,9 @@ struct TaaRootConstants
     uint FrameIndex;
     float Alpha;
     float VarianceGamma;
+    uint CurrVerseSrv;
+    uint PrevVerseSrv;
+    uint OutVerseUav;
 };
 
 ConstantBuffer<TaaRootConstants> gRoot : register(b0);
@@ -121,6 +126,16 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float3 currColor = SanitizeHdr(currTex.Load(int3(px, 0)).rgb);
 
+    uint currVid = 0u;
+    bool hasVerse = (gRoot.CurrVerseSrv != INVALID_BINDLESS && gRoot.OutVerseUav != INVALID_BINDLESS);
+    if (hasVerse)
+    {
+        Texture2D<uint2> currVerseTex = ResourceDescriptorHeap[gRoot.CurrVerseSrv];
+        RWTexture2D<uint> outVerseTex = ResourceDescriptorHeap[gRoot.OutVerseUav];
+        currVid = currVerseTex.Load(int3(px, 0)).x;
+        outVerseTex[px] = currVid;
+    }
+
     if (gRoot.FrameIndex == 0u)
     {
         outTex[px] = float4(currColor, 1.0f);
@@ -144,14 +159,21 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         for (int dx = -1; dx <= 1; dx++)
         {
             int2 p = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
+            bool sameVerse = true;
+            if (hasVerse)
+            {
+                Texture2D<uint2> currVerseTex = ResourceDescriptorHeap[gRoot.CurrVerseSrv];
+                sameVerse = (currVerseTex.Load(int3(p, 0)).x == currVid);
+            }
+
             float d = depthTex.Load(int3(p, 0));
-            if (d > closestDepth)
+            if (sameVerse && d > closestDepth)
             {
                 closestDepth = d;
                 closestPx = p;
             }
 
-            float3 s = SanitizeHdr(currTex.Load(int3(p, 0)).rgb);
+            float3 s = sameVerse ? SanitizeHdr(currTex.Load(int3(p, 0)).rgb) : currColor;
             float3 ycc = RgbToYCoCg(s);
             m1 += ycc;
             m2 += ycc * ycc;
@@ -193,6 +215,18 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         outTex[px] = float4(currColor, 1.0f);
         return;
+    }
+
+    if (hasVerse && gRoot.PrevVerseSrv != INVALID_BINDLESS)
+    {
+        Texture2D<uint> prevVerseTex = ResourceDescriptorHeap[gRoot.PrevVerseSrv];
+        int2 prevPx = clamp(int2(prevUv * texSize), int2(0, 0), maxPx);
+        uint prevVid = prevVerseTex.Load(int3(prevPx, 0));
+        if (currVid != prevVid)
+        {
+            outTex[px] = float4(currColor, 1.0f);
+            return;
+        }
     }
 
     // YCoCg variance clipping.

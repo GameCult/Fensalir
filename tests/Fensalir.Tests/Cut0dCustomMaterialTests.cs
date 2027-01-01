@@ -165,12 +165,17 @@ public sealed class Cut0dCustomMaterialTests
                         uint idx = indices[gRoot.FirstIndex + vertexId];
                         PbrVertex v = vertices[idx];
 
-                        float3 localPos = v.Position;
-                        localPos.z += 0.02f;
-
-                        float4 worldPos = mul(float4(localPos, 1.0f), inst.World);
-                        float4 prevWorldPos = mul(float4(localPos, 1.0f), inst.PrevWorld);
                         float3 worldNormal = normalize(mul(float4(v.Normal, 0.0f), inst.NormalMatrix).xyz);
+                        float4 worldPos = mul(float4(v.Position, 1.0f), inst.World);
+                        float4 prevWorldPos = mul(float4(v.Position, 1.0f), inst.PrevWorld);
+
+                        // Displace along worldNormal (from inst.NormalMatrix) and toward cam.CameraPos
+                        // so RecordDepthPrepass -> Record(usedDepthPrepass: true) requires matching
+                        // NormalMatrix and PrepassCameraSlice.CameraPos under rotation + non-uniform scale.
+                        float3 toCam = normalize(cam.CameraPos - worldPos.xyz);
+                        float3 disp = worldNormal * 0.03f + toCam * 0.02f;
+                        worldPos.xyz += disp;
+                        prevWorldPos.xyz += disp;
 
                         PbrVsOut o;
                         o.Position = mul(worldPos, cam.ViewProjJittered);
@@ -244,47 +249,32 @@ public sealed class Cut0dCustomMaterialTests
                     """;
 
                 const string sionShadowVs = """
-                    struct ShadowRootConstants
-                    {
-                        row_major float4x4 LightViewProj;
-                        uint VertexSrv;
-                        uint IndexSrv;
-                        uint MaterialSrv;
-                        uint InstanceSrv;
-                        uint SamplerIdx;
-                        uint FirstIndex;
-                        uint BaseInstance;
-                        uint ActiveVerse;
-                    };
-                    ConstantBuffer<ShadowRootConstants> gRoot : register(b0);
+                    #include "ShadowCommon.hlsl"
 
-                    struct PbrVertex { float3 Position; float3 Normal; float2 Uv; };
-                    struct PbrInstance
-                    {
-                        row_major float4x4 World;
-                        row_major float4x4 PrevWorld;
-                        row_major float4x4 NormalMatrix;
-                        uint MaterialIndex;
-                        uint VerseMask;
-                        uint Pad1;
-                        uint Pad2;
-                    };
-                    struct VsOut
+                    struct CustomShadowVsOut
                     {
                         float4 Position : SV_Position;
                     };
 
-                    VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+                    CustomShadowVsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
                     {
-                        StructuredBuffer<PbrInstance> instances = ResourceDescriptorHeap[gRoot.InstanceSrv];
-                        PbrInstance inst = instances[gRoot.BaseInstance + instanceId];
-                        StructuredBuffer<uint> indices = ResourceDescriptorHeap[gRoot.IndexSrv];
-                        StructuredBuffer<PbrVertex> vertices = ResourceDescriptorHeap[gRoot.VertexSrv];
-                        PbrVertex v = vertices[indices[gRoot.FirstIndex + vertexId]];
-                        float3 localPos = v.Position;
-                        localPos.z += 0.02f;
-                        VsOut o;
-                        o.Position = mul(mul(float4(localPos, 1.0f), inst.World), gRoot.LightViewProj);
+                        StructuredBuffer<PbrInstance> instances = ResourceDescriptorHeap[gShadowRoot.InstanceSrv];
+                        PbrInstance inst = instances[gShadowRoot.BaseInstance + instanceId];
+                        StructuredBuffer<uint> indices = ResourceDescriptorHeap[gShadowRoot.IndexSrv];
+                        StructuredBuffer<PbrVertex> vertices = ResourceDescriptorHeap[gShadowRoot.VertexSrv];
+                        PbrVertex v = vertices[indices[gShadowRoot.FirstIndex + vertexId]];
+
+                        float3 worldNormal = normalize(mul(float4(v.Normal, 0.0f), inst.NormalMatrix).xyz);
+                        float4 worldPos = mul(float4(v.Position, 1.0f), inst.World);
+                        worldPos.xyz += worldNormal * 0.03f;
+                        if (gShadowRoot.CustomDataSrv != INVALID_BINDLESS)
+                        {
+                            StructuredBuffer<float4> buf = ResourceDescriptorHeap[gShadowRoot.CustomDataSrv];
+                            worldPos.y += buf[gShadowRoot.CustomDataIndex].w * 0.01f;
+                        }
+
+                        CustomShadowVsOut o;
+                        o.Position = mul(worldPos, gShadowRoot.LightViewProj);
                         return o;
                     }
                     """;
@@ -317,6 +307,10 @@ public sealed class Cut0dCustomMaterialTests
                 var viewProj = view * proj;
 
                 var mechInline = CustomRootConstants64.FromVector4s(new Vector4(1.0f, 0.50f, 0.25f, 1.0f));
+                var sionRotScale =
+                    Matrix4x4.CreateScale(1.4f, 0.7f, 0.8f) *
+                    Matrix4x4.CreateRotationX(-0.35f) *
+                    Matrix4x4.CreateRotationZ(0.25f);
                 var drawItems = new[]
                 {
                     new PbrMeshPass.DrawItem(
@@ -329,21 +323,30 @@ public sealed class Cut0dCustomMaterialTests
                         CustomInline: mechInline),
                     new PbrMeshPass.DrawItem(
                         quadMesh,
-                        WorldTransform: Matrix4x4.CreateTranslation(1.2f, 0f, 0f),
-                        PrevWorldTransform: Matrix4x4.CreateTranslation(0.95f, 0f, 0f),
-                        CustomMaterial: sionHandle),
+                        WorldTransform: sionRotScale * Matrix4x4.CreateTranslation(1.2f, 0f, 0f),
+                        PrevWorldTransform: sionRotScale * Matrix4x4.CreateTranslation(0.95f, 0f, 0f),
+                        CustomMaterial: sionHandle,
+                        CustomDataSrv: customDataSrv,
+                        CustomDataIndex: 1u),
                 };
 
                 var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, 8u, Width, Height, out var hdrBytes);
                 var velFp = GetPlacedFootprint(PbrMeshPass.VelocityFormat, 4u, Width, Height, out var velBytes);
                 var normFp = GetPlacedFootprint(PbrMeshPass.NormalRoughnessFormat, 8u, Width, Height, out var normBytes);
                 var albFp = GetPlacedFootprint(PbrMeshPass.AlbedoMetallicFormat, 4u, Width, Height, out var albBytes);
+                var depthFp = GetPlacedFootprint(Format.R32_Float, 4u, Width, Height, out var depthBytes);
+                var shadowFp = GetPlacedFootprint(Format.R32_Float, 4u, shadowPass.ShadowMapSize, shadowPass.ShadowMapSize, out var shadowBytes);
 
                 using var rbHdr = CreateReadback(device.Device, hdrBytes);
                 using var rbVel = CreateReadback(device.Device, velBytes);
                 using var rbNorm = CreateReadback(device.Device, normBytes);
                 using var rbAlb = CreateReadback(device.Device, albBytes);
+                using var rbDepth = CreateReadback(device.Device, depthBytes);
+                using var rbShadow = CreateReadback(device.Device, shadowBytes);
+                using var rbShadowNone = CreateReadback(device.Device, shadowBytes);
+                using var rbShadowCustomOnly = CreateReadback(device.Device, shadowBytes);
 
+                var sunDir = Vector3.Normalize(new Vector3(0.0f, 0.25f, 1.0f));
                 var slot = frameRing.BeginFrame();
                 using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
                 {
@@ -356,8 +359,8 @@ public sealed class Cut0dCustomMaterialTests
                         MathF.PI / 3.0f,
                         (float)Width / Height,
                         0.1f,
-                        50.0f,
-                        Vector3.Normalize(new Vector3(0.4f, 0.7f, 0.6f)),
+                        100.0f,
+                        sunDir,
                         Vector3.One,
                         sunIntensity: 3.0f,
                         iblIntensity: 1.0f,
@@ -365,7 +368,13 @@ public sealed class Cut0dCustomMaterialTests
                         customMaterials: pbrPass);
 
                     // Intentionally invoke RecordDepthPrepass BEFORE Record/UpdateFrameCamera to exercise PrepassCameraSlice (slot 31).
-                    pbrPass.RecordDepthPrepass(cmd, slot.Index, viewProj, drawItems, transitionForComputeRead: false);
+                    pbrPass.RecordDepthPrepass(
+                        cmd,
+                        slot.Index,
+                        viewProj,
+                        drawItems,
+                        transitionForComputeRead: false,
+                        cameraPos: camPos);
 
                     pbrPass.Record(
                         cmd,
@@ -381,6 +390,8 @@ public sealed class Cut0dCustomMaterialTests
                     CopyTarget(cmd, pbrPass.VelocityTarget, rbVel, velFp);
                     CopyTarget(cmd, pbrPass.NormalRoughnessTarget, rbNorm, normFp);
                     CopyTarget(cmd, pbrPass.AlbedoMetallicTarget, rbAlb, albFp);
+                    CopyTarget(cmd, pbrPass.DepthTarget, rbDepth, depthFp);
+                    CopyTarget(cmd, shadowPass.ShadowMapArray, rbShadow, shadowFp);
 
                     cmd.Close();
                     device.DirectQueue.ExecuteCommandList(cmd);
@@ -397,6 +408,13 @@ public sealed class Cut0dCustomMaterialTests
                 var sionNorm = SampleRgba16f(rbNorm, normFp, 161, 64);
                 var mechAlb = SampleRgba8Unorm(rbAlb, albFp, 94, 64);
                 var sionAlb = SampleRgba8Unorm(rbAlb, albFp, 161, 64);
+                var mechDepth = SampleR32f(rbDepth, depthFp, 94, 64);
+                var sionDepth = SampleR32f(rbDepth, depthFp, 161, 64);
+                var shadowMinDepth = MinR32f(rbShadow, shadowFp);
+
+                Assert.True(mechDepth > 0.0f, $"Expected Reverse-Z depth > 0 on mech_paint, got {mechDepth}");
+                Assert.True(sionDepth > 0.0f, $"Expected Reverse-Z depth > 0 on sion_building, got {sionDepth}");
+                Assert.True(shadowMinDepth < 1.0f, $"Expected shadow map cascade 0 depth < 1.0, got {shadowMinDepth}");
 
                 Assert.True(mechHdr.X + mechHdr.Y + mechHdr.Z > 0.01f, $"Expected lit HDR color on mech_paint, got {mechHdr}");
                 Assert.True(sionHdr.X + sionHdr.Y + sionHdr.Z > 0.01f, $"Expected lit HDR color on sion_building, got {sionHdr}");
@@ -431,8 +449,8 @@ public sealed class Cut0dCustomMaterialTests
                     Assert.Throws<InvalidOperationException>(() =>
                         shadowPass.Record(
                             cmdFail, slot2.Index, camPos, target, Vector3.UnitY,
-                            MathF.PI / 3.0f, (float)Width / Height, 0.1f, 50.0f,
-                            Vector3.UnitY, Vector3.One, 1.0f, 1.0f, staleItems, customMaterials: pbrPass));
+                            MathF.PI / 3.0f, (float)Width / Height, 0.1f, 100.0f,
+                            sunDir, Vector3.One, 1.0f, 1.0f, staleItems, customMaterials: pbrPass));
                     Assert.Throws<InvalidOperationException>(() =>
                         pbrPass.RecordDepthPrepass(cmdFail, slot2.Index, viewProj, staleItems));
                     Assert.Throws<InvalidOperationException>(() =>
@@ -450,7 +468,7 @@ public sealed class Cut0dCustomMaterialTests
                 Assert.Equal(mechHandle.Slot, reusedHandle.Slot);
                 Assert.Equal(mechHandle.Generation + 1u, reusedHandle.Generation);
 
-                // Exercise ShadowMode.None + StandardOpaque depth mode after slot reuse.
+                // Exercise ShadowMode.None + StandardOpaque depth mode after slot reuse and verify shadow map remains cleared (1.0).
                 var slot3 = frameRing.BeginFrame();
                 using (var cmd3 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot3.DirectAllocator))
                 {
@@ -460,15 +478,45 @@ public sealed class Cut0dCustomMaterialTests
                     };
                     var s3 = shadowPass.Record(
                         cmd3, slot3.Index, camPos, target, Vector3.UnitY,
-                        MathF.PI / 3.0f, (float)Width / Height, 0.1f, 50.0f,
-                        Vector3.UnitY, Vector3.One, 1.0f, 1.0f, reusedItems, customMaterials: pbrPass);
-                    pbrPass.RecordDepthPrepass(cmd3, slot3.Index, viewProj, reusedItems, transitionForComputeRead: false);
+                        MathF.PI / 3.0f, (float)Width / Height, 0.1f, 100.0f,
+                        sunDir, Vector3.One, 1.0f, 1.0f, reusedItems, customMaterials: pbrPass);
+                    pbrPass.RecordDepthPrepass(cmd3, slot3.Index, viewProj, reusedItems, transitionForComputeRead: false, cameraPos: camPos);
                     pbrPass.Record(cmd3, slot3.Index, viewProj, camPos, reusedItems, new Color4(0f, 0f, 0f, 1f), shadowDataSrv: s3, usedDepthPrepass: true);
+                    CopyTarget(cmd3, shadowPass.ShadowMapArray, rbShadowNone, shadowFp);
                     cmd3.Close();
                     device.DirectQueue.ExecuteCommandList(cmd3);
                     frameRing.EndFrame(device.DirectQueue);
                     device.WaitForIdle();
                 }
+
+                Assert.Equal(1.0f, MinR32f(rbShadowNone, shadowFp));
+
+                // Verify ShadowMode.Custom alone rasterizes depth < 1.0 into ShadowMapArray.
+                var slot4 = frameRing.BeginFrame();
+                using (var cmd4 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot4.DirectAllocator))
+                {
+                    var customOnlyItems = new[]
+                    {
+                        new PbrMeshPass.DrawItem(
+                            quadMesh,
+                            sionRotScale * Matrix4x4.CreateTranslation(1.2f, 0f, 0f),
+                            CustomMaterial: sionHandle,
+                            CustomDataSrv: customDataSrv,
+                            CustomDataIndex: 1u),
+                    };
+                    shadowPass.Record(
+                        cmd4, slot4.Index, camPos, target, Vector3.UnitY,
+                        MathF.PI / 3.0f, (float)Width / Height, 0.1f, 100.0f,
+                        sunDir, Vector3.One, 1.0f, 1.0f, customOnlyItems, customMaterials: pbrPass);
+                    CopyTarget(cmd4, shadowPass.ShadowMapArray, rbShadowCustomOnly, shadowFp);
+                    cmd4.Close();
+                    device.DirectQueue.ExecuteCommandList(cmd4);
+                    frameRing.EndFrame(device.DirectQueue);
+                    device.WaitForIdle();
+                }
+
+                var customShadowMin = MinR32f(rbShadowCustomOnly, shadowFp);
+                Assert.True(customShadowMin < 1.0f, $"Expected ShadowMode.Custom alone to write depth < 1.0, got {customShadowMin}");
 
                 var errors = device.DrainValidationErrors();
                 Assert.True(errors.Count == 0, $"Expected 0 D3D12/GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
@@ -549,6 +597,51 @@ public sealed class Cut0dCustomMaterialTests
                 raw[offset + 1] / 255.0f,
                 raw[offset + 2] / 255.0f,
                 raw[offset + 3] / 255.0f);
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
+    }
+
+    private static float SampleR32f(ID3D12Resource readback, PlacedSubresourceFootPrint fp, int x, int y)
+    {
+        var rowPitch = (int)fp.Footprint.RowPitch;
+        var totalBytes = rowPitch * (int)fp.Footprint.Height;
+        var raw = readback.Map<byte>(0, totalBytes);
+        try
+        {
+            var row = MemoryMarshal.Cast<byte, float>(raw.Slice(y * rowPitch, (int)fp.Footprint.Width * 4));
+            return row[x];
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
+    }
+
+    private static float MinR32f(ID3D12Resource readback, PlacedSubresourceFootPrint fp)
+    {
+        var rowPitch = (int)fp.Footprint.RowPitch;
+        var width = (int)fp.Footprint.Width;
+        var height = (int)fp.Footprint.Height;
+        var totalBytes = rowPitch * height;
+        var raw = readback.Map<byte>(0, totalBytes);
+        var minVal = float.MaxValue;
+        try
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, float>(raw.Slice(y * rowPitch, width * 4));
+                for (var x = 0; x < width; x++)
+                {
+                    if (row[x] < minVal)
+                    {
+                        minVal = row[x];
+                    }
+                }
+            }
+            return minVal;
         }
         finally
         {

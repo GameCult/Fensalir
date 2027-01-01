@@ -457,6 +457,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
             lock (customMaterialSync)
             {
+                ObjectDisposedException.ThrowIf(disposed, this);
+
                 uint slotIndex;
                 CustomMaterialSlot slot;
                 if (freeCustomMaterialSlots.TryPop(out var recycled))
@@ -835,7 +837,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         Matrix4x4 viewProj,
         IReadOnlyList<DrawItem> drawItems,
         bool transitionForComputeRead = true,
-        uint activeVerse = uint.MaxValue)
+        uint activeVerse = uint.MaxValue,
+        Vector3 cameraPos = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -869,12 +872,15 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
                 var world = sub.LocalTransform * item.WorldTransform;
                 var prevWorld = sub.LocalTransform * item.EffectivePrevWorldTransform;
+                var normalMat = Matrix4x4.Invert(world, out var inv)
+                    ? Matrix4x4.Transpose(inv)
+                    : Matrix4x4.Identity;
                 var baseInst = (uint)instances.Count;
                 instances.Add(new PbrInstanceGpu
                 {
                     World = world,
                     PrevWorld = prevWorld,
-                    NormalMatrix = Matrix4x4.Identity,
+                    NormalMatrix = normalMat,
                     MaterialIndex = sub.MaterialIndex,
                     VerseMask = item.VerseMask,
                 });
@@ -964,8 +970,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
                     ActiveVerse = activeVerse,
+                    CustomDataSrv = uint.MaxValue,
+                    CustomDataIndex = 0u,
                 };
-                commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
+                commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
@@ -986,8 +994,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
                     ActiveVerse = activeVerse,
+                    CustomDataSrv = uint.MaxValue,
+                    CustomDataIndex = 0u,
                 };
-                commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
+                commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
@@ -1002,7 +1012,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 viewProj,
                 viewProj,
                 viewProj,
-                Vector3.Zero,
+                cameraPos,
                 Vector2.Zero,
                 Vector2.Zero);
 
@@ -1866,5 +1876,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         public uint FirstIndex;
         public uint BaseInstance;
         public uint ActiveVerse;
+        public uint CustomDataSrv;
+        public uint CustomDataIndex;
     }
 }

@@ -134,7 +134,7 @@ public sealed partial class DxcShaderCompiler
         return null;
     }
 
-    [GeneratedRegex(@"^\s*#\s*include\s*""([^""]+)""", RegexOptions.Multiline)]
+    [GeneratedRegex(@"^\s*#\s*include\s*[""<]([^"">]+)["">]", RegexOptions.Multiline)]
     private static partial Regex LocalIncludeRegex();
 
     public ReadOnlyMemory<byte> CompileSource(

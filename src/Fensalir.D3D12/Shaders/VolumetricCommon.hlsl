@@ -1055,7 +1055,6 @@ void SampleBrickmapMediumFromProbe(
     float3 worldPos,
     float4 dProbe,
     float4 cProbe,
-    uint probeCascade,
     float3 viewDir,
     VolumetricFrameParams params,
     float coneWidth,
@@ -1087,6 +1086,11 @@ void SampleBrickmapMediumFromProbe(
     float3 flameCurl3 = float3(0.0f, 0.0f, 0.0f);
     float3 p1 = worldPos;
     float3 p2 = worldPos;
+
+    float l0Weight = (params.IndirectionSrv0 != INVALID_VOL_SRV)
+        ? ComputeCascadeEdgeFade(worldPos, params.CascadeOriginSize0.xyz, params.CascadeOriginSize0.w)
+        : 0.0f;
+    float distantWeight = 1.0f - l0Weight;
 
     [branch]
     if (isWoodFlame)
@@ -1127,13 +1131,9 @@ void SampleBrickmapMediumFromProbe(
         float3 q1 = worldPos * float3(2.35f, 1.30f, 2.35f) - float3(0.0f, elapsed * 1.25f, 0.0f);
         flameCurl1 = Tri3D(q1, q1 * 1.61803398875f + float3(2.3f, -elapsed * 0.75f, 1.7f));
         float amp1 = lerp(0.054f, 0.155f, whip1);
-        float swayScale = 1.0f;
-        if (probeCascade > 0u)
-        {
-            // Keep distant L1/L2 flames lively without warping them outside their coarse voxel support.
-            swayScale = (probeCascade == 1u) ? 0.72f : 0.35f;
-            amp1 *= swayScale;
-        }
+        // Smoothly crossfade distant L1/L2 sway across the 6m..8m L0 border so flames stay lively without snapping.
+        float swayScale = lerp(1.0f, 0.72f, distantWeight);
+        amp1 *= swayScale;
         float3 warp1 = float3(flameCurl1.x, flameCurl1.y * 0.60f, flameCurl1.z) * amp1;
         warp1.xz += bulkSway * (lerp(0.010f, 0.036f, whip1) * swayScale);
         warp1.z += sCurve * (0.072f * swayScale);
@@ -1212,10 +1212,7 @@ void SampleBrickmapMediumFromProbe(
 
             // Pure warped-SDF geometry ONLY: Tri3D was used strictly as the 3D vector domain warp on evalPos.
             // Zero raw Tri3D/noise scalar values ever enter density, distance, color, or heat.
-            uint effCascade = max(probeCascade, hitCascade);
-            float taperBias = (effCascade > 0u)
-                ? lerp(-0.04f, 0.20f, heightFrac * heightFrac)
-                : lerp(-0.04f, 0.24f, heightFrac * heightFrac);
+            float taperBias = lerp(-0.04f, lerp(0.24f, 0.20f, distantWeight), heightFrac * heightFrac);
             float warpedDist = clamp(smoothDist + taperBias, 0.0f, 1.5f);
             outWarpedDist = warpedDist;
             outHasWarped = true;
@@ -1242,13 +1239,10 @@ void SampleBrickmapMediumFromProbe(
                 float edgeClamp = lerp(0.22f, 1.0f, smoothstep(0.18f, 0.76f, flameMask)) * lerp(0.16f, 1.0f, innerMantle);
                 float upperHeatGate = lerp(0.44f, 1.0f, smoothstep(0.56f, 0.28f, heightFrac));
                 float rawHeat = saturate((coreDist * 0.78f + bedHeat) * lerp(0.12f, 1.56f, foldMod) * edgeClamp * upperHeatGate);
-                if (effCascade > 0u)
-                {
-                    // Distant L1/L2 voxels smooth out fine fold gradients; drive a fiery golden-amber core
-                    // and avoid uniform salmon-red washout under ACES 2.0 tone mapping.
-                    float distHeat = coreDist * lerp(0.92f, 0.42f, heightFrac) * smoothstep(0.10f, 0.65f, flameMask);
-                    rawHeat = max(rawHeat, distHeat);
-                }
+                // Smoothly blend distant L1/L2 golden-amber core heat across the 6m..8m L0 border
+                // to avoid uniform salmon-red washout under ACES 2.0 tone mapping.
+                float distHeat = coreDist * lerp(0.92f, 0.42f, heightFrac) * smoothstep(0.10f, 0.65f, flameMask);
+                rawHeat = lerp(rawHeat, max(rawHeat, distHeat), distantWeight);
                 float heat = min(rawHeat, maxHeat);
 
                 // 5-stop ACES 2.0 ramp: saturated fiery orange -> golden-amber -> blazing incandescent white-hot yellow crests ONLY above 0.78.
@@ -1273,10 +1267,7 @@ void SampleBrickmapMediumFromProbe(
                 float sigmaExt = lerp(13.8f, 11.8f, heightFrac);
                 optExt = flameMask * sigmaExt;
                 float sheetIntensity = lerp(0.80f, 1.22f, saturate(coreDist * 0.30f + crestSharp * 0.70f));
-                if (effCascade > 0u)
-                {
-                    sheetIntensity = lerp(0.85f, 1.32f, coreDist);
-                }
+                sheetIntensity = lerp(sheetIntensity, lerp(0.85f, 1.32f, coreDist), distantWeight);
                 float emissionScale = sigmaExt * clamp(dSample.r, 0.92f, 1.08f) * sheetIntensity;
                 flameEmission = flameRgb * (emissionScale * flameMask);
             }
@@ -1439,7 +1430,7 @@ void SampleBrickmapMediumPreInt(
     }
 
     SampleBrickmapMediumFromProbe(
-        worldPos, dProbe, cProbe, probeCascade, viewDir, params, coneWidth,
+        worldPos, dProbe, cProbe, viewDir, params, coneWidth,
         hasPrevWarped, prevWarpedDist, outWarpedDist, outHasWarped,
         sigmaS, sigmaT, emission, phaseG);
 }

@@ -343,7 +343,7 @@ void MarchFullResBricks(
             {
                 hasPrev = false;
                 hasPrevWarped = false;
-                dCur = min(dCur + 0.15f, dBrickExit);
+                dCur = min(dCur + 0.132f, dBrickExit);
                 continue;
             }
             ds = 0.066f;
@@ -369,7 +369,7 @@ void MarchFullResBricks(
         float3 bS, bT, bE;
         float bG;
         SampleBrickmapMediumFromProbe(
-            pos, dProbe, cProbe, probeCascade, rayDir, params, dCur * pixelAngle,
+            pos, dProbe, cProbe, rayDir, params, dCur * pixelAngle,
             hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
             bS, bT, bE, bG);
         MediumSample curSample = EvaluateBrickSample(pos, dCur * cosFwd, rayDir, bS, bT, bE, bG, params);

@@ -89,6 +89,8 @@ float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clam
 
 MediumSample EvaluateBrickOnlyStep(
     float3 worldPos,
+    float4 dProbe,
+    float4 cProbe,
     float viewZStep,
     float3 rayDir,
     float coneWidth,
@@ -109,8 +111,8 @@ MediumSample EvaluateBrickOnlyStep(
 
     float3 bS, bT, bE;
     float bG;
-    SampleBrickmapMediumPreInt(
-        worldPos, rayDir, params, coneWidth,
+    SampleBrickmapMediumFromProbe(
+        worldPos, dProbe, cProbe, rayDir, params, coneWidth,
         hasPrevWarped, prevWarpedDist, outWarpedDist, outHasWarped,
         bS, bT, bE, bG);
     if (any(bT > 0.0f) || any(bE > 0.0f))
@@ -524,11 +526,38 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
                     wasOccupied = true;
                     float ds = (hitCascade == 0u) ? l0Step : ((hitCascade == 1u) ? l1Step : l2Step);
+                    float4 dProbe;
+                    float4 cProbe;
+                    uint probeCascade;
+                    if (!SampleMultiresBrickAtlas(probePos, params, dProbe, cProbe, probeCascade))
+                    {
+                        hasPrevBrick = false;
+                        hasPrevWarped = false;
+                        dCur = min(dCur + ds, dBrickExit);
+                        continue;
+                    }
+
+                    if (hitCascade == 1u && cProbe.a > 0.65f)
+                    {
+                        // Mirror VolumetricResolve L1 wood-flame harmonic stepping (0.132m skip, 0.066m active step)
+                        // so VOL: FULL and VOL: HALF match at distant L1 basins.
+                        float emitterRadius = max(dProbe.b, 0.25f);
+                        float skipPad = emitterRadius * 1.42f + 0.22f;
+                        if (dProbe.a * emitterRadius > skipPad)
+                        {
+                            hasPrevBrick = false;
+                            hasPrevWarped = false;
+                            dCur = min(dCur + 0.132f, dBrickExit);
+                            continue;
+                        }
+                        ds = 0.066f;
+                    }
+
                     float dNext = min(dCur + ds, dBrickExit);
                     float curWarpedDist;
                     bool curHasWarped;
                     MediumSample curBrickSample = EvaluateBrickOnlyStep(
-                        probePos, dCur * cosFwd, rayDir, dCur * pixelAngle,
+                        probePos, dProbe, cProbe, dCur * cosFwd, rayDir, dCur * pixelAngle,
                         hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
                         hasShadow, sd, gRoot.LightBufferSrv, params);
 

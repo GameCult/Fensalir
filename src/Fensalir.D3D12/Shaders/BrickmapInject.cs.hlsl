@@ -53,7 +53,9 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax, floa
 {
     float radiusMul = (e.TypeAndFlags == 6u) ? 1.65f : 1.5f;
     float radiusPad = (e.TypeAndFlags == 6u) ? 0.34f : 0.20f;
-    float minR = (e.TypeAndFlags == 6u) ? voxelSize : 0.0f;
+    float minR = (e.TypeAndFlags == 6u)
+        ? ((voxelSize < 0.10f) ? 0.05f : min(voxelSize, 0.26f))
+        : 0.0f;
     float3 center = (boxMin + boxMax) * 0.5f;
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);
@@ -101,7 +103,7 @@ void EvaluateSmoothEmitterAt(
     float nearestSegT = 0.0f;
     uint nearestType = 0u;
 
-    float minSupportR = voxelSize * 0.95f;
+    float minSupportR = (voxelSize < 0.10f) ? 0.05f : min(voxelSize * 0.95f, 0.26f);
     for (uint i = 0u; i < emitterCount; i++)
     {
         VolumetricEmitter e = emitters[i];
@@ -269,7 +271,7 @@ void AllocateBricks(uint3 dtid : SV_DispatchThreadID)
         float3 cellCenter = cascadeOrigin + (float3(dtid) + 0.5f) * brickSize;
         float4 coarseD;
         float4 coarseC;
-        EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, brickSize, coarseD, coarseC);
+        EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, 0.0f, coarseD, coarseC);
         // Clamp coarse distance slightly so emitters overlapping a cell edge stay visible.
         if (coarseD.a > 1.25f)
         {

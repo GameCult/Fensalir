@@ -594,11 +594,6 @@ public sealed unsafe class ClusterLodPass : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlot);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
-        if (frameSlot != pagePool!.ActiveFrameSlot)
-        {
-            throw new InvalidOperationException(
-                $"ClusterLodPass.RecordFrame frameSlot ({frameSlot}) does not match active BeginFrame slot ({pagePool.ActiveFrameSlot}).");
-        }
 
         frameNumber++;
         metadataUploadRings[frameSlot].Reset();

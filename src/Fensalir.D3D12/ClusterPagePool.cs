@@ -121,7 +121,6 @@ public sealed unsafe class ClusterPagePool : IDisposable
     public int FreeSlotCount => freeSlots.Count;
     public int DynamicSlotCount => SlotCount - PinnedSlotCount;
     public int ActiveFrameSlot => activeFrameSlot;
-    public bool HasBegunFrame { get; private set; }
     public ulong CurrentFrame => currentFrame;
 
     /// <summary>
@@ -135,7 +134,6 @@ public sealed unsafe class ClusterPagePool : IDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
 
         activeFrameSlot = frameSlot;
-        HasBegunFrame = true;
         currentFrame = frameNumberOverride ?? (currentFrame + 1ul);
 
         var reclaim = pendingReclaims[frameSlot];
@@ -261,7 +259,7 @@ public sealed unsafe class ClusterPagePool : IDisposable
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlot);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
-        if (HasBegunFrame && frameSlot != activeFrameSlot)
+        if (frameSlot != activeFrameSlot)
         {
             throw new InvalidOperationException(
                 $"ClusterPagePool.FlushUploads frameSlot ({frameSlot}) does not match active BeginFrame slot ({activeFrameSlot}).");

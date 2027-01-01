@@ -54,14 +54,14 @@ public struct WaterWakeGpu
         float phase = 0f)
     {
         var lenSq = forwardXz.LengthSquared();
-        var dir = lenSq > 1e-8f ? forwardXz / MathF.Sqrt(lenSq) : Vector2.UnitY;
+        var dir = float.IsFinite(lenSq) && lenSq > 1e-8f ? forwardXz / MathF.Sqrt(lenSq) : Vector2.UnitY;
         return new WaterWakeGpu
         {
             WorldPos = worldPos,
-            SpeedMps = MathF.Max(0f, speedMps),
+            SpeedMps = float.IsFinite(speedMps) ? MathF.Max(0f, speedMps) : 0f,
             ForwardXZ = dir,
-            Phase = phase,
-            HullRadiusM = MathF.Max(0.25f, hullRadiusM),
+            Phase = float.IsFinite(phase) ? phase : 0f,
+            HullRadiusM = float.IsFinite(hullRadiusM) ? MathF.Max(0.25f, hullRadiusM) : 1.4f,
         };
     }
 }

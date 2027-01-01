@@ -195,11 +195,16 @@ public sealed unsafe class WaterPass : IDisposable
         wakeCursors[frameSlotIndex] = 0;
     }
 
+    /// <summary>
+    /// Records Sierra Water draws into <see cref="PbrMeshPass.HdrColor"/>.
+    /// Captures one pre-water HDR snapshot per call, so overlapping water meshes should be
+    /// submitted together in a single <see cref="Record"/> call.
+    /// </summary>
     public void Record(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
         BindlessSrv frameCameraSrv,
-        BindlessSrv frameLightingSrv,
+        BindlessSrv? frameLightingSrv,
         PbrMeshPass pbrPass,
         in WaterParamsGpu parameters,
         ReadOnlySpan<WaterDrawItem> draws,
@@ -216,7 +221,18 @@ public sealed unsafe class WaterPass : IDisposable
             throw new ArgumentException("frameCameraSrv must be a valid bindless SRV.", nameof(frameCameraSrv));
         }
 
-        if (draws.IsEmpty)
+        var hasValidDraw = false;
+        for (var i = 0; i < draws.Length; i++)
+        {
+            ref readonly var d = ref draws[i];
+            if (d.VertexSrv.IsValid && d.IndexSrv.IsValid && d.IndexCount > 0u)
+            {
+                hasValidDraw = true;
+                break;
+            }
+        }
+
+        if (!hasValidDraw)
         {
             return;
         }
@@ -356,7 +372,7 @@ public sealed unsafe class WaterPass : IDisposable
         var root = new WaterRootConstants
         {
             FrameCameraSrv = frameCameraSrv.Index,
-            FrameLightingSrv = frameLightingSrv.IsValid ? frameLightingSrv.Index : BindlessSrv.InvalidIndex,
+            FrameLightingSrv = frameLightingSrv is { IsValid: true } fl ? fl.Index : BindlessSrv.InvalidIndex,
             ParamsSrv = paramsSrvs[frameSlotIndex].Index,
             DrawSrv = drawSrvs[frameSlotIndex].Index,
             VertexSrv = draws[0].VertexSrv.Index,

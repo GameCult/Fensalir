@@ -368,6 +368,20 @@ float4 main(WaterVsOut input) : SV_Target0
     const float2 spanA = float2(0.19f, 0.09f);
     const float2 spanB = float2(-0.071f, 0.17f);
     float2 st = input.WorldPos.xz;
+    // Continuous world-space derivatives hoisted before frac() and divergent branches.
+    float2 stDx = ddx(st);
+    float2 stDy = ddy(st);
+    const float2 waveScale = float2(0.088f, 0.132f);
+    const float2 swirlScale = float2(0.185f, 0.118f);
+    float2 waveDx = stDx * waveScale;
+    float2 waveDy = stDy * waveScale;
+    float2 swirlDx = stDx * swirlScale;
+    float2 swirlDy = stDy * swirlScale;
+    float2 rotDx = float2(0.83f * stDx.x + 0.56f * stDx.y, -0.56f * stDx.x + 0.83f * stDx.y) * 0.26f;
+    float2 rotDy = float2(0.83f * stDy.x + 0.56f * stDy.y, -0.56f * stDy.x + 0.83f * stDy.y) * 0.26f;
+    float2 microDx = stDx * 0.58f;
+    float2 microDy = stDy * 0.58f;
+
     float2 wavePhase = float2(dot(st, spanA), dot(st, spanB));
     float pOff = 0.112f * sin(wavePhase.x) + 0.063f * sin(wavePhase.y);
     float phase = frac(t * rate + 0.365f + pOff);
@@ -383,11 +397,11 @@ float4 main(WaterVsOut input) : SV_Target0
     float contrast = 0.72f * smoothstep(0.04f, 0.48f, vFlowSpeed) * smoothstep(0.02f, 0.40f, dot(travel, travel));
     float gain = FlowGain(k, contrast);
 
-    float4 waveA = atlasTex.Sample(wrapSmp, advA * float2(0.088f, 0.132f));
+    float4 waveA = atlasTex.SampleGrad(wrapSmp, advA * waveScale, waveDx, waveDy);
     float4 waves = waveA;
     if (dualW > 0.005f)
     {
-        float4 waveB = atlasTex.Sample(wrapSmp, advB * float2(0.088f, 0.132f));
+        float4 waveB = atlasTex.SampleGrad(wrapSmp, advB * waveScale, waveDx, waveDy);
         waves = lerp(waveA, waveB, k * dualW);
     }
     waves.rgb = 0.5f + (waves.rgb - 0.5f) * lerp(1.0f, gain, dualW);
@@ -398,15 +412,15 @@ float4 main(WaterVsOut input) : SV_Target0
     float2 rotSt = float2(0.83f * st.x + 0.56f * st.y, -0.56f * st.x + 0.83f * st.y);
     float pFine = frac(phase + 0.25f);
     float2 advFa = origin - travel * (pFine - 0.5f);
-    float2 swirlUvA = advFa * float2(0.185f, 0.118f) + (waves.rg - 0.5f) * 0.08f;
-    float4 swirlA = atlasTex.Sample(wrapSmp, swirlUvA);
+    float2 swirlUvA = advFa * swirlScale + (waves.rg - 0.5f) * 0.08f;
+    float4 swirlA = atlasTex.SampleGrad(wrapSmp, swirlUvA, swirlDx, swirlDy);
     float4 swirls = swirlA;
     if (dualW > 0.005f)
     {
         float2 advFb = origin - travel * (frac(pFine + 0.5f) - 0.5f);
         float kFine = smoothstep(0.0f, 1.0f, abs(2.0f * pFine - 1.0f));
         float gainFine = FlowGain(kFine, contrast);
-        float4 swirlB = atlasTex.Sample(wrapSmp, advFb * float2(0.185f, 0.118f) + (waves.rg - 0.5f) * 0.08f);
+        float4 swirlB = atlasTex.SampleGrad(wrapSmp, advFb * swirlScale + (waves.rg - 0.5f) * 0.08f, swirlDx, swirlDy);
         swirls = lerp(swirlA, swirlB, kFine * dualW);
         swirls.rgb = 0.5f + (swirls.rgb - 0.5f) * lerp(1.0f, gainFine, dualW);
     }
@@ -418,11 +432,11 @@ float4 main(WaterVsOut input) : SV_Target0
 
     if (detailFade > 0.01f)
     {
-        windRip = atlasTex.Sample(wrapSmp, rotSt * 0.26f - (flowDir * flowRate * 0.40f + windDir * windSpd * 0.08f) * t);
+        windRip = atlasTex.SampleGrad(wrapSmp, rotSt * 0.26f - (flowDir * flowRate * 0.40f + windDir * windSpd * 0.08f) * t, rotDx, rotDy);
         float2 capSlope = (waves.rg - 0.5f) * 1.15f + (swirls.rg - 0.5f) * 0.95f + (windRip.rg - 0.5f) * (0.72f * windForce);
         if (camDist < 48.0f)
         {
-            float4 micro = atlasTex.Sample(wrapSmp, st * 0.58f + float2(t * 0.09f, -t * 0.16f) + (swirls.rg - 0.5f) * 0.06f);
+            float4 micro = atlasTex.SampleGrad(wrapSmp, st * 0.58f + float2(t * 0.09f, -t * 0.16f) + (swirls.rg - 0.5f) * 0.06f, microDx, microDy);
             float mFade = 1.0f - smoothstep(18.0f, 48.0f, camDist);
             capSlope += (micro.rg - 0.5f) * (0.68f * windForce * mFade);
             bubbleEdge = lerp(swirls.a, micro.a, 0.40f * mFade);
@@ -464,7 +478,7 @@ float4 main(WaterVsOut input) : SV_Target0
         {
             WaterWakeGpu wk = wakeBuf[gRoot.WakeOffset + wi];
             float spd = wk.SpeedMps;
-            if (spd <= 0.0f)
+            if (!(spd > 0.0f))
             {
                 continue;
             }
@@ -528,7 +542,8 @@ float4 main(WaterVsOut input) : SV_Target0
         }
     }
 
-    float3 geomN = normalize(input.WorldNormal);
+    float geomNLenSq = dot(input.WorldNormal, input.WorldNormal);
+    float3 geomN = (geomNLenSq > 1e-8f) ? (input.WorldNormal * rsqrt(geomNLenSq)) : float3(0.0f, 1.0f, 0.0f);
     float3 wnRaw = geomN + float3(-slopeWorld.x - wakeSlope.x, 0.0f, -slopeWorld.y - wakeSlope.y);
     float3 waterWn = wnRaw * rsqrt(max(1e-6f, dot(wnRaw, wnRaw)));
 
@@ -560,14 +575,15 @@ float4 main(WaterVsOut input) : SV_Target0
         float edgeMask = AvailableRefraction(screenUv, toBed);
         float2 probeUv = clamp(screenUv + toBed * edgeMask, 0.5f * invSize, 1.0f - 0.5f * invSize);
         float closestT = SampleViewDepth(depthTex, probeUv, cam, waterClipW, texSize);
-        float valid = smoothstep(0.009f, 0.12f, closestT) * step(0.001f, projClip.w);
+        float behindMask = step(0.001f, projClip.w);
+        float valid = smoothstep(0.009f, 0.12f, closestT) * behindMask;
         float dw = projClip.w - baseClip.w;
         float2 hit = BedIntersection(safeOpticalDepth, closestT, baseClip.w, dw, edgeMask);
         float stepLen = hit.y * baseClip.w / max(0.001f, baseClip.w + (1.0f - hit.y) * dw);
         float chordPath = lerp(min(rayDist, safeOpticalDepth), rayDist * min(1.75f, stepLen), valid * smoothstep(0.045f, 0.64f, edgeMask));
         refrPath = lerp(refrPath, chordPath, chordW);
         float stepClamp = saturate(hit.x);
-        refrUv = clamp(screenUv + toBed * edgeMask * stepClamp * chordW, 0.5f * invSize, 1.0f - 0.5f * invSize);
+        refrUv = clamp(screenUv + toBed * edgeMask * stepClamp * chordW * behindMask, 0.5f * invSize, 1.0f - 0.5f * invSize);
     }
     float refrDrop = clamp(refrPath * max(0.52f, -refrRay.y), 0.0f, 10.0f);
 
@@ -597,15 +613,15 @@ float4 main(WaterVsOut input) : SV_Target0
             StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[fl.ShadowDataSrv];
             ShadowDataGpu sd = sdBuf[0];
             float3 sdDir = sd.LightDirAndNormalOffset.xyz;
-            if (dot(sdDir, sdDir) > 1e-6f)
-            {
-                sunDir = normalize(sdDir);
-            }
             if (sd.LightColorAndIntensity.w > 0.0f)
             {
                 sunRadiance = sd.LightColorAndIntensity.rgb * sd.LightColorAndIntensity.w;
             }
-            shadow = SampleShadowCascade(sd, input.WorldPos, geomN, waterClipW, input.Position.xy, gRoot.ClampSamplerIdx);
+            if (dot(sdDir, sdDir) > 1e-6f)
+            {
+                sunDir = normalize(sdDir);
+                shadow = SampleShadowCascade(sd, input.WorldPos, geomN, waterClipW, input.Position.xy, gRoot.ClampSamplerIdx);
+            }
             iblIntensity = sd.IblIntensity;
         }
 
@@ -673,7 +689,8 @@ float4 main(WaterVsOut input) : SV_Target0
         validRefr = (refrOpticalDepth > 0.002f && refrVertDepth > 0.001f);
     }
 
-    float3 refrSampleRaw = validRefr ? hdrSnapshot.SampleLevel(clampSmp, refrUv, 0.0f).rgb : unrefractedHdr;
+    // Point-load refrPx matching the exact depth texel validated above to avoid bilinear bleed across foreground silhouettes.
+    float3 refrSampleRaw = validRefr ? hdrSnapshot.Load(int3(refrPx, 0)).rgb : unrefractedHdr;
     float3 bottomHdr = (any(isnan(refrSampleRaw)) || any(isinf(refrSampleRaw)))
         ? unrefractedHdr
         : max(refrSampleRaw, 0.0f);

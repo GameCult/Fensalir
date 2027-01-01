@@ -62,6 +62,12 @@ public sealed class Cut3bWaterPassTests
         Assert.InRange(wake.ForwardXZ.Length(), 0.999f, 1.001f);
         Assert.Equal(4.2f, wake.SpeedMps);
         Assert.Equal(1.8f, wake.HullRadiusM);
+
+        var nanWake = WaterWakeGpu.CreateKelvinWake(Vector3.Zero, new Vector2(float.NaN, 0f), float.NaN, float.NaN, float.PositiveInfinity);
+        Assert.Equal(0f, nanWake.SpeedMps);
+        Assert.Equal(1.4f, nanWake.HullRadiusM);
+        Assert.Equal(0f, nanWake.Phase);
+        Assert.Equal(Vector2.UnitY, nanWake.ForwardXZ);
     }
 
     [Fact]
@@ -299,8 +305,8 @@ public sealed class Cut3bWaterPassTests
         var ctrlCentroidY = ComputeStripeCentroidY(ctrlPx, (int)w, (int)h, Math.Max(4, stripeProbe.X - 4), Math.Min((int)w - 5, stripeProbe.X + 4));
         var waterCentroidY = ComputeStripeCentroidY(waterPx, (int)w, (int)h, Math.Max(4, stripeProbe.X - 4), Math.Min((int)w - 5, stripeProbe.X + 4));
         Assert.True(ctrlCentroidY > 0 && waterCentroidY > 0, $"Failed to locate stripe centroids: ctrl={ctrlCentroidY}, water={waterCentroidY}");
-        Assert.True(MathF.Abs(waterCentroidY - ctrlCentroidY) > 1.0f,
-            $"Expected Snell refraction to shift submerged stripe centroid in screen space, ctrlY={ctrlCentroidY:F2}, waterY={waterCentroidY:F2}");
+        Assert.True(waterCentroidY < ctrlCentroidY - 1.0f,
+            $"Expected Snell refraction to shift submerged stripe upward (shallower apparent depth), ctrlY={ctrlCentroidY:F2}, waterY={waterCentroidY:F2}");
 
         // Find leftmost magenta pier pixel at pier waterline row and verify adjacent water pixels are NOT magenta-contaminated.
         var pierMid = ProjectToPixel(new Vector3(1.25f, 0.2f, 0f), viewProj, (int)w, (int)h);
@@ -316,7 +322,7 @@ public sealed class Cut3bWaterPassTests
         }
         Assert.True(pierLeftX > 8, $"Failed to locate magenta pier edge at row {pierMid.Y}");
 
-        for (var dx = 2; dx <= 5; dx++)
+        for (var dx = 1; dx <= 5; dx++)
         {
             var x = pierLeftX - dx;
             var idx = (pierMid.Y * (int)w + x) * 4;
@@ -564,12 +570,15 @@ public sealed class Cut3bWaterPassTests
         var oneWakePx = ReadRgba16F(oneWakeRb, hdrFp, (int)w, (int)h);
 
         var wakeProbe = ProjectToPixel(new Vector3(-9.5f, 0f, 0f), viewProj, (int)w, (int)h);
+        var vArmProbe = ProjectToPixel(new Vector3(-11.0f, 0f, 2.0f), viewProj, (int)w, (int)h);
         var farProbe = ProjectToPixel(new Vector3(14.0f, 0f, 0f), viewProj, (int)w, (int)h);
 
         var wakeMaxDelta = MaxPatchDelta(noWakePx, oneWakePx, (int)w, (int)h, wakeProbe.X, wakeProbe.Y, radius: 4);
+        var vArmMaxDelta = MaxPatchDelta(noWakePx, oneWakePx, (int)w, (int)h, vArmProbe.X, vArmProbe.Y, radius: 4);
         var farMaxDelta = MaxPatchDelta(noWakePx, oneWakePx, (int)w, (int)h, farProbe.X, farProbe.Y, radius: 4);
 
-        Assert.True(wakeMaxDelta > 0.05f, $"Expected strong Kelvin wake delta near collar/trail, got {wakeMaxDelta:F4}");
+        Assert.True(wakeMaxDelta > 0.05f, $"Expected strong Kelvin wake delta near hull collar, got {wakeMaxDelta:F4}");
+        Assert.True(vArmMaxDelta > 0.03f, $"Expected Kelvin V-wake arm delta at trail=3m, got {vArmMaxDelta:F4}");
         Assert.True(farMaxDelta < 1e-4f, $"Expected zero wake delta >20m away, got {farMaxDelta:E3}");
 
         AssertNoDebugErrors(device);
@@ -699,9 +708,14 @@ public sealed class Cut3bWaterPassTests
 
         var currCamPos = new Vector3(0.5f, 4.0f, 4.0f);
         var prevCamPos = new Vector3(-0.5f, 4.0f, 4.0f);
-        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1f, NearPlane, FarPlane);
-        var currViewProj = Matrix4x4.CreateLookAt(currCamPos, new Vector3(0.5f, 0f, 0f), Vector3.UnitY) * proj;
-        var prevViewProj = Matrix4x4.CreateLookAt(prevCamPos, new Vector3(-0.5f, 0f, 0f), Vector3.UnitY) * proj;
+        var projUnjittered = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1f, NearPlane, FarPlane);
+        var jitterPx = TaaPass.GetJitterPixels(1);
+        var jitterNdc = TaaPass.JitterPixelsToNdc(jitterPx, w, h);
+        var projJittered = TaaPass.ApplyProjectionJitter(projUnjittered, jitterPx, w, h);
+        var currView = Matrix4x4.CreateLookAt(currCamPos, new Vector3(0.5f, 0f, 0f), Vector3.UnitY);
+        var currViewProj = currView * projUnjittered;
+        var currViewProjJittered = currView * projJittered;
+        var prevViewProj = Matrix4x4.CreateLookAt(prevCamPos, new Vector3(-0.5f, 0f, 0f), Vector3.UnitY) * projUnjittered;
 
         var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
         var depthFp = GetPlacedFootprint(Format.R32_Float, w, h, out var depthBytes);
@@ -712,6 +726,7 @@ public sealed class Cut3bWaterPassTests
 
         var leftWorld = Matrix4x4.CreateTranslation(-1.6f, 0f, 0f);
         var rightWorld = Matrix4x4.CreateTranslation(1.6f, 0f, 0f);
+        var rightPrevWorld = Matrix4x4.CreateTranslation(1.6f, 0f, -0.5f);
 
         {
             var slot = frameRing.BeginFrame();
@@ -726,21 +741,32 @@ public sealed class Cut3bWaterPassTests
                 [new PbrMeshPass.DrawItem(bed, Matrix4x4.CreateTranslation(0f, -2.5f, 0f))],
                 new Color4(0f, 0f, 0f, 1f),
                 prevViewProj: prevViewProj,
+                viewProjJittered: currViewProjJittered,
+                jitterNdc: jitterNdc,
+                prevJitterNdc: Vector2.Zero,
                 clearTargets: true);
 
             var camSrv = pbrPass.GetFrameCameraSrv(slot.Index);
-            var flSrv = pbrPass.GetFrameLightingSrv(slot.Index);
-            var params1 = WaterParamsGpu.AlpineSionDefault(0.1f);
-            var params2 = WaterParamsGpu.AlpineSionDefault(0.2f);
+            var params1 = WaterParamsGpu.AlpineSionDefault(0.1f) with
+            {
+                HazeColor = new Vector3(0.2f, 0.4f, 0.8f),
+                Clarity = 2.0f,
+            };
+            var params2 = WaterParamsGpu.AlpineSionDefault(0.8f) with
+            {
+                HazeColor = new Vector3(0.9f, 0.7f, 0.3f),
+                Clarity = 0.3f,
+            };
 
-            // Sequential Record() calls in the same frame slot exercise multi-slice params & draw cursors.
+            // Sequential Record() calls in the same frame slot exercise multi-slice params & draw cursors,
+            // plus nullable frameLightingSrv = null fallback and PrevWorld != World moving water velocity.
             waterPass.Record(
-                cmd, slot.Index, camSrv, flSrv, pbrPass, in params1,
+                cmd, slot.Index, camSrv, null, pbrPass, in params1,
                 [new WaterDrawItem(patchQuad.VertexSrv, patchQuad.IndexSrv, patchQuad.IndexCount, World: leftWorld)],
                 writeWaterDepth: true);
             waterPass.Record(
-                cmd, slot.Index, camSrv, flSrv, pbrPass, in params2,
-                [new WaterDrawItem(patchQuad.VertexSrv, patchQuad.IndexSrv, patchQuad.IndexCount, World: rightWorld)],
+                cmd, slot.Index, camSrv, pbrPass.GetFrameLightingSrv(slot.Index), pbrPass, in params2,
+                [new WaterDrawItem(patchQuad.VertexSrv, patchQuad.IndexSrv, patchQuad.IndexCount, World: rightWorld, PrevWorld: rightPrevWorld)],
                 writeWaterDepth: true);
 
             CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
@@ -753,30 +779,38 @@ public sealed class Cut3bWaterPassTests
         }
         device.WaitForIdle();
 
+        var hdrPx = ReadRgba16F(hdrRb, hdrFp, (int)w, (int)h);
         var depthPx = ReadR32F(depthRb, depthFp, (int)w, (int)h);
         var velPx = ReadRg16F(velRb, velFp, (int)w, (int)h);
 
-        // Verify left & right water patches both wrote surface Reverse-Z depth (> bed depth at center gap) & camera velocity.
+        // Verify left & right water patches both wrote surface Reverse-Z depth (> bed depth at center gap) & camera/object velocity.
         var leftCenterWorld = new Vector3(-1.6f, 0f, 0f);
         var rightCenterWorld = new Vector3(1.6f, 0f, 0f);
+        var rightPrevWorldPos = new Vector3(1.6f, 0f, -0.5f);
         var gapWorld = new Vector3(0f, -2.0f, 0f);
 
-        var leftPx = ProjectToPixel(leftCenterWorld, currViewProj, (int)w, (int)h);
-        var rightPx = ProjectToPixel(rightCenterWorld, currViewProj, (int)w, (int)h);
-        var gapPx = ProjectToPixel(gapWorld, currViewProj, (int)w, (int)h);
+        var leftPx = ProjectToPixel(leftCenterWorld, currViewProjJittered, (int)w, (int)h);
+        var rightPx = ProjectToPixel(rightCenterWorld, currViewProjJittered, (int)w, (int)h);
+        var gapPx = ProjectToPixel(gapWorld, currViewProjJittered, (int)w, (int)h);
 
         var leftDepth = depthPx[leftPx.Y * (int)w + leftPx.X];
         var rightDepth = depthPx[rightPx.Y * (int)w + rightPx.X];
         var bedGapDepth = depthPx[gapPx.Y * (int)w + gapPx.X];
 
-        var expectedLeftZ = ProjectNdcZ(leftCenterWorld, currViewProj);
-        var expectedRightZ = ProjectNdcZ(rightCenterWorld, currViewProj);
-        Assert.InRange(leftDepth, expectedLeftZ - 0.01f, expectedLeftZ + 0.01f);
-        Assert.InRange(rightDepth, expectedRightZ - 0.01f, expectedRightZ + 0.01f);
-        Assert.True(leftDepth > bedGapDepth + 0.01f, $"Expected Reverse-Z water depth ({leftDepth:F4}) > bed depth ({bedGapDepth:F4})");
+        var expectedLeftZ = ProjectNdcZ(leftCenterWorld, currViewProjJittered);
+        var expectedRightZ = ProjectNdcZ(rightCenterWorld, currViewProjJittered);
+        var expectedGapZ = ProjectNdcZ(gapWorld, currViewProjJittered);
+        Assert.InRange(leftDepth, expectedLeftZ - 0.002f, expectedLeftZ + 0.002f);
+        Assert.InRange(rightDepth, expectedRightZ - 0.002f, expectedRightZ + 0.002f);
+        Assert.InRange(bedGapDepth, expectedGapZ - 0.002f, expectedGapZ + 0.002f);
+        Assert.True(leftDepth > bedGapDepth + 0.005f, $"Expected Reverse-Z water depth ({leftDepth:F4}) > bed depth ({bedGapDepth:F4})");
 
-        var expectedVelLeft = ComputeExpectedVelocity(leftCenterWorld, currViewProj, prevViewProj);
-        var expectedVelRight = ComputeExpectedVelocity(rightCenterWorld, currViewProj, prevViewProj);
+        var waterDist = LinearizeReverseZ(leftDepth);
+        var bedDist = LinearizeReverseZ(bedGapDepth);
+        Assert.True(bedDist - waterDist > 1.0f, $"Expected linearized bedDist ({bedDist:F2}m) - waterDist ({waterDist:F2}m) > 1.0m");
+
+        var expectedVelLeft = ComputeExpectedVelocity(leftCenterWorld, leftCenterWorld, currViewProj, prevViewProj);
+        var expectedVelRight = ComputeExpectedVelocity(rightCenterWorld, rightPrevWorldPos, currViewProj, prevViewProj);
         var actualVelLeft = new Vector2(velPx[(leftPx.Y * (int)w + leftPx.X) * 2], velPx[(leftPx.Y * (int)w + leftPx.X) * 2 + 1]);
         var actualVelRight = new Vector2(velPx[(rightPx.Y * (int)w + rightPx.X) * 2], velPx[(rightPx.Y * (int)w + rightPx.X) * 2 + 1]);
 
@@ -785,9 +819,20 @@ public sealed class Cut3bWaterPassTests
             $"Left velocity mismatch: actual={actualVelLeft}, expected={expectedVelLeft}");
         Assert.True(Vector2.Distance(actualVelRight, expectedVelRight) < 0.015f,
             $"Right velocity mismatch: actual={actualVelRight}, expected={expectedVelRight}");
+        Assert.True(Vector2.Distance(actualVelLeft, actualVelRight) > 0.01f,
+            $"Expected PrevWorld != World on right patch to yield distinct velocity from left patch");
+
+        // Verify distinct params1 vs params2 slices produced distinct shading on left vs right patch.
+        var leftHdr = SamplePatchAverage(hdrPx, (int)w, (int)h, leftPx.X, leftPx.Y, radius: 2);
+        var rightHdr = SamplePatchAverage(hdrPx, (int)w, (int)h, rightPx.X, rightPx.Y, radius: 2);
+        Assert.True(Vector3.Distance(leftHdr, rightHdr) > 0.01f,
+            $"Expected distinct per-slice WaterParamsGpu to produce distinct HDR shading: left={leftHdr}, right={rightHdr}");
 
         AssertNoDebugErrors(device);
     }
+
+    private static float LinearizeReverseZ(float ndcZ)
+        => (NearPlane * FarPlane) / (NearPlane + ndcZ * (FarPlane - NearPlane));
 
     private static (int X, int Y) ProjectToPixel(Vector3 worldPos, Matrix4x4 viewProj, int width, int height)
     {
@@ -806,10 +851,10 @@ public sealed class Cut3bWaterPassTests
         return clip.Z / clip.W;
     }
 
-    private static Vector2 ComputeExpectedVelocity(Vector3 worldPos, Matrix4x4 currViewProj, Matrix4x4 prevViewProj)
+    private static Vector2 ComputeExpectedVelocity(Vector3 currWorldPos, Vector3 prevWorldPos, Matrix4x4 currViewProj, Matrix4x4 prevViewProj)
     {
-        var curr = Vector4.Transform(new Vector4(worldPos, 1f), currViewProj);
-        var prev = Vector4.Transform(new Vector4(worldPos, 1f), prevViewProj);
+        var curr = Vector4.Transform(new Vector4(currWorldPos, 1f), currViewProj);
+        var prev = Vector4.Transform(new Vector4(prevWorldPos, 1f), prevViewProj);
         var currNdc = new Vector2(curr.X / curr.W, curr.Y / curr.W);
         var prevNdc = new Vector2(prev.X / prev.W, prev.Y / prev.W);
         var delta = currNdc - prevNdc;

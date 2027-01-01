@@ -511,7 +511,7 @@ public enum KeyCode
     Digit8,
     Digit9,
 
-    // Function keys (F1-F12) and legacy host aliases
+    // Function keys (F1-F12)
     F1,
     F2,
     F3,
@@ -524,8 +524,6 @@ public enum KeyCode
     F10,
     F11,
     F12,
-    RenderDebugCycle = F1,
-    DebugUiToggle = F2,
 
     // Control, navigation, and editing keys
     Escape,
@@ -561,9 +559,7 @@ public enum KeyCode
     OemPeriod,
     OemQuestion,
 
-    // Modifiers and Menu.
-    // Note: Shift aliases LeftShift for source compatibility; check
-    // (Modifiers & KeyModifiers.Shift) != 0 or both LeftShift/RightShift to match either Shift key.
+    // Modifiers and Menu
     LeftShift,
     RightShift,
     LeftControl,
@@ -573,7 +569,6 @@ public enum KeyCode
     LeftMeta,
     RightMeta,
     Menu,
-    Shift = LeftShift,
 
     // Numpad
     NumLock,
@@ -593,4 +588,10 @@ public enum KeyCode
     NumPadAdd,
     NumPadDecimal,
     NumPadEnter,
+
+    // Source-compatibility aliases (kept at end so earlier enum ordinals stay dense 0..103).
+    // Note: Shift aliases LeftShift; check (Modifiers & KeyModifiers.Shift) != 0 or both LeftShift/RightShift to match either Shift key.
+    RenderDebugCycle = F1,
+    DebugUiToggle = F2,
+    Shift = LeftShift,
 }

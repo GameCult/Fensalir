@@ -22,7 +22,8 @@ public sealed partial class DxcShaderCompiler
         string entryPoint,
         string profile,
         string? csoPath = null,
-        IReadOnlyList<string>? defines = null)
+        IReadOnlyList<string>? defines = null,
+        IReadOnlyList<string>? additionalIncludeDirectories = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hlslPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
@@ -38,7 +39,7 @@ public sealed partial class DxcShaderCompiler
             }
 
             var csoTime = File.GetLastWriteTimeUtc(resolvedCso);
-            if (IsCsoFresh(hlslPath, csoTime))
+            if (IsCsoFresh(hlslPath, csoTime, additionalIncludeDirectories))
             {
                 return File.ReadAllBytes(resolvedCso);
             }
@@ -51,17 +52,24 @@ public sealed partial class DxcShaderCompiler
 
         var source = File.ReadAllText(hlslPath);
         var includeDir = Path.GetDirectoryName(Path.GetFullPath(hlslPath));
-        return CompileSource(source, hlslPath, entryPoint, profile, includeDir, defines);
+        return CompileSource(source, hlslPath, entryPoint, profile, includeDir, defines, additionalIncludeDirectories);
     }
 
-    private static bool IsCsoFresh(string hlslPath, DateTime csoTimeUtc)
+    private static bool IsCsoFresh(
+        string hlslPath,
+        DateTime csoTimeUtc,
+        IReadOnlyList<string>? additionalIncludeDirectories)
     {
         var visited = new HashSet<string>(
             OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        return AreSourcesOlderOrEqual(Path.GetFullPath(hlslPath), csoTimeUtc, visited);
+        return AreSourcesOlderOrEqual(Path.GetFullPath(hlslPath), csoTimeUtc, visited, additionalIncludeDirectories);
     }
 
-    private static bool AreSourcesOlderOrEqual(string filePath, DateTime csoTimeUtc, HashSet<string> visited)
+    private static bool AreSourcesOlderOrEqual(
+        string filePath,
+        DateTime csoTimeUtc,
+        HashSet<string> visited,
+        IReadOnlyList<string>? additionalIncludeDirectories)
     {
         if (!visited.Add(filePath))
         {
@@ -79,16 +87,11 @@ public sealed partial class DxcShaderCompiler
         }
 
         var dir = Path.GetDirectoryName(filePath);
-        if (string.IsNullOrWhiteSpace(dir))
-        {
-            return true;
-        }
-
         foreach (var match in LocalIncludeRegex().Matches(File.ReadAllText(filePath)).Cast<Match>())
         {
             var includeRelative = match.Groups[1].Value;
-            var includePath = Path.GetFullPath(Path.Combine(dir, includeRelative));
-            if (!AreSourcesOlderOrEqual(includePath, csoTimeUtc, visited))
+            var resolvedInclude = ResolveIncludePath(dir, includeRelative, additionalIncludeDirectories);
+            if (resolvedInclude is null || !AreSourcesOlderOrEqual(resolvedInclude, csoTimeUtc, visited, additionalIncludeDirectories))
             {
                 return false;
             }
@@ -97,7 +100,41 @@ public sealed partial class DxcShaderCompiler
         return true;
     }
 
-    [GeneratedRegex(@"^\s*#\s*include\s*""([^""]+)""", RegexOptions.Multiline)]
+    private static string? ResolveIncludePath(
+        string? localDir,
+        string includeRelative,
+        IReadOnlyList<string>? additionalIncludeDirectories)
+    {
+        if (!string.IsNullOrWhiteSpace(localDir))
+        {
+            var localCandidate = Path.GetFullPath(Path.Combine(localDir, includeRelative));
+            if (File.Exists(localCandidate))
+            {
+                return localCandidate;
+            }
+        }
+
+        if (additionalIncludeDirectories is not null)
+        {
+            foreach (var extraDir in additionalIncludeDirectories)
+            {
+                if (string.IsNullOrWhiteSpace(extraDir))
+                {
+                    continue;
+                }
+
+                var extraCandidate = Path.GetFullPath(Path.Combine(extraDir, includeRelative));
+                if (File.Exists(extraCandidate))
+                {
+                    return extraCandidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    [GeneratedRegex(@"^\s*#\s*include\s*[""<]([^"">]+)["">]", RegexOptions.Multiline)]
     private static partial Regex LocalIncludeRegex();
 
     public ReadOnlyMemory<byte> CompileSource(
@@ -106,7 +143,8 @@ public sealed partial class DxcShaderCompiler
         string entryPoint,
         string profile,
         string? includeDirectory = null,
-        IReadOnlyList<string>? defines = null)
+        IReadOnlyList<string>? defines = null,
+        IReadOnlyList<string>? additionalIncludeDirectories = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hlslSource);
         ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
@@ -122,10 +160,30 @@ public sealed partial class DxcShaderCompiler
             "-Qstrip_debug",
         };
 
-        if (!string.IsNullOrWhiteSpace(includeDirectory))
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seenIncludeDirs = new HashSet<string>(pathComparer);
+        void AddIncludeDirectory(string? dir)
         {
-            args.Add("-I");
-            args.Add(includeDirectory);
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                return;
+            }
+
+            var fullDir = Path.GetFullPath(dir);
+            if (seenIncludeDirs.Add(fullDir))
+            {
+                args.Add("-I");
+                args.Add(fullDir);
+            }
+        }
+
+        AddIncludeDirectory(includeDirectory);
+        if (additionalIncludeDirectories is not null)
+        {
+            foreach (var dir in additionalIncludeDirectories)
+            {
+                AddIncludeDirectory(dir);
+            }
         }
 
         if (defines is not null)

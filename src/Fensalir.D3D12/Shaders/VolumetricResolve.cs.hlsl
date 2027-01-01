@@ -277,7 +277,7 @@ void MarchFullResBricks(
             {
                 float emitterRadius = max(dProbe.b, 0.25f);
                 float hProbe = saturate(cProbe.r);
-                float skipPad = (hProbe > 0.24f) ? (emitterRadius * 1.36f + 0.20f) : (emitterRadius + 0.14f);
+                float skipPad = (hProbe > 0.24f) ? (emitterRadius * 1.42f + 0.22f) : (emitterRadius + 0.22f);
                 if (dProbe.a * emitterRadius > skipPad)
                 {
                     // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).
@@ -291,9 +291,9 @@ void MarchFullResBricks(
                 // fast smoke-only stepping in upper-left plume halo, crisp 0.022m active step inside flame shell.
                 bool untouched = max(T_brick.x, max(T_brick.y, T_brick.z)) > 0.999f;
                 float distM = dProbe.a * emitterRadius;
-                float warpReach = emitterRadius + lerp(0.09f, 0.21f, hProbe);
+                float warpReach = emitterRadius + lerp(0.14f, 0.24f, hProbe);
                 isCoarseSkip = (distM > warpReach && untouched && hProbe <= 0.24f);
-                ds = isCoarseSkip ? 0.058f : (untouched ? ((distM > warpReach) ? 0.068f : 0.032f) : 0.022f);
+                ds = isCoarseSkip ? 0.055f : (untouched ? ((distM > warpReach) ? 0.065f : 0.030f) : 0.022f);
             }
             else
             {

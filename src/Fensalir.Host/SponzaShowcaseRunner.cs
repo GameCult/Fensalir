@@ -1295,55 +1295,55 @@ public static class SponzaShowcaseRunner
                 up,
                 -right * cosY + depth * sinY);
 
-            // 1. Commanding tall asymmetric S-curving main flame plume (wide bed -> slender curling crest).
+            // 1. Commanding tall asymmetric S-curving main flame plume (unified roaring core -> slender curling crown).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.04f, 0.02f, 0.01f),
-                basePos + Local(-0.06f, 1.12f, -0.01f),
-                baseRadius: 0.175f,
-                tipRadius: 0.042f,
-                tempK: 2740f,
-                density: 1.22f,
-                emissiveBoost: 8.2f));
-
-            // 2. Wide roaring left fuel-bed crown filling the stone basin cavity.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.18f, -0.02f, -0.04f),
-                basePos + Local(-0.29f, 0.27f, 0.00f),
-                baseRadius: 0.20f,
-                tipRadius: 0.052f,
-                tempK: 2760f,
+                basePos + Local(-0.02f, -0.01f, 0.00f),
+                basePos + Local(-0.03f, 1.18f, -0.01f),
+                baseRadius: 0.21f,
+                tipRadius: 0.036f,
+                tempK: 2780f,
                 density: 1.24f,
-                emissiveBoost: 8.4f));
+                emissiveBoost: 8.5f));
 
-            // 3. Wide roaring center-front incandescent combustion core.
+            // 2. Wide roaring left fuel-bed & rising left-shoulder flame tongue (cohesive flank, no boxy drop-off).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.00f, -0.02f, -0.07f),
-                basePos + Local(0.04f, 0.31f, -0.02f),
-                baseRadius: 0.22f,
-                tipRadius: 0.066f,
-                tempK: 2800f,
-                density: 1.26f,
-                emissiveBoost: 8.6f));
-
-            // 4. Wide roaring right fuel-bed crown anchoring the curved right fork.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.17f, -0.02f, 0.01f),
-                basePos + Local(0.29f, 0.28f, 0.03f),
-                baseRadius: 0.19f,
-                tipRadius: 0.048f,
+                basePos + Local(-0.18f, -0.02f, -0.03f),
+                basePos + Local(-0.16f, 0.56f, 0.01f),
+                baseRadius: 0.195f,
+                tipRadius: 0.040f,
                 tempK: 2720f,
                 density: 1.22f,
                 emissiveBoost: 8.2f));
 
-            // 5. Distinct sweeping curved right-hand flame fork curling outward and upward across an open cleft.
+            // 3. Wide roaring center-front incandescent combustion core filling the stone basin.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.15f, 0.04f, 0.02f),
-                basePos + Local(0.36f, 0.86f, 0.04f),
-                baseRadius: 0.135f,
-                tipRadius: 0.042f,
-                tempK: 2560f,
-                density: 1.20f,
-                emissiveBoost: 7.5f));
+                basePos + Local(0.01f, -0.03f, -0.06f),
+                basePos + Local(0.05f, 0.42f, -0.01f),
+                baseRadius: 0.23f,
+                tipRadius: 0.072f,
+                tempK: 2820f,
+                density: 1.26f,
+                emissiveBoost: 8.7f));
+
+            // 4. Wide roaring right fuel-bed crown filling the stone basin rim.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.18f, -0.02f, 0.02f),
+                basePos + Local(0.26f, 0.34f, 0.03f),
+                baseRadius: 0.19f,
+                tipRadius: 0.046f,
+                tempK: 2700f,
+                density: 1.22f,
+                emissiveBoost: 8.0f));
+
+            // 5. Graceful asymmetric right-flank curling tongue branching off mid-core (not a detached thick tower).
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.08f, 0.06f, 0.01f),
+                basePos + Local(0.26f, 0.88f, 0.03f),
+                baseRadius: 0.125f,
+                tipRadius: 0.034f,
+                tempK: 2580f,
+                density: 1.18f,
+                emissiveBoost: 7.4f));
         }
 
         foreach (var center in distantCourtyardBowls)

@@ -80,6 +80,48 @@ public sealed class Cut2bPostEffectsTests
     }
 
     [Fact]
+    [Trait("Category", "Cpu")]
+    public void BuildTonemapConstants_ClampsFiniteEffectParametersToSafeRanges()
+    {
+        var extreme = new PostEffectsParams
+        {
+            FilmGrainIntensity = 2.5f,
+            VignetteIntensity = 3.0f,
+            ScreenWobbleAmplitude = 1.5f,
+            ScreenWobbleFrequency = 10_000f,
+        };
+        var clampedHigh = PostPass.BuildTonemapConstants(1u, 2u, 0u, 1.0f, 0.25f, in extreme);
+        Assert.Equal(1.0f, clampedHigh.FilmGrainIntensity);
+        Assert.Equal(1.0f, clampedHigh.VignetteIntensity);
+        Assert.Equal(0.25f, clampedHigh.ScreenWobbleAmplitude);
+        Assert.Equal(256f, clampedHigh.ScreenWobbleFrequency);
+
+        var negative = new PostEffectsParams
+        {
+            FilmGrainIntensity = -0.5f,
+            VignetteIntensity = -0.25f,
+            ScreenWobbleAmplitude = -0.1f,
+            ScreenWobbleFrequency = -10_000f,
+        };
+        var clampedLow = PostPass.BuildTonemapConstants(1u, 2u, 0u, 1.0f, 0.25f, in negative);
+        Assert.Equal(0f, clampedLow.FilmGrainIntensity);
+        Assert.Equal(0f, clampedLow.VignetteIntensity);
+        Assert.Equal(0f, clampedLow.ScreenWobbleAmplitude);
+        Assert.Equal(-256f, clampedLow.ScreenWobbleFrequency);
+
+        var atBypass = new PostEffectsParams
+        {
+            FilmGrainIntensity = 0.001f,
+            VignetteIntensity = 0.001f,
+            ScreenWobbleAmplitude = 0.001f,
+        };
+        var packedBypass = PostPass.BuildTonemapConstants(1u, 2u, 0u, 1.0f, 0.25f, in atBypass);
+        Assert.Equal(0.001f, packedBypass.FilmGrainIntensity);
+        Assert.Equal(0.001f, packedBypass.VignetteIntensity);
+        Assert.Equal(0.001f, packedBypass.ScreenWobbleAmplitude);
+    }
+
+    [Fact]
     [Trait("Category", "Gpu")]
     public void BypassThreshold_LegacyRecordAndThresholdRecord_AreByteForByteEqual()
     {
@@ -169,6 +211,7 @@ public sealed class Cut2bPostEffectsTests
         Assert.True(ComputeLumaVariance(bnFrame0) > 1e-4, "Blue-noise grain frame 0 had near-zero variance.");
         Assert.True(ComputeLumaVariance(bnFrame1) > 1e-4, "Blue-noise grain frame 1 had near-zero variance.");
         Assert.False(bnFrame0.AsSpan().SequenceEqual(bnFrame1), "Blue-noise grain did not vary between FrameIndex 0 and 1.");
+        Assert.False(bnFrame0.AsSpan().SequenceEqual(ignFrame0), "Blue-noise grain matched IGN fallback.");
     }
 
     [Fact]
@@ -230,6 +273,39 @@ public sealed class Cut2bPostEffectsTests
         var cx = (int)(TestSize / 2);
         var cy = (int)(TestSize / 2);
         AssertPixelEqual(bypass, wobble, cx, cy, (int)TestSize);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void ScreenWobble_HorizontalGradient_IsMonotonicAcrossCenterAtNonZeroPhase()
+    {
+        using var harness = new PostTestHarness(TestSize, TestSize, (x, _, w, _) =>
+        {
+            var v = (x / (float)(w - 1)) * 0.8f + 0.1f;
+            return (v, v, v);
+        });
+
+        var wobble = harness.RenderWithEffects(
+            exposure: 1.0f,
+            bloomIntensity: 0f,
+            new PostEffectsParams
+            {
+                ScreenWobbleAmplitude = 0.04f,
+                ScreenWobbleFrequency = 12.0f,
+                ScreenWobblePhase = 1.57f,
+            });
+
+        harness.AssertZeroValidationErrors();
+
+        var cx = (int)(TestSize / 2);
+        var cy = (int)(TestSize / 2);
+        var lumaLeft = PixelLuma(wobble, cx - 1, cy, (int)TestSize);
+        var lumaCenter = PixelLuma(wobble, cx, cy, (int)TestSize);
+        var lumaRight = PixelLuma(wobble, cx + 1, cy, (int)TestSize);
+
+        Assert.True(
+            lumaLeft <= lumaCenter && lumaCenter <= lumaRight && lumaLeft < lumaRight,
+            $"Expected monotonic gradient across center (63,64,65), got ({lumaLeft:F2}, {lumaCenter:F2}, {lumaRight:F2}).");
     }
 
     private static double ComputeLumaVariance(byte[] bgra)

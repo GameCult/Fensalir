@@ -37,9 +37,8 @@ float4 main(PsIn input) : SV_Target0
     {
         float2 c = uv * 2.0f - 1.0f;
         float r = length(c);
-        float2 dir = r > 1e-4f ? (c / r) : float2(0.0f, 0.0f);
         float wave = sin(r * gTonemap.ScreenWobbleFrequency - gTonemap.ScreenWobblePhase);
-        uv = saturate(uv + dir * (wave * gTonemap.ScreenWobbleAmplitude));
+        uv = saturate(uv + c * (wave * gTonemap.ScreenWobbleAmplitude));
     }
 
     Texture2D<float4> hdrTex = ResourceDescriptorHeap[gTonemap.HdrSrv];
@@ -68,7 +67,8 @@ float4 main(PsIn input) : SV_Target0
         if (gTonemap.BlueNoiseSrv != 0xffffffffu)
         {
             Texture2DArray<float> bnTex = ResourceDescriptorHeap[gTonemap.BlueNoiseSrv];
-            noise = bnTex.Load(int4(int(px.x & 63u), int(px.y & 63u), int(gTonemap.FrameIndex & 15u), 0)) - 0.5f;
+            float bnBase = bnTex.Load(int4(int(px.x & 63u), int(px.y & 63u), int(gTonemap.FrameIndex & 15u), 0));
+            noise = frac(bnBase + 0.61803398875f * float(gTonemap.FrameIndex >> 4u)) - 0.5f;
         }
         else
         {

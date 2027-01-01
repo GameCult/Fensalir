@@ -277,7 +277,7 @@ void MarchFullResBricks(
             {
                 float emitterRadius = max(dProbe.b, 0.25f);
                 float hProbe = saturate(cProbe.r);
-                float skipPad = (hProbe > 0.26f) ? (emitterRadius * 1.42f + 0.24f) : (emitterRadius * 1.18f + 0.18f);
+                float skipPad = (hProbe > 0.26f) ? (emitterRadius * 1.50f + 0.30f) : (emitterRadius * 1.24f + 0.22f);
                 if (dProbe.a * emitterRadius > skipPad)
                 {
                     // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).

@@ -51,8 +51,8 @@ float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)
 
 bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
 {
-    float radiusMul = (e.TypeAndFlags == 6u) ? 1.55f : 1.5f;
-    float radiusPad = (e.TypeAndFlags == 6u) ? 0.22f : 0.20f;
+    float radiusMul = (e.TypeAndFlags == 6u) ? 1.65f : 1.5f;
+    float radiusPad = (e.TypeAndFlags == 6u) ? 0.34f : 0.20f;
     float3 center = (boxMin + boxMax) * 0.5f;
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);

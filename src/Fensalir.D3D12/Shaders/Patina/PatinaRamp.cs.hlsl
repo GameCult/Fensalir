@@ -43,9 +43,10 @@ void main(uint3 gid : SV_DispatchThreadID)
         table.GetDimensions(n, stride);
     }
 
-    float3 c = table[0u].yzw;
+    float3 c = float3(0.0f, 0.0f, 0.0f);
     if (n > 0u)
     {
+        c = table[0u].yzw;
         if (v >= table[n - 1u].x)
         {
             c = table[n - 1u].yzw;

@@ -107,6 +107,16 @@ public sealed class PatinaMipGenerator : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(mipCount), mipCount, "Mip count must be >= 1.");
         }
+
+        var resourceMipLevels = texture.Resource.Description.MipLevels;
+        if (mipCount != resourceMipLevels)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(mipCount),
+                mipCount,
+                $"mipCount ({mipCount}) must equal texture MipLevels ({resourceMipLevels}) because D3D12TrackedResource tracks whole-resource state.");
+        }
+
         if (perMipSrvs.Length < (int)mipCount)
         {
             throw new ArgumentException($"Expected at least {mipCount} per-mip SRVs, got {perMipSrvs.Length}.", nameof(perMipSrvs));
@@ -114,6 +124,18 @@ public sealed class PatinaMipGenerator : IDisposable
         if (perMipUavs.Length < (int)mipCount)
         {
             throw new ArgumentException($"Expected at least {mipCount} per-mip UAVs, got {perMipUavs.Length}.", nameof(perMipUavs));
+        }
+
+        for (var mip = 1u; mip < mipCount; mip++)
+        {
+            if (!perMipSrvs[(int)(mip - 1u)].IsValid)
+            {
+                throw new ArgumentException($"perMipSrvs[{mip - 1u}] is invalid.", nameof(perMipSrvs));
+            }
+            if (!perMipUavs[(int)mip].IsValid)
+            {
+                throw new ArgumentException($"perMipUavs[{mip}] is invalid.", nameof(perMipUavs));
+            }
         }
 
         var initialState = texture.State;
@@ -148,14 +170,6 @@ public sealed class PatinaMipGenerator : IDisposable
         {
             var srcSrv = perMipSrvs[(int)(mip - 1u)];
             var dstUav = perMipUavs[(int)mip];
-            if (!srcSrv.IsValid)
-            {
-                throw new ArgumentException($"perMipSrvs[{mip - 1u}] is invalid.", nameof(perMipSrvs));
-            }
-            if (!dstUav.IsValid)
-            {
-                throw new ArgumentException($"perMipUavs[{mip}] is invalid.", nameof(perMipUavs));
-            }
 
             var dstW = Math.Max(1u, prevW >> 1);
             var dstH = Math.Max(1u, prevH >> 1);

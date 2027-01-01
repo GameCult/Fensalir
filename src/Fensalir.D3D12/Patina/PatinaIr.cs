@@ -201,7 +201,7 @@ public sealed class PatinaGraph
             var expanded = PatinaStackExpander.Expand(sourceDoc, normalConvention);
             var orderedNodes = ValidateAndTopologicalSort(expanded.Doc.Nodes, expanded.Doc.AtlasFeeds);
             var orderedDoc = expanded.Doc with { Nodes = orderedNodes };
-            var outputTypes = ResolveAndValidateTypes(orderedDoc);
+            var outputTypes = ResolveAndValidateTypes(orderedDoc, expanded.ChannelTypes);
             var nodeKeys = ComputeNodeKeys(orderedDoc, resolution: 0);
             var resolvedBindings = ResolveBindings(sourceDoc, expanded, orderedDoc, paramBindings);
 
@@ -298,7 +298,8 @@ public sealed class PatinaGraph
                 {
                     throw new PatinaIrException("NaN and Infinity have no canonical IR form.");
                 }
-                sb.Append((d == 0.0d ? 0.0d : d).ToString("R", CultureInfo.InvariantCulture));
+                var fd = (float)d;
+                sb.Append((fd == 0.0f ? 0.0f : fd).ToString("R", CultureInfo.InvariantCulture));
                 break;
             case string s:
                 sb.Append(JsonSerializer.Serialize(s));
@@ -683,7 +684,12 @@ public sealed class PatinaGraph
                 }
                 case "Enum":
                 {
-                    if (val is string es && pDecl.Choices is not null && !pDecl.Choices.Contains(es, StringComparer.Ordinal))
+                    if (val is not string es)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): parameter '{paramName}' must be a string enum choice, got '{val ?? "null"}'.");
+                    }
+                    if (pDecl.Choices is not null && !pDecl.Choices.Contains(es, StringComparer.Ordinal))
                     {
                         throw new PatinaIrException(
                             $"Node '{nodeId}' (type '{nodeType}'): parameter '{paramName}' value '{es}' is not one of [{string.Join(", ", pDecl.Choices)}].");
@@ -829,11 +835,14 @@ public sealed class PatinaGraph
         return ordered;
     }
 
-    private static Dictionary<PatinaNodeRef, PatinaFieldType> ResolveAndValidateTypes(PatinaIrDocument doc)
+    private static Dictionary<PatinaNodeRef, PatinaFieldType> ResolveAndValidateTypes(
+        PatinaIrDocument doc,
+        IReadOnlyList<PatinaSurfaceChannelCheck> surfaceChecks)
     {
         var portTypes = new Dictionary<PatinaNodeRef, PatinaFieldType>();
         foreach (var node in doc.Nodes)
         {
+            ValidateNodeParams(node.Id, node.Type, node.Params);
             var decl = PatinaNodeCatalog.GetDecl(node.Type);
             var resolvedInputs = new Dictionary<string, PatinaFieldType>(StringComparer.Ordinal);
 
@@ -873,6 +882,20 @@ public sealed class PatinaGraph
             {
                 var concrete = PatinaNodeCatalog.ResolveOutputType(outSpec, resolvedInputs, node.Id, node.Type);
                 portTypes[new PatinaNodeRef(node.Id, outPort)] = concrete;
+            }
+        }
+
+        foreach (var check in surfaceChecks)
+        {
+            if (!portTypes.TryGetValue(check.Ref, out var actual))
+            {
+                throw new PatinaIrException(
+                    $"Node '{check.SurfaceId}' (type 'surface'): channel '{check.Channel}' refers to unknown output '{check.Ref}'.");
+            }
+            if (actual != check.ExpectedType)
+            {
+                throw new PatinaIrException(
+                    $"Node '{check.SurfaceId}' (type 'surface'): channel '{check.Channel}' requires {check.ExpectedType}, got {actual} from '{check.Ref}'.");
             }
         }
 
@@ -1025,10 +1048,17 @@ public sealed class PatinaGraph
     }
 }
 
+internal sealed record PatinaSurfaceChannelCheck(
+    PatinaNodeRef Ref,
+    PatinaFieldType ExpectedType,
+    string SurfaceId,
+    string Channel);
+
 internal sealed record PatinaStackExpanded(
     PatinaIrDocument Doc,
     IReadOnlyList<PatinaLayerInfo> Layers,
-    PatinaMaterialInfo? Material);
+    PatinaMaterialInfo? Material,
+    IReadOnlyList<PatinaSurfaceChannelCheck> ChannelTypes);
 
 /// <summary>
 /// Clean C# port of patina/core/stack.py (skipping stack_stats diagnostic dispatches).
@@ -1050,7 +1080,7 @@ internal static class PatinaStackExpander
     {
         if (!doc.Nodes.Any(n => BundleTypes.Contains(n.Type, StringComparer.Ordinal)))
         {
-            return new PatinaStackExpanded(doc, [], null);
+            return new PatinaStackExpanded(doc, [], null, []);
         }
 
         var defaultOut = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1085,6 +1115,16 @@ internal static class PatinaStackExpander
         if (mats.Count == 1)
         {
             var mp = mats[0].Params;
+            string[] allowedMaterialParams = ["relief", "wrap", "ao_radius", "height_range", "tile_size", "tile"];
+            var unknownMaterialParams = mp.Keys
+                .Where(k => !allowedMaterialParams.Contains(k, StringComparer.Ordinal))
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToList();
+            if (unknownMaterialParams.Count > 0)
+            {
+                throw new PatinaIrException(
+                    $"Node '{mats[0].Id}' (type 'material'): unknown parameter(s) [{string.Join(", ", unknownMaterialParams)}].");
+            }
             if (mp.TryGetValue("relief", out var relVal))
             {
                 relief = (float)PatinaGraph.AsFiniteDouble(relVal, mats[0].Id, "material", "relief");
@@ -1117,9 +1157,45 @@ internal static class PatinaStackExpander
                 }
                 tileMode = tsStr;
             }
-            mp.TryGetValue("tile_size", out tileSize);
-            if (mp.TryGetValue("height_range", out var hrVal) && hrVal is IReadOnlyList<object?> hrList && hrList.Count == 2)
+            if (mp.TryGetValue("tile_size", out tileSize) && tileSize is not null)
             {
+                if (tileSize is IReadOnlyList<object?> tsList)
+                {
+                    if (tsList.Count != 2)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{mats[0].Id}' (type 'material'): tile_size must be a number or 2-element pair.");
+                    }
+                    var tx = PatinaGraph.AsFiniteDouble(tsList[0], mats[0].Id, "material", "tile_size[0]");
+                    var ty = PatinaGraph.AsFiniteDouble(tsList[1], mats[0].Id, "material", "tile_size[1]");
+                    if (tx < 0.001 || tx > 1000.0 || ty < 0.001 || ty > 1000.0)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{mats[0].Id}' (type 'material'): tile_size [{tx}, {ty}] components must be in [0.001, 1000].");
+                    }
+                    var ratio = ty / tx;
+                    if (ratio < 0.01 || ratio > 100.0)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{mats[0].Id}' (type 'material'): tile_size [{tx}, {ty}] aspect ratio {ratio} must be in [0.01, 100].");
+                    }
+                }
+                else
+                {
+                    var ts = PatinaGraph.AsFiniteDouble(tileSize, mats[0].Id, "material", "tile_size");
+                    if (ts < 0.001 || ts > 1000.0)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{mats[0].Id}' (type 'material'): tile_size {ts} must be in [0.001, 1000].");
+                    }
+                }
+            }
+            if (mp.TryGetValue("height_range", out var hrVal))
+            {
+                if (hrVal is not IReadOnlyList<object?> hrList || hrList.Count != 2)
+                {
+                    throw new PatinaIrException($"Node '{mats[0].Id}' (type 'material'): height_range must be a pair of numbers.");
+                }
                 var lo = (float)PatinaGraph.AsFiniteDouble(hrList[0], mats[0].Id, "material", "height_range[0]");
                 var hi = (float)PatinaGraph.AsFiniteDouble(hrList[1], mats[0].Id, "material", "height_range[1]");
                 if (!(lo < hi) || lo < -10000f || hi > 10000f)
@@ -1330,6 +1406,7 @@ internal static class PatinaStackExpander
         }
 
         var layerNames = new HashSet<string>(StringComparer.Ordinal);
+        var channelTypes = new List<PatinaSurfaceChannelCheck>();
         Dictionary<string, PatinaNodeRef>? finalState = null;
         Dictionary<string, PatinaNodeRef>? baseState = null;
         PatinaMaterialInfo? materialInfo = null;
@@ -1343,7 +1420,18 @@ internal static class PatinaStackExpander
                 {
                     throw new PatinaIrException($"Node '{rec.Id}' (type 'surface'): unknown channel(s) {string.Join(", ", bad)}.");
                 }
-                surfaces[rec.Id] = rec.Inputs.ToDictionary(kv => kv.Key, kv => MapRef(kv.Value), StringComparer.Ordinal);
+                var mappedSurf = rec.Inputs.ToDictionary(kv => kv.Key, kv => MapRef(kv.Value), StringComparer.Ordinal);
+                surfaces[rec.Id] = mappedSurf;
+                foreach (var (ch, chRef) in mappedSurf)
+                {
+                    var expected = ch switch
+                    {
+                        "albedo" or "emissive" => PatinaFieldType.Color,
+                        "detail" => PatinaFieldType.Vec2,
+                        _ => PatinaFieldType.Gray,
+                    };
+                    channelTypes.Add(new PatinaSurfaceChannelCheck(chRef, expected, rec.Id, ch));
+                }
             }
             else if (rec.Type == "layer")
             {
@@ -1380,6 +1468,11 @@ internal static class PatinaStackExpander
                 if (rec.Params.TryGetValue("opacity", out var opVal))
                 {
                     opacity = PatinaGraph.AsFiniteDouble(opVal, rec.Id, "layer", "opacity");
+                    if (opacity < 0.0d || opacity > 1.0d)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{rec.Id}' (layer '{layerName}'): opacity {opacity} is outside [0, 1].");
+                    }
                 }
                 hp["opacity"] = opacity;
 
@@ -1687,7 +1780,7 @@ internal static class PatinaStackExpander
             Names = flatNames,
         };
 
-        return new PatinaStackExpanded(flatDoc, chainLayers, materialInfo);
+        return new PatinaStackExpanded(flatDoc, chainLayers, materialInfo, channelTypes);
     }
 
     private static Dictionary<string, object?> ParseHeightParams(object? hObj, string nid, string layerName)
@@ -1991,69 +2084,69 @@ internal static class PatinaNodeCatalog
         Reg("debris", 1, "height", [], [("density", "Gray"), ("ground", "Gray")], [("height", "Gray"), ("id", "Id"), ("cover", "Gray"), ("uv", "Vec2"), ("grain", "Gray"), ("crack", "Gray"), ("end", "Gray"), ("large", "Gray"), ("tint", "Gray")], [P("size", "Length", 0.01, 0.4, null), P("smallest", "Length", 0.002, 0.4, null), P("wide", "Float", 0.01, 0.4, null), P("amount", "Float", 0.0, 2.0, null), P("small", "Float", 0.0, 1.0, null), P("split", "Float", 0.0, 1.0, null), P("chips", "Float", 0.0, 1.0, null), P("angle", "Float", 0.0, 360.0, null), P("stray", "Float", 0.0, 1.0, null), P("bend", "Float", 0.0, 1.0, null), P("torn", "Float", 0.0, 2.0, null), P("chipped", "Float", 0.0, 1.0, null), P("patchy", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("dilate", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("radius", "Length", 0.0, 0.1, null)]);
         Reg("directional_blur", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("angle", "Float", 0.0, 180.0, null), P("length", "Length", 0.0, 0.25, null)]);
-        Reg("distance", 1, "out", [("mask", "Gray")], [], [("out", "Gray")], [P("target", "Enum", null, null, new[] { "zero", "nonzero" })]);
+        Reg("distance", 1, "out", [("mask", "Gray")], [], [("out", "Gray")], [P("target", "Enum", null, null, new[] { "on", "off" })]);
         Reg("div", 1, "out", [("a", "Numeric"), ("b", "Numeric")], [], [("out", "Like(a, b)")], []);
-        Reg("edge_detect", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("width", "Length", 0.001, 0.05, null)]);
+        Reg("edge_detect", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("width", "Length", 0.0, 0.1, null)]);
         Reg("erode", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("radius", "Length", 0.0, 0.1, null)]);
         Reg("fbm", 2, "out", [], [], [("out", "Gray")], [P("basis", "Enum", null, null, new[] { "perlin", "value", "worley" }), P("freq", "Int", 1.0, 256.0, null), P("octaves", "Int", 1.0, 10.0, null), P("gain", "Float", 0.0, 1.0, null), P("mode", "Enum", null, null, new[] { "fbm", "ridged", "billow", "turbulence" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("fbm3d", 1, "out", [("position", "Vec3")], [], [("out", "Gray")], [P("scale", "Float", 0.01, 1000.0, null), P("octaves", "Int", 1.0, 10.0, null), P("gain", "Float", 0.0, 1.0, null), P("mode", "Enum", null, null, new[] { "fbm", "ridged", "billow", "turbulence" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("fill_joints", 1, "height", [("height", "Gray"), ("id", "Id")], [], [("height", "Gray"), ("stone", "Gray"), ("tone", "Gray"), ("film", "Gray"), ("holes", "Gray"), ("fill", "Gray")], [P("size", "Length", 0.005, 0.3, null), P("fill", "Float", 0.0, 1.0, null), P("smear", "Float", 0.0, 1.0, null), P("shrunk", "Float", 0.0, 1.0, null), P("sandy", "Float", 0.0, 1.0, null), P("grain", "Length", 0.0005, 0.05, null), P("cracks", "Float", 0.0, 1.0, null), P("film", "Float", 0.0, 1.0, null), P("sag", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("fill_joints", 1, "height", [("height", "Gray"), ("id", "Id")], [], [("height", "Gray"), ("stone", "Gray"), ("tone", "Gray"), ("film", "Gray"), ("holes", "Gray"), ("fill", "Gray")], [P("size", "Length", 0.01, 0.4, null), P("fill", "Float", 0.0, 1.0, null), P("smear", "Float", 0.0, 1.0, null), P("shrunk", "Float", 0.0, 1.0, null), P("sandy", "Float", 0.0, 1.0, null), P("grain", "Length", 0.0005, 0.02, null), P("cracks", "Float", 0.0, 1.0, null), P("film", "Float", 0.0, 1.0, null), P("sag", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("fine_detail", 5, "tone", [], [("id", "Id")], [("tone", "Gray"), ("tint", "Gray"), ("height", "Gray"), ("specks", "Gray"), ("pits", "Gray"), ("cracks", "Gray"), ("bumps", "Gray")], [P("size", "Length", 0.002, 0.5, null), P("specks", "Float", 0.0, 1.0, null), P("pits", "Float", 0.0, 1.0, null), P("cracks", "Float", 0.0, 1.0, null), P("bumps", "Float", 0.0, 1.0, null), P("patchy", "Float", 0.0, 1.0, null), P("vary", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("folded", 1, "height", [], [], [("height", "Gray"), ("crease", "Gray")], [P("count", "IntVec2Param", 1.0, 16.0, null), P("fold", "Float", 0.0, 1.0, null), P("rumple", "Float", 0.0, 1.0, null), P("crumple", "Float", 0.0, 1.0, null), P("stiff", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("fract", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], []);
-        Reg("fractures", 4, "depth", [], [("mask", "Gray")], [("depth", "Gray"), ("dist", "Gray"), ("id", "Id"), ("crack_id", "Id"), ("uv", "Vec2")], [P("mode", "Enum", null, null, new[] { "crack", "shatter", "crackle", "veins" }), P("scale", "Int", 2.0, 128.0, null), P("count", "Int", 1.0, 64.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 1.0, null), P("strands", "Int", 1.0, 8.0, null), P("width", "Length", 0.0005, 0.05, null), P("width_var", "Float", 0.0, 1.0, null), P("wiggle", "Float", 0.0, 1.0, null), P("branches", "Float", 0.0, 1.0, null), P("detail", "Int", 0.0, 5.0, null), P("branch_width", "Float", 0.2, 1.0, null), P("reach", "Length", 0.0, 0.5, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("rough", "Float", 0.0, 1.0, null)]);
-        Reg("gradient", 1, "out", [], [], [("out", "Gray")], [P("mode", "Enum", null, null, new[] { "linear_x", "linear_y", "radial", "mirrored_x", "mirrored_y", "angular" }), P("freq", "IntVec2Param", -64.0, 64.0, null), P("phase", "Float", 0.0, 1.0, null), P("center", "Vec2Param", 0.0, 1.0, null), P("radius", "Length", 0.01, 2.0, null)]);
+        Reg("fractures", 4, "depth", [], [("mask", "Gray")], [("depth", "Gray"), ("dist", "Gray"), ("id", "Id"), ("crack_id", "Id"), ("uv", "Vec2")], [P("mode", "Enum", null, null, new[] { "network", "lines" }), P("scale", "Int", 1.0, 32.0, null), P("count", "Int", 1.0, 8.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 180.0, null), P("strands", "Int", 1.0, 3.0, null), P("width", "Length", 0.0005, 0.05, null), P("width_var", "Float", 0.0, 1.0, null), P("wiggle", "Float", 0.0, 1.0, null), P("branches", "Float", 0.0, 1.0, null), P("detail", "Int", 2.0, 64.0, null), P("branch_width", "Float", 0.0, 1.0, null), P("reach", "Length", 0.0, 0.5, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("rough", "Float", 0.0, 1.0, null)]);
+        Reg("gradient", 1, "out", [], [], [("out", "Gray")], [P("mode", "Enum", null, null, new[] { "linear", "radial" }), P("freq", "IntVec2Param", -16.0, 16.0, null), P("phase", "Float", 0.0, 1.0, null), P("center", "Vec2Param", 0.0, 1.0, null), P("radius", "Length", 0.01, 0.55, null)]);
         Reg("grayscale", 1, "out", [("x", "Color")], [], [("out", "Gray")], []);
         Reg("hex", 4, "height", [], [], [("height", "Gray"), ("id", "Id"), ("edge", "Gray"), ("uv", "Vec2"), ("parity", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("gap", "Length", 0.0, 0.05, null), P("bevel", "Length", 0.0, 0.1, null), P("height_var", "Float", 0.0, 1.0, null), P("wear", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("histogram_scan", 1, "out", [("x", "Gray")], [], [("out", "Gray")], [P("position", "Float", 0.0, 1.0, null), P("contrast", "Float", 0.0, 1.0, null)]);
-        Reg("hsv", 1, "out", [("x", "Color")], [], [("out", "Color")], [P("hue", "Float", -0.5, 0.5, null), P("saturation", "Float", 0.0, 2.0, null), P("value", "Float", 0.0, 2.0, null)]);
-        Reg("interference", 1, "out", [], [], [("out", "Gray")], [P("mode", "Enum", null, null, new[] { "concentric", "swirl", "moire" }), P("sources", "Int", 1.0, 8.0, null), P("freq", "Float", 1.0, 64.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("hsv", 1, "out", [("x", "Color")], [], [("out", "Color")], [P("hue", "Float", -0.5, 0.5, null), P("saturation", "Float", 0.0, 4.0, null), P("value", "Float", 0.0, 4.0, null)]);
+        Reg("interference", 1, "out", [], [], [("out", "Gray")], [P("mode", "Enum", null, null, new[] { "radial", "planar" }), P("sources", "Int", 1.0, 16.0, null), P("freq", "Float", 1.0, 64.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("invert", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], []);
-        Reg("layout", 1, "height", [], [], [("height", "Gray"), ("mask", "Gray"), ("id", "Id"), ("edge", "Gray"), ("dots", "Gray"), ("uv", "Vec2"), ("color", "Color")], [P("parts", "Parts", null, null, null), P("units", "Float", 1.0, 1000.0, null), P("wrap", "Enum", null, null, new[] { "xy", "x", "y", "none" }), P("edge", "Float", 0.0, 1.0, null), P("rim", "Length", 0.0, 0.1, null)]);
+        Reg("layout", 1, "height", [], [], [("height", "Gray"), ("mask", "Gray"), ("id", "Id"), ("edge", "Gray"), ("dots", "Gray"), ("uv", "Vec2"), ("color", "Color")], [P("parts", "Parts", null, null, null), P("units", "Float", 1.0, 16384.0, null), P("wrap", "Enum", null, null, new[] { "none", "x", "y", "both" }), P("edge", "Float", 0.0, 64.0, null), P("rim", "Length", 0.0, 0.1, null)]);
         Reg("levels", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("in_lo", "Float", -1000.0, 1000.0, null), P("in_hi", "Float", -1000.0, 1000.0, null), P("gamma", "Float", 0.1, 10.0, null), P("out_lo", "Float", 0.0, 1.0, null), P("out_hi", "Float", 0.0, 1.0, null)]);
-        Reg("masonry", 8, "height", [], [("id", "Id"), ("back", "Gray")], [("height", "Gray"), ("id", "Id"), ("gap", "Gray"), ("damage", "Gray"), ("film", "Gray"), ("tone", "Gray"), ("uv", "Vec2"), ("units", "Gray"), ("mortar", "Gray"), ("pits", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("style", "Enum", null, null, new[] { "coursed", "rubble", "crazy" }), P("wear", "Float", 0.0, 1.0, null), P("mortar", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("gap", "Length", 0.0, 0.05, null), P("rounding", "Length", 0.0, 0.1, null), P("course_var", "Float", 0.0, 0.8, null), P("length_var", "Float", 0.0, 0.9, null), P("row_offset", "Float", -0.5, 0.5, null), P("height_var", "Float", 0.0, 1.0, null), P("align", "Enum", null, null, new[] { "center", "edge" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("masonry", 8, "height", [], [("id", "Id"), ("back", "Gray")], [("height", "Gray"), ("id", "Id"), ("gap", "Gray"), ("damage", "Gray"), ("film", "Gray"), ("tone", "Gray"), ("uv", "Vec2"), ("units", "Gray"), ("mortar", "Gray"), ("pits", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("style", "Enum", null, null, new[] { "coursed", "rubble" }), P("wear", "Float", 0.0, 1.0, null), P("mortar", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("gap", "Length", 0.0, 0.05, null), P("rounding", "Length", 0.0, 0.05, null), P("course_var", "Float", 0.0, 0.8, null), P("length_var", "Float", 0.0, 0.9, null), P("row_offset", "Float", -0.5, 0.5, null), P("height_var", "Float", 0.0, 1.0, null), P("align", "Enum", null, null, new[] { "center", "edge" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("max", 1, "out", [("a", "Numeric"), ("b", "Numeric")], [], [("out", "Like(a, b)")], []);
         Reg("min", 1, "out", [("a", "Numeric"), ("b", "Numeric")], [], [("out", "Like(a, b)")], []);
-        Reg("mirror", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("axis", "Enum", null, null, new[] { "x", "y" }), P("mode", "Enum", null, null, new[] { "even", "odd" }), P("other_half", "Bool", null, null, null)]);
+        Reg("mirror", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("axis", "Enum", null, null, new[] { "x", "y", "both" }), P("mode", "Enum", null, null, new[] { "half", "flip" }), P("other_half", "Bool", null, null, null)]);
         Reg("mix", 1, "out", [("a", "GrayOrColor"), ("b", "GrayOrColor"), ("t", "Gray")], [], [("out", "Like(a, b)")], []);
         Reg("mix_id", 1, "id", [("a", "Id"), ("b", "Id"), ("t", "Gray")], [], [("id", "Id")], []);
-        Reg("mod", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], [P("by", "Float", 0.01, 100.0, null)]);
+        Reg("mod", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], [P("by", "Float", 0.001, 100.0, null)]);
         Reg("mul", 1, "out", [("a", "Numeric"), ("b", "Numeric")], [], [("out", "Like(a, b)")], []);
         Reg("neg", 1, "out", [("a", "Numeric")], [], [("out", "Like(a)")], []);
         Reg("normal_from_height", 2, "out", [("height", "Gray")], [], [("out", "Color")], [P("relief", "Float", 0.0, 0.5, null), P("convention", "Enum", null, null, new[] { "gl", "dx" }), P("aspect", "Float", 0.01, 100.0, null)]);
         Reg("offset", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("shift", "Vec2Param", -1.0, 1.0, null)]);
-        Reg("palette", 1, "color", [], [("id", "GrayOrId")], [("color", "Color"), ("pick", "Id")], [P("colors", "ColorStops", null, null, null), P("size", "Length", 0.002, 0.2, null), P("detail", "Float", 0.0, 1.0, null), P("grain", "Length", 0.0005, 0.05, null), P("speckle", "Float", 0.0, 1.0, null), P("blend", "Float", 0.0, 1.0, null), P("pieces", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("peel_off", 1, "gone", [], [("height", "Gray"), ("id", "Id"), ("density", "Gray")], [("gone", "Gray"), ("edge", "Gray"), ("height", "Gray"), ("piece", "Id")], [P("amount", "Float", 0.0, 1.0, null), P("size", "Length", 0.005, 0.5, null), P("rough", "Float", 0.0, 1.0, null), P("edges", "Float", 0.0, 1.0, null), P("curl", "Float", 0.0, 1.0, null), P("stretch", "Float", 1.0, 8.0, null), P("direction", "Enum", null, null, new[] { "none", "y", "x" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("perlin", 2, "out", [], [], [("out", "Gray")], [P("freq", "Int", 1.0, 512.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("pick_cells", 1, "mask", [("id", "Id")], [], [("mask", "Gray")], [P("columns", "Int", 1.0, 64.0, null), P("rows", "Int", 1.0, 64.0, null), P("cells", "Cells", null, null, null), P("count", "Int", 0.0, 64.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("pile", 1, "height", [], [], [("height", "Gray"), ("id", "Id"), ("tone", "Gray"), ("gap", "Gray")], [P("count", "Int", 16.0, 200.0, null), P("kind", "Enum", null, null, new[] { "straw", "twigs", "needles", "reeds", "chips" }), P("lean", "Float", 0.0, 1.0, null), P("angle", "Float", -180.0, 180.0, null), P("stray", "Float", 0.0, 1.0, null), P("clump", "Float", 0.0, 1.0, null), P("splay", "Float", 0.0, 1.0, null), P("fibres", "Int", 1.0, 16.0, null), P("twist", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("planks", 3, "height", [], [], [("height", "Gray"), ("id", "Id"), ("edge", "Gray"), ("gap", "Gray"), ("uv", "Vec2"), ("parity", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("length_var", "Float", 0.0, 0.8, null), P("gap", "Length", 0.0, 0.05, null), P("bevel", "Length", 0.0, 0.1, null), P("height_var", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("direction", "Enum", null, null, new[] { "x", "y" }), P("width_var", "Float", 0.0, 0.7, null), P("stagger", "Float", 0.0, 1.0, null), P("joints", "Bool", null, null, null), P("wear", "Float", 0.0, 1.0, null)]);
-        Reg("plants", 2, "height", [], [("density", "Gray")], [("height", "Gray"), ("leaf", "Gray"), ("stem", "Gray"), ("id", "Id"), ("plant", "Id"), ("uv", "Vec2"), ("tip", "Gray"), ("dry", "Gray")], [P("habit", "Enum", null, null, new[] { "tuft", "rosette", "creeping", "moss" }), P("count", "Int", 1.0, 64.0, null), P("size", "Length", 0.01, 0.5, null), P("scale", "Vec2Param", 0.2, 5.0, null), P("leaf", "Length", 0.002, 0.15, null), P("fullness", "Float", 0.0, 1.0, null), P("upright", "Float", 0.0, 1.0, null), P("dead", "Float", 0.0, 1.0, null), P("leaves", "Float", 0.0, 1.0, null), P("lean", "Float", 0.0, 1.0, null), P("angle", "Float", 0.0, 360.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("points", 2, "height", [], [], [("height", "Gray"), ("id", "Id"), ("uv", "Vec2")], [P("positions", "Positions", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "circle", "box", "diamond", "ring", "cross", "polygon" }), P("size", "Length", 0.002, 0.5, null), P("scale", "Vec2Param", 0.1, 4.0, null), P("aspect", "Float", 0.1, 10.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 180.0, null), P("value", "Vec2Param", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "flat", "bevel", "dome", "cone", "bell" }), P("softness", "Float", 0.0, 1.0, null), P("jitter", "Length", 0.0, 0.5, null), P("combine", "Enum", null, null, new[] { "max", "add" }), P("seed", "Seed", 0.0, 4294967295.0, null), P("repeat", "IntVec2Param", 1.0, 64.0, null), P("outline", "Enum", null, null, new[] { "clean", "rough", "broken" }), P("rough", "Float", 0.0, 1.0, null)]);
-        Reg("posterize", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("steps", "Int", 2.0, 64.0, null)]);
-        Reg("pow", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("exponent", "Float", 0.01, 16.0, null)]);
-        Reg("ramp", 1, "out", [("x", "Gray")], [], [("out", "Color")], [P("stops", "ColorStops", null, null, null), P("interpolation", "Enum", null, null, new[] { "linear", "smooth", "constant" })]);
-        Reg("recess", 5, "depth", [], [], [("depth", "Gray"), ("mask", "Gray"), ("surround", "Gray"), ("sill", "Gray"), ("block", "Id"), ("id", "Id"), ("uv", "Vec2")], [P("positions", "Positions", 0.0, 1.0, null), P("size", "Vec2Param", 0.02, 0.9, null), P("shape", "Enum", null, null, new[] { "square", "arch", "round" }), P("rise", "Float", 0.05, 0.5, null), P("repeat", "IntVec2Param", 1.0, 16.0, null), P("uneven", "Float", 0.0, 1.0, null), P("reveal", "Length", 0.0, 0.1, null), P("surround", "Length", 0.0, 0.25, null), P("sill", "Length", 0.0, 0.2, null), P("stones", "Length", 0.01, 0.3, null), P("wear", "Float", 0.0, 1.0, null), P("raised", "Bool", null, null, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("remap", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("from_lo", "Float", -1000.0, 1000.0, null), P("from_hi", "Float", -1000.0, 1000.0, null), P("to_lo", "Float", -1000.0, 1000.0, null), P("to_hi", "Float", -1000.0, 1000.0, null), P("clamp", "Bool", null, null, null)]);
+        Reg("palette", 1, "color", [], [("id", "Id")], [("color", "Color"), ("pick", "Id")], [P("colors", "ColorStops", 0.0, 1.0, null), P("size", "Length", 0.002, 1.0, null), P("detail", "Float", 0.0, 1.0, null), P("grain", "Length", 0.0, 0.05, null), P("speckle", "Float", 0.0, 1.0, null), P("blend", "Float", 0.0, 1.0, null), P("pieces", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("peel_off", 1, "gone", [], [("height", "Gray"), ("id", "Id"), ("density", "Gray")], [("gone", "Gray"), ("edge", "Gray"), ("height", "Gray"), ("piece", "Id")], [P("amount", "Float", 0.0, 1.0, null), P("size", "Length", 0.004, 0.5, null), P("rough", "Float", 0.0, 1.0, null), P("edges", "Float", 0.0, 2.0, null), P("curl", "Float", 0.0, 1.0, null), P("stretch", "Float", 1.0, 12.0, null), P("direction", "Enum", null, null, new[] { "x", "y" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("perlin", 2, "out", [], [], [("out", "Gray")], [P("freq", "Int", 1.0, 256.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("pick_cells", 1, "mask", [("id", "Id")], [], [("mask", "Gray")], [P("columns", "Int", 1.0, 128.0, null), P("rows", "Int", 1.0, 128.0, null), P("cells", "Cells", 0.0, 127.0, null), P("count", "Int", 0.0, 4096.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("pile", 1, "height", [], [], [("height", "Gray"), ("id", "Id"), ("tone", "Gray"), ("gap", "Gray")], [P("count", "Int", 2.0, 1024.0, null), P("kind", "Enum", null, null, new[] { "cut", "loop" }), P("lean", "Float", 0.0, 1.0, null), P("angle", "Float", 0.0, 360.0, null), P("stray", "Float", 0.0, 1.0, null), P("clump", "Float", 0.0, 1.0, null), P("splay", "Float", 0.0, 1.0, null), P("fibres", "Int", 2.0, 64.0, null), P("twist", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("planks", 3, "height", [], [], [("height", "Gray"), ("id", "Id"), ("edge", "Gray"), ("gap", "Gray"), ("uv", "Vec2"), ("parity", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("length_var", "Float", 0.0, 0.9, null), P("gap", "Length", 0.0, 0.05, null), P("bevel", "Length", 0.0, 0.1, null), P("height_var", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("direction", "Enum", null, null, new[] { "x", "y" }), P("width_var", "Float", 0.0, 0.8, null), P("stagger", "Float", 0.0, 1.0, null), P("joints", "Bool", null, null, null), P("wear", "Float", 0.0, 1.0, null)]);
+        Reg("plants", 2, "height", [], [("density", "Gray")], [("height", "Gray"), ("leaf", "Gray"), ("stem", "Gray"), ("id", "Id"), ("plant", "Id"), ("uv", "Vec2"), ("tip", "Gray"), ("dry", "Gray")], [P("habit", "Enum", null, null, new[] { "grass", "creeper", "rosette", "litter" }), P("count", "Int", 1.0, 20000.0, null), P("size", "Length", 0.005, 0.2, null), P("scale", "Vec2Param", 0.05, 1.0, null), P("leaf", "Length", 0.0005, 0.1, null), P("fullness", "Float", 0.0, 1.0, null), P("upright", "Float", 0.0, 1.0, null), P("dead", "Float", 0.0, 1.0, null), P("leaves", "Float", 0.0, 1.0, null), P("lean", "Float", 0.0, 1.0, null), P("angle", "Float", 0.0, 360.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("points", 2, "height", [], [], [("height", "Gray"), ("id", "Id"), ("uv", "Vec2")], [P("positions", "Positions", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "disc", "square", "line", "star", "leaf", "pebble", "chip", "footprint", "tuft" }), P("size", "Length", 0.001, 0.2, null), P("scale", "Vec2Param", 0.0, 1.0, null), P("aspect", "Float", 0.02, 1.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 360.0, null), P("value", "Vec2Param", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "flat", "dome", "cone" }), P("softness", "Float", 0.0, 1.0, null), P("jitter", "Length", 0.0, 0.1, null), P("combine", "Enum", null, null, new[] { "max", "add" }), P("seed", "Seed", 0.0, 4294967295.0, null), P("repeat", "IntVec2Param", 1.0, 64.0, null), P("outline", "Enum", null, null, new[] { "auto", "clean", "natural" }), P("rough", "Float", 0.0, 1.0, null)]);
+        Reg("posterize", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("steps", "Int", 2.0, 256.0, null)]);
+        Reg("pow", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("exponent", "Float", 0.0, 8.0, null)]);
+        Reg("ramp", 1, "out", [("x", "Gray")], [], [("out", "Color")], [P("stops", "ColorStops", 0.0, 1.0, null), P("interpolation", "Enum", null, null, new[] { "linear", "smooth", "constant" })]);
+        Reg("recess", 5, "depth", [], [], [("depth", "Gray"), ("mask", "Gray"), ("surround", "Gray"), ("sill", "Gray"), ("block", "Id"), ("id", "Id"), ("uv", "Vec2")], [P("positions", "Positions", 0.0, 1.0, null), P("size", "Vec2Param", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "rect", "arch", "round" }), P("rise", "Float", 0.0, 1.0, null), P("repeat", "IntVec2Param", 1.0, 32.0, null), P("uneven", "Float", 0.0, 1.0, null), P("reveal", "Length", 0.0, 0.1, null), P("surround", "Length", 0.0, 0.2, null), P("sill", "Length", 0.0, 0.1, null), P("stones", "Length", 0.0, 0.3, null), P("wear", "Float", 0.0, 1.0, null), P("raised", "Bool", null, null, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("remap", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("from_lo", "Float", -10.0, 10.0, null), P("from_hi", "Float", -10.0, 10.0, null), P("to_lo", "Float", -10.0, 10.0, null), P("to_hi", "Float", -10.0, 10.0, null), P("clamp", "Bool", null, null, null)]);
         Reg("repeat", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("count", "Int", 1.0, 16.0, null)]);
-        Reg("rings", 1, "out", [], [], [("out", "Gray")], [P("shape", "Enum", null, null, new[] { "circle", "square", "diamond" }), P("freq", "Float", 1.0, 64.0, null), P("center", "Vec2Param", 0.0, 1.0, null), P("phase", "Float", 0.0, 1.0, null), P("softness", "Float", 0.0, 0.5, null)]);
-        Reg("rocks", 3, "height", [], [("density", "Gray")], [("height", "Gray"), ("id", "Id"), ("face", "Id"), ("ground", "Gray"), ("large", "Gray"), ("uv", "Vec2")], [P("size", "Length", 0.01, 0.4, null), P("smallest", "Length", 0.002, 0.4, null), P("large", "Float", 0.0, 1.0, null), P("amount", "Float", 0.0, 2.0, null), P("patchy", "Float", 0.0, 1.0, null), P("chunky", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("rounding", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("rings", 1, "out", [], [], [("out", "Gray")], [P("shape", "Enum", null, null, new[] { "sine", "triangle", "saw", "square" }), P("freq", "Float", 0.5, 64.0, null), P("center", "Vec2Param", 0.0, 1.0, null), P("phase", "Float", 0.0, 1.0, null), P("softness", "Float", 0.0, 0.5, null)]);
+        Reg("rocks", 3, "height", [], [("density", "Gray")], [("height", "Gray"), ("id", "Id"), ("face", "Id"), ("ground", "Gray"), ("large", "Gray"), ("uv", "Vec2")], [P("size", "Length", 0.004, 0.2, null), P("smallest", "Length", 0.0015, 0.1, null), P("large", "Float", 0.0, 1.0, null), P("amount", "Float", 0.0, 1.0, null), P("patchy", "Float", 0.0, 1.0, null), P("chunky", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("rounding", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("rotate90", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("turns", "Int", 0.0, 3.0, null)]);
-        Reg("rub_off", 1, "coat", [("height", "Gray")], [("area", "Gray"), ("hole", "Gray"), ("id", "Id"), ("density", "Gray")], [("coat", "Gray"), ("thin", "Gray"), ("height", "Gray")], [P("amount", "Float", 0.0, 1.0, null), P("size", "Length", 0.005, 0.3, null), P("patch", "Length", 0.01, 0.5, null), P("tops", "Float", 0.0, 1.0, null), P("patchy", "Float", 0.0, 1.0, null), P("edge", "Length", 0.0, 0.08, null), P("thick", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("scatter", 3, "height", [], [("stamp", "Gray"), ("density", "Gray"), ("value_from", "Gray")], [("height", "Gray"), ("id", "Id"), ("uv", "Vec2")], [P("count", "Int", 1.0, 200.0, null), P("evenness", "Float", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "circle", "box", "diamond", "ring", "cross", "polygon" }), P("size", "Length", 0.002, 0.5, null), P("scale", "Vec2Param", 0.1, 4.0, null), P("aspect", "Float", 0.1, 10.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 180.0, null), P("value", "Vec2Param", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "flat", "bevel", "dome", "cone", "bell" }), P("softness", "Float", 0.0, 1.0, null), P("combine", "Enum", null, null, new[] { "max", "add" }), P("stamp_grid", "Int", 1.0, 16.0, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("outline", "Enum", null, null, new[] { "clean", "rough", "broken" }), P("rough", "Float", 0.0, 1.0, null)]);
-        Reg("scratches", 3, "out", [], [("density", "Gray")], [("out", "Gray")], [P("count", "Int", 1.0, 200.0, null), P("bundle_size", "Int", 1.0, 12.0, null), P("bundle_width", "Length", 0.0, 0.1, null), P("fan", "Float", 0.0, 1.0, null), P("length", "Vec2Param", 0.01, 1.0, null), P("width", "Length", 0.0002, 0.05, null), P("width_var", "Float", 0.0, 1.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 180.0, null), P("depth", "Vec2Param", 0.0, 1.0, null), P("taper", "Float", 0.0, 1.0, null), P("curve", "Float", 0.0, 1.0, null), P("breakup", "Float", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "v", "u", "raised" }), P("rough", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("scratches3d", 1, "out", [("position", "Vec3"), ("normal", "Vec3")], [], [("out", "Gray"), ("id", "Gray")], [P("density", "Float", 1.0, 100.0, null), P("length", "Vec2Param", 0.01, 1.0, null), P("width", "Float", 0.002, 0.1, null), P("depth", "Vec2Param", 0.0, 1.0, null), P("direction", "Vec3Param", -1.0, 1.0, null), P("spread", "Float", 0.0, 1.0, null), P("bundle_size", "Int", 1.0, 12.0, null), P("bundle_width", "Float", 0.0, 0.1, null), P("fan", "Float", 0.0, 1.0, null), P("breakup", "Float", 0.0, 1.0, null), P("taper", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("seep", 1, "out", [("source", "Gray")], [("length_by", "Gray")], [("out", "Gray"), ("mask", "Gray"), ("front", "Gray"), ("height", "Gray")], [P("angle", "Float", -180.0, 180.0, null), P("length", "Length", 0.005, 0.8, null), P("fingers", "Float", 0.0, 1.0, null), P("finger_width", "Length", 0.001, 0.05, null), P("edge", "Float", 0.0, 1.0, null), P("falloff", "Float", 0.1, 4.0, null), P("front_width", "Length", 0.001, 0.05, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("sewn_seam", 1, "height", [], [], [("height", "Gray"), ("thread", "Gray"), ("band", "Gray"), ("line", "Gray"), ("id", "Id")], [P("count", "Int", 1.0, 8.0, null), P("at", "Float", 0.0, 1.0, null), P("direction", "Enum", null, null, new[] { "y", "x" }), P("kind", "Enum", null, null, new[] { "topstitch", "overlock", "french" }), P("width", "Length", 0.002, 0.1, null), P("rows", "Int", 1.0, 2.0, null), P("stitch", "Length", 0.002, 0.06, null), P("thread", "Length", 0.0005, 0.02, null), P("pucker", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("worn", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("shape", 1, "mask", [], [], [("mask", "Gray"), ("sdf", "Gray")], [P("shape", "Enum", null, null, new[] { "circle", "box", "diamond", "polygon", "star" }), P("size", "Vec2Param", 0.01, 1.0, null), P("sides", "Int", 3.0, 16.0, null), P("star_depth", "Float", 0.1, 0.9, null), P("roundness", "Float", 0.0, 0.5, null), P("rotation", "Float", -180.0, 180.0, null), P("center", "Vec2Param", 0.0, 1.0, null), P("softness", "Length", 0.0, 0.5, null)]);
-        Reg("sharpen", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("amount", "Float", 0.0, 4.0, null), P("radius", "Length", 0.001, 0.05, null), P("clamp", "Bool", null, null, null)]);
+        Reg("rub_off", 1, "coat", [("height", "Gray")], [("area", "Gray"), ("hole", "Gray"), ("id", "Id"), ("density", "Gray")], [("coat", "Gray"), ("thin", "Gray"), ("height", "Gray")], [P("amount", "Float", 0.0, 1.0, null), P("size", "Length", 0.0005, 0.1, null), P("patch", "Length", 0.005, 1.0, null), P("tops", "Float", 0.0, 2.0, null), P("patchy", "Float", 0.0, 2.0, null), P("edge", "Length", 0.0, 0.1, null), P("thick", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("scatter", 3, "height", [], [("stamp", "Gray"), ("density", "Gray"), ("value_from", "Gray")], [("height", "Gray"), ("id", "Id"), ("uv", "Vec2")], [P("count", "Int", 1.0, 20000.0, null), P("evenness", "Float", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "disc", "square", "line", "star", "leaf", "pebble", "chip", "footprint", "tuft" }), P("size", "Length", 0.001, 0.2, null), P("scale", "Vec2Param", 0.0, 1.0, null), P("aspect", "Float", 0.02, 1.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 360.0, null), P("value", "Vec2Param", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "flat", "dome", "cone" }), P("softness", "Float", 0.0, 1.0, null), P("combine", "Enum", null, null, new[] { "max", "add" }), P("stamp_grid", "Int", 1.0, 4.0, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("outline", "Enum", null, null, new[] { "auto", "clean", "natural" }), P("rough", "Float", 0.0, 1.0, null)]);
+        Reg("scratches", 3, "out", [], [("density", "Gray")], [("out", "Gray")], [P("count", "Int", 1.0, 5000.0, null), P("bundle_size", "Int", 1.0, 64.0, null), P("bundle_width", "Length", 0.0, 0.2, null), P("fan", "Float", 0.0, 45.0, null), P("length", "Vec2Param", 0.0, 0.5, null), P("width", "Length", 0.0005, 0.1, null), P("width_var", "Float", 0.0, 1.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 360.0, null), P("depth", "Vec2Param", 0.0, 1.0, null), P("taper", "Float", 0.0, 1.0, null), P("curve", "Float", 0.0, 1.0, null), P("breakup", "Float", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "v", "round" }), P("rough", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("scratches3d", 1, "out", [("position", "Vec3"), ("normal", "Vec3")], [], [("out", "Gray"), ("id", "Gray")], [P("density", "Float", 0.0, 20000.0, null), P("length", "Vec2Param", 0.001, 2.0, null), P("width", "Float", 5e-05, 0.05, null), P("depth", "Vec2Param", 0.0, 1.0, null), P("direction", "Vec3Param", -1.0, 1.0, null), P("spread", "Float", 0.0, 180.0, null), P("bundle_size", "Int", 1.0, 32.0, null), P("bundle_width", "Float", 0.0, 0.1, null), P("fan", "Float", 0.0, 45.0, null), P("breakup", "Float", 0.0, 1.0, null), P("taper", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("seep", 1, "out", [("source", "Gray")], [("length_by", "Gray")], [("out", "Gray"), ("mask", "Gray"), ("front", "Gray"), ("height", "Gray")], [P("angle", "Float", -180.0, 180.0, null), P("length", "Length", 0.0, 0.5, null), P("fingers", "Float", 0.0, 1.0, null), P("finger_width", "Length", 0.002, 0.1, null), P("edge", "Float", 0.0, 1.0, null), P("falloff", "Float", 0.0, 4.0, null), P("front_width", "Length", 0.0005, 0.05, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("sewn_seam", 1, "height", [], [], [("height", "Gray"), ("thread", "Gray"), ("band", "Gray"), ("line", "Gray"), ("id", "Id")], [P("count", "Int", 1.0, 32.0, null), P("at", "Float", 0.0, 1.0, null), P("direction", "Enum", null, null, new[] { "across", "down" }), P("kind", "Enum", null, null, new[] { "lap", "felled", "piping", "butt" }), P("width", "Length", 0.001, 0.2, null), P("rows", "Int", 0.0, 4.0, null), P("stitch", "Length", 0.001, 0.2, null), P("thread", "Length", 0.0002, 0.05, null), P("pucker", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("worn", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("shape", 1, "mask", [], [], [("mask", "Gray"), ("sdf", "Gray")], [P("shape", "Enum", null, null, new[] { "disc", "rectangle", "rounded_rect", "polygon", "star", "ellipse", "lozenge" }), P("size", "Vec2Param", 0.0, 1.0, null), P("sides", "Int", 3.0, 12.0, null), P("star_depth", "Float", 0.0, 1.0, null), P("roundness", "Float", 0.0, 1.0, null), P("rotation", "Float", -180.0, 180.0, null), P("center", "Vec2Param", 0.0, 1.0, null), P("softness", "Length", 0.0, 0.1, null)]);
+        Reg("sharpen", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("amount", "Float", 0.0, 10.0, null), P("radius", "Length", 0.0, 0.02, null), P("clamp", "Bool", null, null, null)]);
         Reg("shrink", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], [P("factor", "Int", 1.0, 8.0, null)]);
         Reg("shrink_id", 1, "out", [("x", "Id")], [], [("out", "Id")], [P("factor", "Int", 1.0, 8.0, null)]);
         Reg("shrink_normal", 1, "out", [("x", "Vec3")], [], [("out", "Vec3")], [P("factor", "Int", 1.0, 8.0, null)]);
         Reg("shrink_surface", 1, "albedo", [("albedo", "Color"), ("opacity", "Gray"), ("normal", "Vec3"), ("roughness", "Gray"), ("metallic", "Gray")], [], [("albedo", "Color"), ("opacity", "Gray"), ("normal", "Vec3"), ("roughness", "Gray"), ("metallic", "Gray")], [P("factor", "Int", 1.0, 8.0, null)]);
         Reg("sin", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], []);
-        Reg("slope_blur", 1, "out", [("x", "GrayOrColor"), ("slope", "Gray")], [], [("out", "Like(x)")], [P("intensity", "Length", 0.0, 0.25, null), P("samples", "Int", 4.0, 32.0, null), P("mode", "Enum", null, null, new[] { "blur", "min", "max" })]);
-        Reg("smear", 1, "out", [("x", "GrayOrColor")], [("length_by", "Gray")], [("out", "Like(x)")], [P("angle", "Float", -180.0, 180.0, null), P("length", "Length", 0.0, 0.5, null), P("falloff", "Float", 0.1, 4.0, null), P("mode", "Enum", null, null, new[] { "fade", "smear" }), P("length_at", "Enum", null, null, new[] { "here", "start" })]);
+        Reg("slope_blur", 1, "out", [("x", "GrayOrColor"), ("slope", "Gray")], [], [("out", "Like(x)")], [P("intensity", "Length", -0.1, 0.1, null), P("samples", "Int", 1.0, 32.0, null), P("mode", "Enum", null, null, new[] { "average", "min", "max" })]);
+        Reg("smear", 1, "out", [("x", "GrayOrColor")], [("length_by", "Gray")], [("out", "Like(x)")], [P("angle", "Float", -180.0, 180.0, null), P("length", "Length", 0.0, 0.5, null), P("falloff", "Float", 0.0, 4.0, null), P("mode", "Enum", null, null, new[] { "max", "average" }), P("length_at", "Enum", null, null, new[] { "tail", "mark" })]);
         Reg("smoothstep", 2, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("lo", "Float", -1000.0, 1000.0, null), P("hi", "Float", -1000.0, 1000.0, null)]);
         Reg("split", 1, "r", [("x", "Color")], [], [("r", "Gray"), ("g", "Gray"), ("b", "Gray")], []);
         Reg("split_vec2", 1, "x", [("v", "Vec2")], [], [("x", "Gray"), ("y", "Gray")], []);

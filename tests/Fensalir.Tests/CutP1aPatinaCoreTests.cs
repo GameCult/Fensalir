@@ -163,6 +163,55 @@ public sealed class CutP1aPatinaCoreTests
         Assert.DoesNotContain("n70:nrm_enc", dirty);
         Assert.DoesNotContain("n70:nrm", dirty);
         Assert.DoesNotContain("n70:ao", dirty);
+
+        // 5. Float32 NodeKey stability: overriding 'wear' to its nominal JSON value (0.15f) yields 0 dirty nodes.
+        var planSame = PatinaGraphPlanner.BuildPlan(
+            graph,
+            512,
+            scalarOverrides: new Dictionary<string, float> { ["wear"] = 0.15f });
+        var dirtySame = PatinaGraphPlanner.ComputeDirtyNodes(planBase, planSame);
+        Assert.Empty(dirtySame);
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void PatinaIr_AcceptsPresetTrickyNodeParameters()
+    {
+        const string trickyPresetsJson = """
+            {
+              "patina_ir": 1,
+              "kind": "material",
+              "seed": 42,
+              "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "scratches", "version": 3, "params": { "count": 400, "fan": 6, "profile": "round", "seed": 1 }, "inputs": {} },
+                { "id": "n1", "type": "scatter", "version": 3, "params": { "count": 900, "shape": "disc", "outline": "natural", "seed": 2 }, "inputs": {} },
+                { "id": "n2", "type": "points", "version": 2, "params": { "positions": [[0.2, 0.3], [0.7, 0.8]], "shape": "disc", "profile": "dome", "seed": 3 }, "inputs": {} },
+                { "id": "n3", "type": "fractures", "version": 4, "params": { "mode": "network", "scale": 8, "strands": 2, "detail": 16, "seed": 4 }, "inputs": {} },
+                { "id": "n4", "type": "layout", "version": 1, "params": { "parts": [], "units": 2048, "wrap": "both", "edge": 8.0 }, "inputs": {} },
+                { "id": "n5", "type": "rocks", "version": 3, "params": { "size": 0.05, "smallest": 0.0018, "seed": 5 }, "inputs": {} },
+                { "id": "n6", "type": "sewn_seam", "version": 1, "params": { "direction": "across", "kind": "felled", "rows": 2, "seed": 6 }, "inputs": {} },
+                { "id": "n7", "type": "shape", "version": 1, "params": { "shape": "lozenge", "size": [0.4, 0.2] }, "inputs": {} },
+                { "id": "n8", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n0.out", "b": "n1.height" } },
+                { "id": "n9", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n2.height", "b": "n3.depth" } },
+                { "id": "n10", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n4.height", "b": "n5.height" } },
+                { "id": "n11", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n6.height", "b": "n7.mask" } },
+                { "id": "n12", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n8.out", "b": "n9.out" } },
+                { "id": "n13", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n10.out", "b": "n11.out" } },
+                { "id": "n14", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n12.out", "b": "n13.out" } },
+                { "id": "n15", "type": "surface", "version": 1, "params": {}, "inputs": { "height": "n14.out" } },
+                { "id": "n16", "type": "material", "version": 1, "params": { "relief": 0.02, "wrap": true, "ao_radius": 0.05, "tile_size": [2.0, 2.5] }, "inputs": { "stack": "n15.out" } }
+              ],
+              "outputs": {}
+            }
+            """;
+
+        var graph = PatinaGraph.LoadIrJson(trickyPresetsJson);
+        Assert.NotNull(graph.Material);
+        var nrmEnc = graph.Nodes.Single(n => n.Id == "n16:nrm_enc");
+        Assert.Equal(1.25d, Convert.ToDouble(nrmEnc.Params["aspect"]), 5);
+        var plan = PatinaGraphPlanner.BuildPlan(graph, 256);
+        Assert.NotEmpty(plan.Steps);
     }
 
     [Fact]
@@ -255,11 +304,122 @@ public sealed class CutP1aPatinaCoreTests
         Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(validGraph, 0));
         Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(validGraph, 4096));
 
-        // 6. NaN/Inf/out-of-bounds overrides fail loudly.
+        // 6. NaN/Inf/out-of-bounds overrides fail loudly (both scalar and color).
         Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(
             validGraph, 256, new Dictionary<string, float> { ["wear"] = float.NaN }));
         Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(
             validGraph, 256, new Dictionary<string, float> { ["wear"] = 1.5f }));
+
+        var colorGraph = PatinaGraph.LoadIrJson(
+            validGraphJson,
+            [new PatinaParamBinding("patina_tint", "n63.value", 0.0f, 1.0f)]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(
+            colorGraph, 256, colorOverrides: new Dictionary<string, Vector3> { ["patina_tint"] = new(float.NaN, 0.5f, 0.5f) }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(
+            colorGraph, 256, colorOverrides: new Dictionary<string, Vector3> { ["patina_tint"] = new(1.2f, 0.5f, 0.5f) }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => PatinaGraphPlanner.BuildPlan(
+            colorGraph, 256, colorOverrides: new Dictionary<string, Vector3> { ["patina_tint"] = new(0.5f, -0.1f, 0.5f) }));
+
+        // 7. Unknown material param & invalid tile_size fail loudly.
+        const string unknownMatParamJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "surface", "version": 1, "params": {}, "inputs": {} },
+                { "id": "n1", "type": "material", "version": 1, "params": { "bogus_flag": true }, "inputs": { "stack": "n0.out" } }
+              ],
+              "outputs": { "albedo": "n1.albedo" }
+            }
+            """;
+        var exMatParam = Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(unknownMatParamJson));
+        Assert.Contains("n1", exMatParam.Message);
+        Assert.Contains("bogus_flag", exMatParam.Message);
+
+        const string badTileSizeRangeJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "surface", "version": 1, "params": {}, "inputs": {} },
+                { "id": "n1", "type": "material", "version": 1, "params": { "tile_size": 0.0001 }, "inputs": { "stack": "n0.out" } }
+              ],
+              "outputs": { "albedo": "n1.albedo" }
+            }
+            """;
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(badTileSizeRangeJson));
+
+        const string badTileSizeAspectJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "surface", "version": 1, "params": {}, "inputs": {} },
+                { "id": "n1", "type": "material", "version": 1, "params": { "tile_size": [0.1, 20.0] }, "inputs": { "stack": "n0.out" } }
+              ],
+              "outputs": { "albedo": "n1.albedo" }
+            }
+            """;
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(badTileSizeAspectJson));
+
+        // 8. Surface channel type mismatches fail loudly (Color->roughness, Gray->albedo).
+        const string badSurfaceRoughnessJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "const_color", "version": 1, "params": { "value": [0.5, 0.5, 0.5] }, "inputs": {} },
+                { "id": "n1", "type": "surface", "version": 1, "params": {}, "inputs": { "roughness": "n0.out" } },
+                { "id": "n2", "type": "material", "version": 1, "params": {}, "inputs": { "stack": "n1.out" } }
+              ],
+              "outputs": { "roughness": "n2.roughness" }
+            }
+            """;
+        var exSurfRough = Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(badSurfaceRoughnessJson));
+        Assert.Contains("n1", exSurfRough.Message);
+        Assert.Contains("roughness", exSurfRough.Message);
+
+        const string badSurfaceAlbedoJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "const_gray", "version": 1, "params": { "value": 0.5 }, "inputs": {} },
+                { "id": "n1", "type": "surface", "version": 1, "params": {}, "inputs": { "albedo": "n0.out" } },
+                { "id": "n2", "type": "material", "version": 1, "params": {}, "inputs": { "stack": "n1.out" } }
+              ],
+              "outputs": { "albedo": "n2.albedo" }
+            }
+            """;
+        var exSurfAlb = Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(badSurfaceAlbedoJson));
+        Assert.Contains("n1", exSurfAlb.Message);
+        Assert.Contains("albedo", exSurfAlb.Message);
+
+        // 9. Non-string Enum param fails loudly.
+        const string badEnumTypeJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "fbm", "version": 2, "params": { "basis": 123, "freq": 4, "octaves": 4, "gain": 0.5, "mode": "fbm", "seed": 1 }, "inputs": {} }
+              ],
+              "outputs": { "height": "n0.out" }
+            }
+            """;
+        var exEnum = Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(badEnumTypeJson));
+        Assert.Contains("n0", exEnum.Message);
+        Assert.Contains("basis", exEnum.Message);
+
+        // 10. Out-of-range layer opacity fails loudly.
+        const string badLayerOpacityJson = """
+            {
+              "patina_ir": 1, "kind": "material", "seed": 0, "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "surface", "version": 1, "params": {}, "inputs": {} },
+                { "id": "n1", "type": "surface", "version": 1, "params": {}, "inputs": {} },
+                { "id": "n2", "type": "layer", "version": 1, "params": { "name": "coat", "height": { "mode": "keep" }, "opacity": 1.5 }, "inputs": { "below": "n0.out", "surface": "n1.out" } },
+                { "id": "n3", "type": "material", "version": 1, "params": {}, "inputs": { "stack": "n2.stack" } }
+              ],
+              "outputs": { "albedo": "n3.albedo" }
+            }
+            """;
+        var exOpacity = Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(badLayerOpacityJson));
+        Assert.Contains("n2", exOpacity.Message);
+        Assert.Contains("opacity", exOpacity.Message);
     }
 
     private const string Building00CrepisPlasterIrJson = """
@@ -515,6 +675,18 @@ public sealed class CutP1aPatinaGpuTests
 
         var slot = frameRing.BeginFrame();
         using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+        // Regression checks: partial mipCount and invalid descriptor handles must throw WITHOUT mutating cmd or texture.State.
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            mipGen.RecordGenerateMips(cmd, srgbTex, size, size, mipCount - 1u, PatinaMipMode.SrgbRgba, srgbSrvs, srgbUavs));
+        Assert.Equal(ResourceStates.Common, srgbTex.State);
+
+        var savedSrv = srgbSrvs[2];
+        srgbSrvs[2] = BindlessSrv.Invalid;
+        Assert.Throws<ArgumentException>(() =>
+            mipGen.RecordGenerateMips(cmd, srgbTex, size, size, mipCount, PatinaMipMode.SrgbRgba, srgbSrvs, srgbUavs));
+        Assert.Equal(ResourceStates.Common, srgbTex.State);
+        srgbSrvs[2] = savedSrv;
 
         mipGen.RecordGenerateMips(cmd, srgbTex, size, size, mipCount, PatinaMipMode.SrgbRgba, srgbSrvs, srgbUavs);
         mipGen.RecordGenerateMips(cmd, normalTex, size, size, mipCount, PatinaMipMode.NormalRgba, normalSrvs, normalUavs);

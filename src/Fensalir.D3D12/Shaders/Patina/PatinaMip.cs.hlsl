@@ -21,7 +21,7 @@ ConstantBuffer<PatinaMipRootConstants> gMipRoot : register(b0);
 float3 PatinaUnitNormal(float3 v)
 {
     float lenSq = dot(v, v);
-    if (lenSq < 1e-24f)
+    if (!(lenSq >= 1e-24f))
     {
         return float3(0.0f, 0.0f, 1.0f);
     }

@@ -511,7 +511,7 @@ public static class PatinaGraphPlanner
                             val,
                             $"Override '{name}' = {dv} is outside parameter '{pDecl.Name}' range [{pDecl.Min}, {pDecl.Max}].");
                     }
-                    boxed = dv;
+                    boxed = (double)val;
                 }
 
                 if (!patchesByNode.TryGetValue(resolved.NodeId, out var nodePatch))
@@ -541,6 +541,40 @@ public static class PatinaGraphPlanner
                     throw new ArgumentException(
                         $"Binding '{name}' targets parameter '{resolved.ParamName}' of type '{resolved.ParamType}', which cannot take a Vector3 color override.");
                 }
+
+                var nodeDecl = PatinaNodeCatalog.GetDecl(
+                    graph.Nodes.First(n => n.Id == resolved.NodeId).Type);
+                var pDecl = nodeDecl.ParamsByName[resolved.ParamName];
+
+                void CheckComponent(string axis, float c)
+                {
+                    if (resolved.Binding.Min.HasValue && c < resolved.Binding.Min.Value)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(colorOverrides),
+                            vec,
+                            $"Color override '{name}.{axis}' = {c} is below binding Min ({resolved.Binding.Min.Value}).");
+                    }
+                    if (resolved.Binding.Max.HasValue && c > resolved.Binding.Max.Value)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(colorOverrides),
+                            vec,
+                            $"Color override '{name}.{axis}' = {c} is above binding Max ({resolved.Binding.Max.Value}).");
+                    }
+                    if ((pDecl.Min.HasValue && c < pDecl.Min.Value) ||
+                        (pDecl.Max.HasValue && c > pDecl.Max.Value))
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(colorOverrides),
+                            vec,
+                            $"Color override '{name}.{axis}' = {c} is outside parameter '{pDecl.Name}' range [{pDecl.Min}, {pDecl.Max}].");
+                    }
+                }
+
+                CheckComponent("X", vec.X);
+                CheckComponent("Y", vec.Y);
+                CheckComponent("Z", vec.Z);
 
                 if (!patchesByNode.TryGetValue(resolved.NodeId, out var nodePatch))
                 {
@@ -638,6 +672,11 @@ public static class PatinaGraphPlanner
                         new Vector4((float)PatinaGraph.AsFiniteDouble(node.Params.GetValueOrDefault("hi", 1.0d), node.Id, node.Type, "hi"))),
                     _ => v,
                 };
+                if (!float.IsFinite(res.X) || !float.IsFinite(res.Y) || !float.IsFinite(res.Z) || !float.IsFinite(res.W))
+                {
+                    throw new PatinaIrException(
+                        $"Node '{node.Id}' (type '{node.Type}'): constant-folded arithmetic produced a non-finite value.");
+                }
                 value = new PatinaConstantValue(outType, NormalizeVector(outType, res));
                 return true;
             }
@@ -659,6 +698,11 @@ public static class PatinaGraphPlanner
                 _ => a,
             };
 
+            if (!float.IsFinite(bin.X) || !float.IsFinite(bin.Y) || !float.IsFinite(bin.Z) || !float.IsFinite(bin.W))
+            {
+                throw new PatinaIrException(
+                    $"Node '{node.Id}' (type '{node.Type}'): constant-folded arithmetic produced a non-finite value.");
+            }
             value = new PatinaConstantValue(outType, NormalizeVector(outType, bin));
             return true;
         }

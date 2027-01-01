@@ -100,8 +100,34 @@ public sealed class Cut3aClusterLodTests
         v1Asset.SelectScreenErrorCut(new Vector3(0f, 0f, 2f), pxPerMeterAtUnitDist: 500f, maxScreenErrorPx: 2.0f, cut);
         Assert.Equal([1], cut);
 
-        // Build a synthetic v3 asset with 24-byte vertices and per-tile TileBounds.
-        var v3Bytes = BuildSyntheticTwoLodClod(version: 3, compressPages: false, sourceWindingCcw: false);
+        // Build a synthetic v3 asset with 24-byte vertices and per-tile TileBounds (cluster 1 uses tileIdx = 1).
+        var v3Tile0Min = new Vector3(-2f, -2f, -1f);
+        var v3Tile0Max = new Vector3(2f, 2f, 1f);
+        var v3Tile1Min = new Vector3(10f, 10f, -1f);
+        var v3Tile1Max = new Vector3(22f, 22f, 1f);
+        var v3Page0 = BuildClusterPagePayload([new(-1f, -1f, 0f), new(1f, -1f, 0f), new(0f, 1f, 0f)], [0, 1, 2], Vector3.UnitZ, v3Tile0Min, v3Tile0Max, 24);
+        var v3Page1 = BuildClusterPagePayload([new(10f, 10f, 0f), new(12f, 10f, 0f), new(11f, 12f, 0f)], [0, 1, 2], Vector3.UnitZ, v3Tile1Min, v3Tile1Max, 24);
+        var v3Bytes = SerializeClod(
+            version: 3,
+            compressPages: false,
+            sourceWindingCcw: false,
+            bMin: v3Tile0Min,
+            bMax: v3Tile1Max,
+            rootClusterCount: 2,
+            maxLodLevel: 0,
+            materialCount: 2,
+            tileBounds: [new ClodTileBounds(v3Tile0Min, v3Tile0Max), new ClodTileBounds(v3Tile1Min, v3Tile1Max)],
+            clusters:
+            [
+                new ClodCluster(Vector3.Zero, 2f, 0f, float.PositiveInfinity, Vector3.Zero, 2f, 0, 0, 3, 1, 0, 0),
+                new ClodCluster(new Vector3(11f, 11f, 0f), 2f, 0f, float.PositiveInfinity, new Vector3(11f, 11f, 0f), 2f, 1, 0, 3, 1, 0, 1),
+            ],
+            pageClusterRanges:
+            [
+                (0u, (ushort)1, (ushort)ClodAssetLoader.PageFlagPinnedRoot, 0u),
+                (1u, (ushort)1, (ushort)ClodAssetLoader.PageFlagPinnedRoot, 0u),
+            ],
+            pagePayloads: [v3Page0, v3Page1]);
         using var v3Stream = new MemoryStream(v3Bytes, writable: false);
         var v3Asset = ClodAssetLoader.Open(v3Stream, "synthetic_v3.clod");
 

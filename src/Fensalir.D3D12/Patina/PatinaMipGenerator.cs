@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
+using Fensalir.Contracts;
 using Vortice.Direct3D12;
 
 namespace Fensalir.D3D12.Patina;

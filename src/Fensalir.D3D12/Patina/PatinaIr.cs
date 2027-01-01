@@ -54,7 +54,7 @@ public sealed record PatinaParamBinding(
     float? Min = null,
     float? Max = null);
 
-public sealed class PatinaIrException : InvalidDataException
+public sealed class PatinaIrException : InvalidOperationException
 {
     public PatinaIrException(string message) : base(message) { }
     public PatinaIrException(string message, Exception innerException) : base(message, innerException) { }

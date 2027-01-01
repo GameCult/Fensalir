@@ -267,6 +267,7 @@ void MarchCoarseFogSegment(
     float dStart,
     float dEnd,
     int maxSteps,
+    bool useQuadratic,
     bool hasShadow,
     ShadowDataGpu sd,
     uint lightBufferSrv,
@@ -288,12 +289,21 @@ void MarchCoarseFogSegment(
     }
 
     float safeStart = max(dStart, 0.05f);
-    float ratio = pow(max(clampedEnd / safeStart, 1.0f), 1.0f / float(maxSteps));
+    float ratio = useQuadratic ? 1.0f : pow(max(clampedEnd / safeStart, 1.0f), 1.0f / float(maxSteps));
     float dCur = dStart;
     [loop]
     for (int i = 0; i < maxSteps && dCur < clampedEnd; i++)
     {
-        float dNext = (i == maxSteps - 1) ? clampedEnd : min(max(dCur, safeStart) * ratio, clampedEnd);
+        float dNext;
+        if (useQuadratic)
+        {
+            float t1 = float(i + 1) / float(maxSteps);
+            dNext = (i == maxSteps - 1) ? clampedEnd : dStart + t1 * t1 * (clampedEnd - dStart);
+        }
+        else
+        {
+            dNext = (i == maxSteps - 1) ? clampedEnd : min(max(dCur, safeStart) * ratio, clampedEnd);
+        }
         float ds = max(dNext - dCur, 1e-4f);
         float dMid = dCur + jitter * ds;
         AccumulateNearStep(camPos + rayDir * dMid, dMid * cosFwd, rayDir, ds, dMid * pixelAngle,
@@ -618,6 +628,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
+        bool isNebulaEmissive = (params.HeightFog.Flags & HEIGHT_FOG_FLAG_NEBULA_EMISSIVE) != 0u;
+        int fogSteps = isNebulaEmissive ? (hitBrickAabb ? 6 : 32) : (hitBrickAabb ? 3 : 8);
+
         float dSplit = hasFluidSample ? clamp(dFluidHit, dNearStart, dNearEnd) : dNearEnd;
         uint passCount = hasFluidSample ? 2u : 1u;
         [loop]
@@ -632,28 +645,26 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float segBrickExit = min(dBrickExit, segEnd);
                 bool segHasBrick = hitBrickAabb && (segBrickExit > segBrickEnter + 1e-4f);
 
-                if (segHasBrick)
+                uint fogPhaseCount = (segHasBrick && hasFog && segEnd > segBrickExit) ? 2u : 1u;
+                [loop]
+                for (uint fogPhase = 0u; fogPhase < fogPhaseCount; ++fogPhase)
                 {
-                    if (hasFog && segBrickEnter > segStart)
+                    if (hasFog)
                     {
-                        MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                            segStart, segBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                        float fStart = segHasBrick ? ((fogPhase == 0u) ? segStart : segBrickExit) : segStart;
+                        float fEnd = segHasBrick ? ((fogPhase == 0u) ? segBrickEnter : segEnd) : segEnd;
+                        if (fEnd > fStart)
+                        {
+                            MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                                fStart, fEnd, fogSteps, isNebulaEmissive, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                        }
                     }
 
-                    MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                        segBrickEnter, segBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-
-                    if (hasFog && segEnd > segBrickExit)
+                    if (segHasBrick && fogPhase == 0u)
                     {
-                        MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                            segBrickExit, segEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                        MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                            segBrickEnter, segBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                     }
-                }
-                else if (hasFog)
-                {
-                    int fogSteps = hitBrickAabb ? 3 : 8;
-                    MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
-                        segStart, segEnd, fogSteps, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                 }
             }
 

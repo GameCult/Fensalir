@@ -810,7 +810,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
         velTex[0]!.Transition(commandList, ResourceStates.UnorderedAccess);
         activityBuffers[frameSlotIndex]!.Transition(commandList, ResourceStates.UnorderedAccess);
         vplBuffer!.Transition(commandList, ResourceStates.UnorderedAccess);
-        vplCountBuffer.Transition(commandList, ResourceStates.UnorderedAccess);
+        vplCountBuffer!.Transition(commandList, ResourceStates.UnorderedAccess);
         {
             var rc8 = new ProjectRootConstants
             {

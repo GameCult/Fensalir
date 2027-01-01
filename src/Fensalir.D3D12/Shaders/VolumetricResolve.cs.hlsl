@@ -242,7 +242,7 @@ void MarchFullResBricks(
 
     float dCur = dBrickEnter;
     [loop]
-    for (uint i = 0u; i < 160u && dCur < dBrickExit; i++)
+    for (uint i = 0u; i < 200u && dCur < dBrickExit; i++)
     {
         float3 pos = cam.CameraPos + rayDir * dCur;
         uint hitCascade;
@@ -277,7 +277,7 @@ void MarchFullResBricks(
             {
                 float emitterRadius = max(dProbe.b, 0.25f);
                 float hProbe = saturate(cProbe.r);
-                float skipPad = (hProbe > 0.24f) ? (emitterRadius * 1.48f + 0.28f) : (emitterRadius + 0.14f);
+                float skipPad = (hProbe > 0.24f) ? (emitterRadius * 1.36f + 0.20f) : (emitterRadius + 0.14f);
                 if (dProbe.a * emitterRadius > skipPad)
                 {
                     // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).
@@ -288,16 +288,16 @@ void MarchFullResBricks(
                 }
 
                 // Adaptive height-aware step: coarse empty-space skip outside max warp reach (zero clipping),
-                // fast smoke-only stepping in upper-left plume halo, crisp pre-integrated steps inside flame.
+                // fast smoke-only stepping in upper-left plume halo, crisp 0.022m active step inside flame shell.
                 bool untouched = max(T_brick.x, max(T_brick.y, T_brick.z)) > 0.999f;
                 float distM = dProbe.a * emitterRadius;
                 float warpReach = emitterRadius + lerp(0.09f, 0.21f, hProbe);
                 isCoarseSkip = (distM > warpReach && untouched && hProbe <= 0.24f);
-                ds = isCoarseSkip ? 0.058f : (untouched ? ((distM > warpReach) ? 0.068f : 0.042f) : 0.030f);
+                ds = isCoarseSkip ? 0.058f : (untouched ? ((distM > warpReach) ? 0.068f : 0.032f) : 0.022f);
             }
             else
             {
-                ds = 0.028f;
+                ds = 0.024f;
             }
         }
 
@@ -339,7 +339,7 @@ void MarchFullResBricks(
         prevWarpedDist = curWarpedDist;
         hasPrevWarped = curHasWarped;
 
-        if (max(T_brick.x, max(T_brick.y, T_brick.z)) < 0.065f)
+        if (max(T_brick.x, max(T_brick.y, T_brick.z)) < 0.060f)
         {
             break;
         }

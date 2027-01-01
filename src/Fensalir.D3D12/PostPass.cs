@@ -83,6 +83,18 @@ public sealed unsafe class PostPass : IDisposable
         float bloomIntensity = 0.28f,
         float bloomThreshold = 1.0f,
         float bloomKnee = 0.5f)
+        => Record(commandList, hdrSource, hdrSrv, dstRtv, exposure, bloomIntensity, bloomThreshold, bloomKnee, PostEffectsParams.None);
+
+    public void Record(
+        ID3D12GraphicsCommandList commandList,
+        D3D12TrackedResource hdrSource,
+        BindlessSrv hdrSrv,
+        CpuDescriptorHandle dstRtv,
+        float exposure,
+        float bloomIntensity,
+        float bloomThreshold,
+        float bloomKnee,
+        in PostEffectsParams effects)
     {
         bindless.Bind(commandList);
 
@@ -137,17 +149,51 @@ public sealed unsafe class PostPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(tonemapPso);
 
-        var tc = new TonemapConstants
-        {
-            HdrSrv = hdrSrv.Index,
-            BloomSrv = bloomASrv.Index,
-            SamplerIdx = linearClampSampler.Index,
-            Exposure = exposure,
-            BloomIntensity = bloomIntensity,
-        };
-        commandList.SetGraphicsRoot32BitConstants(0, 8, &tc, 0);
+        var tc = BuildTonemapConstants(
+            hdrSrv.Index,
+            bloomASrv.Index,
+            linearClampSampler.Index,
+            exposure,
+            bloomIntensity,
+            in effects);
+        commandList.SetGraphicsRoot32BitConstants(0, 16, &tc, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
     }
+
+    internal static TonemapConstants BuildTonemapConstants(
+        uint hdrSrv,
+        uint bloomSrv,
+        uint samplerIdx,
+        float exposure,
+        float bloomIntensity,
+        in PostEffectsParams effects)
+    {
+        var blueNoiseIdx = effects.BlueNoiseSrv is { IsValid: true } srv
+            ? srv.Index
+            : BindlessSrv.InvalidIndex;
+
+        return new TonemapConstants
+        {
+            HdrSrv = hdrSrv,
+            BloomSrv = bloomSrv,
+            SamplerIdx = samplerIdx,
+            Exposure = exposure,
+            BloomIntensity = bloomIntensity,
+            FilmGrainIntensity = Math.Clamp(SanitizeFinite(effects.FilmGrainIntensity), 0f, 1f),
+            VignetteIntensity = Math.Clamp(SanitizeFinite(effects.VignetteIntensity), 0f, 1f),
+            VignetteSmoothness = SanitizeFinite(effects.VignetteSmoothness),
+            ScreenWobbleAmplitude = Math.Clamp(SanitizeFinite(effects.ScreenWobbleAmplitude), 0f, 0.25f),
+            ScreenWobbleFrequency = Math.Clamp(SanitizeFinite(effects.ScreenWobbleFrequency), -256f, 256f),
+            ScreenWobblePhase = SanitizeFinite(effects.ScreenWobblePhase),
+            FrameIndex = effects.FrameIndex,
+            TimeSeconds = SanitizeFinite(effects.TimeSeconds),
+            BlueNoiseSrv = blueNoiseIdx,
+            Pad0 = 0u,
+            Pad1 = 0u,
+        };
+    }
+
+    private static float SanitizeFinite(float value) => float.IsFinite(value) ? value : 0f;
 
     private (D3D12TrackedResource Resource, BindlessSrv Srv, BindlessUav Uav) CreateBloomTarget(
         ID3D12Device device,
@@ -215,15 +261,46 @@ public sealed unsafe class PostPass : IDisposable
         float Knee);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct TonemapConstants
+    internal struct TonemapConstants
     {
         public uint HdrSrv;
         public uint BloomSrv;
         public uint SamplerIdx;
         public float Exposure;
         public float BloomIntensity;
+        public float FilmGrainIntensity;
+        public float VignetteIntensity;
+        public float VignetteSmoothness;
+        public float ScreenWobbleAmplitude;
+        public float ScreenWobbleFrequency;
+        public float ScreenWobblePhase;
+        public uint FrameIndex;
+        public float TimeSeconds;
+        public uint BlueNoiseSrv;
         public uint Pad0;
         public uint Pad1;
-        public uint Pad2;
     }
+}
+
+/// <summary>
+/// Optional post-processing effect controls packed into <see cref="PostPass"/> tonemap constants.
+/// Intensities/amplitudes &lt;= 0.001f bypass their corresponding shader branch cleanly.
+/// </summary>
+public readonly record struct PostEffectsParams
+{
+    public float FilmGrainIntensity { get; init; } = 0f;
+    public float VignetteIntensity { get; init; } = 0f;
+    public float VignetteSmoothness { get; init; } = 0.5f;
+    public float ScreenWobbleAmplitude { get; init; } = 0f;
+    public float ScreenWobbleFrequency { get; init; } = 12.0f;
+    public float ScreenWobblePhase { get; init; } = 0f;
+    public uint FrameIndex { get; init; } = 0u;
+    public float TimeSeconds { get; init; } = 0f;
+    public BindlessSrv? BlueNoiseSrv { get; init; } = null;
+
+    public PostEffectsParams()
+    {
+    }
+
+    public static PostEffectsParams None => new();
 }

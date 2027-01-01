@@ -18,6 +18,7 @@ public sealed unsafe class FireworksPass : IDisposable
     public const uint MaxCapacity = 1_048_576u;
     public const uint RealtimeCapacity = 262_144u;
     public const uint DefaultMaxEmitsPerFrame = 65_536u;
+    public const uint MaxDispatchableCapacity = 65_535u * ThreadGroupSize; // 4,194,240 (D3D12 1D Dispatch limit)
     private const uint ThreadGroupSize = 64u;
 
     private readonly BindlessHeap bindless;
@@ -69,18 +70,7 @@ public sealed unsafe class FireworksPass : IDisposable
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
-        if (frameCount < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
-        }
-        if (maxParticles < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxParticles), maxParticles, "maxParticles must be >= 1.");
-        }
-        if (maxEmitsPerFrame < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxEmitsPerFrame), maxEmitsPerFrame, "maxEmitsPerFrame must be >= 1.");
-        }
+        ValidateConstructorArgs(frameCount, maxParticles, maxEmitsPerFrame);
 
         this.frameCount = frameCount;
         this.maxParticles = maxParticles;
@@ -265,6 +255,28 @@ public sealed unsafe class FireworksPass : IDisposable
         }
     }
 
+    internal static void ValidateConstructorArgs(int frameCount, uint maxParticles, uint maxEmitsPerFrame)
+    {
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+        if (maxParticles < 1 || maxParticles > MaxDispatchableCapacity)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxParticles),
+                maxParticles,
+                $"maxParticles must be in [1, {MaxDispatchableCapacity}].");
+        }
+        if (maxEmitsPerFrame < 1 || maxEmitsPerFrame > maxParticles)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxEmitsPerFrame),
+                maxEmitsPerFrame,
+                $"maxEmitsPerFrame must be in [1, {maxParticles}] (<= maxParticles to prevent single-dispatch UAV write-write races).");
+        }
+    }
+
     private static GraphicsPipelineStateDescription CreateDrawPsoDesc(
         ID3D12RootSignature rootSignature,
         byte[] vsBytecode,
@@ -324,6 +336,13 @@ public sealed unsafe class FireworksPass : IDisposable
         highWaterMark = 0;
     }
 
+    /// <summary>
+    /// Records GPU particle clear, ring-scatter emit, physics step, and wave-aggregated compaction.
+    /// Contract: callers must invoke <see cref="RecordStep"/> at most once per
+    /// <paramref name="frameSlotIndex"/> per in-flight frame (before the GPU finishes executing
+    /// the previously submitted command list for that slot), as per-slot upload param/emit buffers
+    /// are overwritten in place.
+    /// </summary>
     public void RecordStep(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
@@ -354,7 +373,7 @@ public sealed unsafe class FireworksPass : IDisposable
         var emitStartSlot = writeCursor;
         if (emitCount > 0u)
         {
-            writeCursor = (writeCursor + emitCount) % maxParticles;
+            writeCursor = (uint)(((ulong)writeCursor + emitCount) % maxParticles);
             highWaterMark = (uint)Math.Min(maxParticles, (ulong)highWaterMark + emitCount);
         }
 

@@ -94,7 +94,7 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
         {
             float dt = max(0.0f, p.DeltaTime);
             float age = st.Age + dt;
-            if (dt > 0.0f && age >= st.MaxLife)
+            if (dt > 0.0f && !(age < st.MaxLife))
             {
                 st.Age = age;
                 st.MaxLife = 0.0f;

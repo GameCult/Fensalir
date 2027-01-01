@@ -87,6 +87,34 @@ public sealed class Cut5bFireworksTests
         Assert.Equal((uint)FireworksSubtype.BurstFlashHalo, halo.Subtype);
         Assert.Equal(Vector3.UnitY, halo.Velocity);
         Assert.Equal(0f, halo.Drag);
+
+        // NaN / Infinity sanitization in PackSeeds and Create* factories
+        var pNonFinite = new FireworksParticleGpu
+        {
+            PackedSeeds = FireworksParticleGpu.PackSeeds(float.NaN, float.PositiveInfinity),
+        };
+        Assert.True(float.IsFinite(pNonFinite.UnpackSeed01()));
+        Assert.True(float.IsFinite(pNonFinite.UnpackSizeRand()));
+        Assert.InRange(pNonFinite.UnpackSeed01(), 0f, 1f);
+        Assert.InRange(pNonFinite.UnpackSizeRand(), 0f, 1f);
+
+        var nanStar = FireworksParticleGpu.CreatePrimaryStar(
+            new Vector3(float.NaN, float.PositiveInfinity, float.NegativeInfinity),
+            new Vector3(float.NegativeInfinity, float.NaN, 5f),
+            color: new Vector3(float.NaN, 1f, float.PositiveInfinity),
+            baseSizeM: float.NaN,
+            maxLifeSec: float.PositiveInfinity,
+            drag: float.NaN,
+            initTemp: float.NegativeInfinity,
+            seed01: float.NaN,
+            sizeRand: float.PositiveInfinity);
+        Assert.True(float.IsFinite(nanStar.Position.X) && float.IsFinite(nanStar.Position.Y) && float.IsFinite(nanStar.Position.Z));
+        Assert.True(float.IsFinite(nanStar.Velocity.X) && float.IsFinite(nanStar.Velocity.Y) && float.IsFinite(nanStar.Velocity.Z));
+        Assert.True(float.IsFinite(nanStar.Color.X) && float.IsFinite(nanStar.Color.Y) && float.IsFinite(nanStar.Color.Z));
+        Assert.True(float.IsFinite(nanStar.MaxLife) && nanStar.MaxLife >= 0.04f);
+        Assert.True(float.IsFinite(nanStar.InitTemp) && nanStar.InitTemp >= 0.05f && nanStar.InitTemp <= 1.0f);
+        Assert.True(float.IsFinite(nanStar.BaseSizeM) && nanStar.BaseSizeM >= 0.05f);
+        Assert.True(float.IsFinite(nanStar.Drag) && nanStar.Drag >= 0f && nanStar.Drag <= 9.5f);
     }
 
     [Fact]
@@ -94,9 +122,15 @@ public sealed class Cut5bFireworksTests
     public void Constructor_ValidatesBounds()
     {
         Assert.Throws<ArgumentNullException>(() => new FireworksPass(null!, null!));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FireworksPass.ValidateConstructorArgs(0, 64, 64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FireworksPass.ValidateConstructorArgs(1, 0, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FireworksPass.ValidateConstructorArgs(1, FireworksPass.MaxDispatchableCapacity + 1, 64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FireworksPass.ValidateConstructorArgs(1, 64, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => FireworksPass.ValidateConstructorArgs(1, 64, 65));
         Assert.Equal(1_048_576u, FireworksPass.MaxCapacity);
         Assert.Equal(262_144u, FireworksPass.RealtimeCapacity);
         Assert.Equal(65_536u, FireworksPass.DefaultMaxEmitsPerFrame);
+        Assert.Equal(4_194_240u, FireworksPass.MaxDispatchableCapacity);
     }
 
     [Fact]
@@ -138,8 +172,10 @@ public sealed class Cut5bFireworksTests
             maxEmitsPerFrame: FireworksPass.DefaultMaxEmitsPerFrame);
 
         Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, frameCount: 0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, maxParticles: 0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, maxEmitsPerFrame: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, maxParticles: 0, maxEmitsPerFrame: 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, maxParticles: FireworksPass.MaxDispatchableCapacity + 1, maxEmitsPerFrame: 64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, maxParticles: 64, maxEmitsPerFrame: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FireworksPass(device, bindless, maxParticles: 64, maxEmitsPerFrame: 65));
 
         var spawns = new FireworksParticleGpu[batchCount];
         for (var i = 0; i < batchCount; i++)
@@ -254,9 +290,9 @@ public sealed class Cut5bFireworksTests
 
         var argsSize = (ulong)Unsafe.SizeOf<GpuParticleIndirectArgs>();
 
-        // 1. Ring wraparound (cap = 64, emit = 100 across two batches of 60 + 40).
+        // 1. Ring wraparound (cap = 64, maxEmits = 64, emit = 100 across two steps of 60 + 40).
         const uint wrapCap = 64;
-        using var wrapPass = new FireworksPass(device, bindless, frameCount: frameRing.FrameCount, maxParticles: wrapCap, maxEmitsPerFrame: 128);
+        using var wrapPass = new FireworksPass(device, bindless, frameCount: frameRing.FrameCount, maxParticles: wrapCap, maxEmitsPerFrame: wrapCap);
         using var wrapArgsRb = CreateReadback(device.Device, argsSize);
 
         var batchA = new FireworksParticleGpu[60];
@@ -350,14 +386,14 @@ public sealed class Cut5bFireworksTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // Clear() zeroes GPU state and resets IndirectArgs.InstanceCount to 0.
+        // Clear() zeroes GPU state and resets IndirectArgs.InstanceCount to 0 even with deltaTime == 0f.
         physPass.Clear();
         Assert.Equal(0u, physPass.HighWaterMark);
         Assert.Equal(0u, physPass.WriteCursor);
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            physPass.RecordStep(cmd, slot.Index, ReadOnlySpan<FireworksParticleGpu>.Empty, deltaTime: 0.016f, simTime: 1.0f);
+            physPass.RecordStep(cmd, slot.Index, ReadOnlySpan<FireworksParticleGpu>.Empty, deltaTime: 0f, simTime: 1.0f);
             physPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyBufferRegion(clearedStateRb, 0, physPass.StateBuffer.Resource, 0, stateBytes);
             physPass.StateBuffer.Transition(cmd, ResourceStates.Common);
@@ -548,6 +584,203 @@ public sealed class Cut5bFireworksTests
         Assert.True(cyanPixels > 10, $"Expected saturated cyan outer stars (> 10 px), got {cyanPixels}");
 
         AssertNoDebugErrors(device);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void PartialFinalWave_RestoreToCommonFalse_AndDepthOcclusion_ZeroGbvErrors()
+    {
+        const uint w = 128;
+        const uint h = 128;
+        const int partialCount = 137; // 2 * 64 + 9 (partial final wave on both 32-wide and 64-wide GPUs)
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var fireworks = new FireworksPass(device, bindless, frameCount: frameRing.FrameCount, maxParticles: 256, maxEmitsPerFrame: 256);
+
+        var spawns = new FireworksParticleGpu[partialCount];
+        for (var i = 0; i < partialCount; i++)
+        {
+            var angle = (i / (float)partialCount) * MathF.Tau;
+            spawns[i] = FireworksParticleGpu.CreatePrimaryStar(
+                new Vector3(0f, 80f, 0f),
+                new Vector3(MathF.Cos(angle) * 40f, MathF.Sin(angle) * 40f, 0f),
+                color: new Vector3(1.0f, 0.45f, 0.15f),
+                baseSizeM: 1.5f,
+                maxLifeSec: 2.0f);
+        }
+        spawns[0] = FireworksParticleGpu.CreateBurstFlashHalo(
+            new Vector3(0f, 80f, 0f),
+            color: new Vector3(1.0f, 0.85f, 0.55f),
+            radiusM: 28f,
+            maxLifeSec: 0.5f);
+
+        using var blocker = CreateBoxMesh(
+            device,
+            bindless,
+            "FireworksDepthWall",
+            new Vector3(25f, 25f, 1f),
+            new Vector3(0.02f, 0.02f, 0.02f),
+            Vector3.Zero);
+
+        var camPos = new Vector3(0f, 80f, 135f);
+        var target = new Vector3(0f, 80f, 0f);
+        var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1f, 0.25f, 1000f);
+        var viewProj = view * proj;
+
+        var argsSize = (ulong)Unsafe.SizeOf<GpuParticleIndirectArgs>();
+        var aliveBytes = (ulong)sizeof(uint) * partialCount;
+        var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+        using var argsRb = CreateReadback(device.Device, argsSize);
+        using var aliveRb = CreateReadback(device.Device, aliveBytes);
+        using var occludedHdrRb = CreateReadback(device.Device, hdrBytes);
+
+        // Step 1: emit 137 particles with restoreToCommon = true.
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fireworks.RecordStep(cmd, slot.Index, spawns, deltaTime: 0.03f, simTime: 0.03f, restoreToCommon: true);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Step 2: restoreToCommon = false -> RecordDraw behind opaque wall -> verify compaction & occlusion.
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            fireworks.RecordStep(cmd, slot.Index, ReadOnlySpan<FireworksParticleGpu>.Empty, deltaTime: 0.03f, simTime: 0.06f, restoreToCommon: false);
+
+            pbrPass.Record(
+                cmd,
+                slot.Index,
+                viewProj,
+                camPos,
+                [new PbrMeshPass.DrawItem(blocker, Matrix4x4.CreateTranslation(0f, 80f, 50f))],
+                new Color4(0f, 0f, 0f, 1f),
+                clearTargets: true);
+
+            var camSrv = pbrPass.GetFrameCameraSrv(slot.Index);
+            fireworks.RecordDraw(cmd, camSrv, pbrPass, simTime: 0.06f);
+
+            CopyTex2D(cmd, pbrPass.HdrColor, occludedHdrRb, hdrFp);
+            fireworks.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(argsRb, 0, fireworks.IndirectArgsBuffer.Resource, 0, argsSize);
+            fireworks.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);
+
+            fireworks.AliveIndicesBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(aliveRb, 0, fireworks.AliveIndicesBuffer.Resource, 0, aliveBytes);
+            fireworks.AliveIndicesBuffer.Transition(cmd, ResourceStates.Common);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        device.WaitForIdle();
+
+        var args = ReadIndirectArgs(argsRb);
+        Assert.Equal((uint)partialCount, args.InstanceCount);
+
+        var seen = new bool[partialCount];
+        var indices = aliveRb.Map<uint>(0, partialCount);
+        try
+        {
+            for (var i = 0; i < partialCount; i++)
+            {
+                var poolIdx = indices[i];
+                Assert.True(poolIdx < (uint)partialCount, $"Out-of-range index {poolIdx}");
+                Assert.False(seen[poolIdx], $"Duplicate index {poolIdx}");
+                seen[poolIdx] = true;
+            }
+        }
+        finally
+        {
+            aliveRb.Unmap(0, null);
+        }
+
+        var pixels = ReadRgba16F(occludedHdrRb, hdrFp, (int)w, (int)h);
+        var centerIdx = ((int)(h / 2) * (int)w + (int)(w / 2)) * 4;
+        Assert.True(pixels[centerIdx + 0] < 0.2f && pixels[centerIdx + 1] < 0.2f && pixels[centerIdx + 2] < 0.2f,
+            $"Expected opaque wall to occlude BurstFlashHalo in Reverse-Z, got ({pixels[centerIdx + 0]:F3}, {pixels[centerIdx + 1]:F3}, {pixels[centerIdx + 2]:F3})");
+        Assert.InRange(pixels[centerIdx + 3], 0.99f, 1.01f);
+
+        AssertNoDebugErrors(device);
+    }
+
+    private static GltfGpuMesh CreateBoxMesh(
+        FensalirDevice device,
+        BindlessHeap bindless,
+        string name,
+        Vector3 halfExtents,
+        Vector3 baseColor,
+        Vector3 emissive)
+    {
+        var hx = halfExtents.X;
+        var hy = halfExtents.Y;
+        var hz = halfExtents.Z;
+
+        var vertices = new PbrVertex[]
+        {
+            new() { Position = new Vector3(-hx, -hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx, -hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx,  hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx,  hy,  hz), Normal = Vector3.UnitZ, Uv = new Vector2(0, 0) },
+            new() { Position = new Vector3( hx, -hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3(-hx, -hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3(-hx,  hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3( hx,  hy, -hz), Normal = -Vector3.UnitZ, Uv = new Vector2(0, 0) },
+            new() { Position = new Vector3( hx, -hy,  hz), Normal = Vector3.UnitX, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx, -hy, -hz), Normal = Vector3.UnitX, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx,  hy, -hz), Normal = Vector3.UnitX, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3( hx,  hy,  hz), Normal = Vector3.UnitX, Uv = new Vector2(0, 0) },
+            new() { Position = new Vector3(-hx, -hy, -hz), Normal = -Vector3.UnitX, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3(-hx, -hy,  hz), Normal = -Vector3.UnitX, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3(-hx,  hy,  hz), Normal = -Vector3.UnitX, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx,  hy, -hz), Normal = -Vector3.UnitX, Uv = new Vector2(0, 0) },
+            new() { Position = new Vector3(-hx,  hy,  hz), Normal = Vector3.UnitY, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx,  hy,  hz), Normal = Vector3.UnitY, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx,  hy, -hz), Normal = Vector3.UnitY, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx,  hy, -hz), Normal = Vector3.UnitY, Uv = new Vector2(0, 0) },
+            new() { Position = new Vector3(-hx, -hy, -hz), Normal = -Vector3.UnitY, Uv = new Vector2(0, 1) },
+            new() { Position = new Vector3( hx, -hy, -hz), Normal = -Vector3.UnitY, Uv = new Vector2(1, 1) },
+            new() { Position = new Vector3( hx, -hy,  hz), Normal = -Vector3.UnitY, Uv = new Vector2(1, 0) },
+            new() { Position = new Vector3(-hx, -hy,  hz), Normal = -Vector3.UnitY, Uv = new Vector2(0, 0) },
+        };
+
+        var indices = new uint[36];
+        for (uint f = 0; f < 6; f++)
+        {
+            var v = f * 4;
+            var i = f * 6;
+            indices[i + 0] = v + 0;
+            indices[i + 1] = v + 1;
+            indices[i + 2] = v + 2;
+            indices[i + 3] = v + 0;
+            indices[i + 4] = v + 2;
+            indices[i + 5] = v + 3;
+        }
+
+        var mat = new PbrMaterialGpu
+        {
+            BaseColorFactor = new Vector4(baseColor, 1.0f),
+            EmissiveFactorAndMetallic = new Vector4(emissive, 0.0f),
+            RoughnessFactor = 0.6f,
+            NormalScale = 1.0f,
+            BaseColorSrv = uint.MaxValue,
+            MetallicRoughnessSrv = uint.MaxValue,
+            NormalSrv = uint.MaxValue,
+            EmissiveSrv = uint.MaxValue,
+            DoubleSided = 0u,
+            AlphaMode = 0u,
+            AlphaCutoff = 0.5f,
+        };
+
+        return GltfMeshLoader.CreateProcedural(device, bindless, name, vertices, indices, mat);
     }
 
     private static void AssertNoDebugErrors(FensalirDevice device)

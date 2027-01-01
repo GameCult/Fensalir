@@ -36,14 +36,20 @@ public struct FireworksParticleGpu
     public uint Subtype;
     public uint PackedSeeds;
 
+    private static float SanitizeFinite(float value, float fallback) =>
+        float.IsFinite(value) ? value : fallback;
+
     /// <summary>
     /// Packs normalized <paramref name="seed01"/> (low 16 bits) and <paramref name="sizeRand"/>
     /// (high 16 bits) into a single 32-bit word with 16-bit precision per channel.
+    /// Non-finite inputs fall back to <c>0.5f</c>.
     /// </summary>
     public static uint PackSeeds(float seed01, float sizeRand)
     {
-        var lo = (uint)Math.Clamp((int)MathF.Round(Math.Clamp(seed01, 0f, 1f) * 65535f), 0, 65535);
-        var hi = (uint)Math.Clamp((int)MathF.Round(Math.Clamp(sizeRand, 0f, 1f) * 65535f), 0, 65535);
+        var safeSeed = SanitizeFinite(seed01, 0.5f);
+        var safeSize = SanitizeFinite(sizeRand, 0.5f);
+        var lo = (uint)Math.Clamp((int)MathF.Round(Math.Clamp(safeSeed, 0f, 1f) * 65535f), 0, 65535);
+        var hi = (uint)Math.Clamp((int)MathF.Round(Math.Clamp(safeSize, 0f, 1f) * 65535f), 0, 65535);
         return lo | (hi << 16);
     }
 
@@ -63,16 +69,29 @@ public struct FireworksParticleGpu
         float seed01,
         float sizeRand)
     {
+        var safePos = new Vector3(
+            SanitizeFinite(position.X, 0f),
+            SanitizeFinite(position.Y, 0f),
+            SanitizeFinite(position.Z, 0f));
+        var safeVel = new Vector3(
+            SanitizeFinite(velocity.X, 0f),
+            SanitizeFinite(velocity.Y, 0f),
+            SanitizeFinite(velocity.Z, 0f));
+        var safeColor = new Vector3(
+            SanitizeFinite(color.X, 0f),
+            SanitizeFinite(color.Y, 0f),
+            SanitizeFinite(color.Z, 0f));
+
         return new FireworksParticleGpu
         {
-            Position = position,
+            Position = safePos,
             Age = 0f,
-            Velocity = velocity,
-            MaxLife = MathF.Max(0.04f, maxLifeSec),
-            Color = color,
-            InitTemp = Math.Clamp(initTemp, 0.05f, 1.0f),
-            BaseSizeM = MathF.Max(0.05f, baseSizeM),
-            Drag = Math.Clamp(drag, 0f, 9.5f),
+            Velocity = safeVel,
+            MaxLife = MathF.Max(0.04f, SanitizeFinite(maxLifeSec, 0.04f)),
+            Color = safeColor,
+            InitTemp = Math.Clamp(SanitizeFinite(initTemp, 1.0f), 0.05f, 1.0f),
+            BaseSizeM = MathF.Max(0.05f, SanitizeFinite(baseSizeM, 0.05f)),
+            Drag = Math.Clamp(SanitizeFinite(drag, 0f), 0f, 9.5f),
             Subtype = (uint)subtype,
             PackedSeeds = PackSeeds(seed01, sizeRand),
         };

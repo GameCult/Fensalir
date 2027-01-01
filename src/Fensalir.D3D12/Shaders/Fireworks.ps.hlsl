@@ -30,7 +30,7 @@ float4 main(PsIn input) : SV_Target0
     float stretchRatio = input.AgeTempStretchFade.z;
     float camFade = input.AgeTempStretchFade.w;
 
-    if (camFade < 0.02f || temp < 0.01f)
+    if (!(temp >= 0.01f) || !(camFade >= 0.02f))
     {
         discard;
     }

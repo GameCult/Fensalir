@@ -1990,14 +1990,14 @@ public sealed class Win32Window : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct POINT
+    internal struct POINT
     {
         public int x;
         public int y;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct RECT
+    internal struct RECT
     {
         public int left;
         public int top;

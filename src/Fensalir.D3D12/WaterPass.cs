@@ -158,7 +158,7 @@ public sealed unsafe class WaterPass : IDisposable
             hdrSnapshotSrv = bindless.AllocateSrv(hdrSnapRes, new ShaderResourceViewDescription
             {
                 Format = PbrMeshPass.HdrFormat,
-                ViewDimension = ShaderResourceViewDimension.Texture2D,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
                 Shader4ComponentMapping = ShaderComponentMapping.Default,
                 Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
             });
@@ -424,7 +424,7 @@ public sealed unsafe class WaterPass : IDisposable
             depthSnapshotSrv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
             {
                 Format = PbrMeshPass.DepthSrvFormat,
-                ViewDimension = ShaderResourceViewDimension.Texture2D,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
                 Shader4ComponentMapping = ShaderComponentMapping.Default,
                 Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
             });
@@ -453,7 +453,7 @@ public sealed unsafe class WaterPass : IDisposable
             var srv = bindless.AllocateSrv(buf, new ShaderResourceViewDescription
             {
                 Format = Format.Unknown,
-                ViewDimension = ShaderResourceViewDimension.Buffer,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
                 Shader4ComponentMapping = ShaderComponentMapping.Default,
                 Buffer = new BufferShaderResourceView
                 {
@@ -567,7 +567,7 @@ public sealed unsafe class WaterPass : IDisposable
             srv = bindless.AllocateSrv(texResource, new ShaderResourceViewDescription
             {
                 Format = Format.R8G8B8A8_UNorm,
-                ViewDimension = ShaderResourceViewDimension.Texture2D,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
                 Shader4ComponentMapping = ShaderComponentMapping.Default,
                 Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = AtlasMipCount },
             });

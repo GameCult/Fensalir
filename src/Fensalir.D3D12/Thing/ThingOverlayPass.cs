@@ -1,7 +1,10 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Fensalir.Contracts;
+using Fensalir.Contracts.Input;
+using Fensalir.D3D12.Platform;
 using Vortice.Direct3D;
 using Vortice.Direct3D12;
 using Vortice.DXGI;
@@ -9,11 +12,25 @@ using Vortice.Mathematics;
 
 namespace Fensalir.D3D12.Thing;
 
+public readonly record struct ThingFrameMetadata(
+    bool HasNextWake,
+    long NextWakeMs,
+    bool WantsPointer,
+    bool WantsWheel,
+    bool WantsPointerHandler,
+    bool OverSurface,
+    bool WantsKeyboard,
+    CursorShape CursorShape,
+    bool Dragging,
+    bool DragOverSurface,
+    bool IsConfirming);
+
 /// <summary>
-/// Owns a Thing 2.1 <see cref="ThingHostHandle"/>, its GPU glyph atlas (Linear RGBA32I StructuredBuffer),
-/// runtime-compiled HarfBuzz 15.2.0 SM 6.6 bindless shaders, and per-frame instance/clip/stop upload buffers.
-/// Draws SOLID_RECT, GRADIENT_RECT, HBGPU_DRAW, HBGPU_PAINT, and IMAGE batches onto the tonemapped
-/// B8G8R8A8_UNorm backbuffer using premultiplied alpha blending (Blend One OneMinusSrcAlpha).
+/// Owns a Thing 3.0 <see cref="ThingHostHandle"/>, its linear RGBA32I GPU atlas,
+/// runtime-compiled composite UI shaders from <c>thing_ffi_ui_shader_source</c>,
+/// bitmap glyph textures, and per-frame ByteAddressBuffer upload buffers.
+/// Draws SOLID_RECT, GRADIENT_RECT, HBGPU_DRAW, HBGPU_PAINT, IMAGE, EMBED, and BITMAP_GLYPH
+/// batches onto the backbuffer using premultiplied alpha blending (One / OneMinusSrcAlpha).
 /// </summary>
 public sealed unsafe class ThingOverlayPass : IDisposable
 {
@@ -21,32 +38,50 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public const uint DefaultAtlasPersistentTexels = 196_608u; // 75% persistent
     public const uint DefaultAtlasResetWatermarkTexels = 131_072u; // 50% watermark (<= persistent)
     public const int BytesPerTexel = 16; // RGBA32I
-    private const uint InvalidBindless = uint.MaxValue;
+
+    private static readonly string[] NagaDxcArgs = ["-Wno-parentheses-equality"];
+
+    private const int InitialInstanceCapacity = 4096;
+    private const int InitialClipCapacity = 512;
+    private const int InitialStopCapacity = 4096;
 
     private readonly FensalirDevice fensalirDevice;
     private readonly BindlessHeap bindless;
     private readonly uint totalTexels;
     private readonly uint width;
     private readonly uint height;
+    private readonly bool targetIsSrgb;
 
     private ThingHostHandle* host;
+    private ID3D12RootSignature? uiRootSignature;
     private ID3D12PipelineState? rectPso;
     private ID3D12PipelineState? hbDrawPso;
     private ID3D12PipelineState? hbPaintPso;
-    private BindlessSampler linearClampSampler;
+    private ID3D12PipelineState? imagePso;
 
     private D3D12TrackedResource? atlasTracked;
     private ID3D12Resource? atlasBuffer;
-    private BindlessSrv atlasSrv;
+    private BindlessSrv atlasSrv = BindlessSrv.Invalid;
     private ulong currentAtlasEpoch;
+
+    private ID3D12Resource? fallbackImageTex;
+    private D3D12TrackedResource? fallbackImageTracked;
+    private ID3D12Resource? fallbackImageUpload;
+    private BindlessSrv fallbackImageSrv = BindlessSrv.Invalid;
+    private bool fallbackImageDirty = true;
 
     private readonly int frameCount;
     private readonly PerFrameBuffers?[] frameBuffers;
     private readonly Dictionary<int, List<ID3D12Resource>> slotAtlasUploads = [];
+    private readonly Dictionary<int, List<BitmapTextureEntry>> slotRetiredBitmaps = [];
+    private readonly Dictionary<uint, BitmapTextureEntry> bitmapTextures = [];
 
-    private const int InitialInstanceCapacity = 4096;
-    private const int InitialClipCapacity = 512;
-    private const int InitialStopCapacity = 4096;
+    private string? pendingClipboardText;
+    private bool imeActive;
+    private float imeCaretX;
+    private float imeCaretY;
+    private float imeCaretW;
+    private float imeCaretH;
 
     public ThingOverlayPass(
         FensalirDevice fensalirDevice,
@@ -56,7 +91,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         string clientName = "fensalir.host",
         string? fontPath = null,
         uint totalTexels = DefaultAtlasTotalTexels,
-        int frameCount = FrameRing.DefaultFrameCount)
+        int frameCount = FrameRing.DefaultFrameCount,
+        bool targetIsSrgb = false)
     {
         this.fensalirDevice = fensalirDevice ?? throw new ArgumentNullException(nameof(fensalirDevice));
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
@@ -69,6 +105,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         this.height = Math.Max(1u, height);
         this.totalTexels = totalTexels;
         this.frameCount = frameCount;
+        this.targetIsSrgb = targetIsSrgb;
         frameBuffers = new PerFrameBuffers?[frameCount];
 
         var abi = ThingNative.thing_ffi_abi_version();
@@ -80,7 +117,6 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         HarfBuzzVersion = ThingNative.GetHarfBuzzVersion();
 
-        // Create ThingHost
         var clientBytes = Encoding.UTF8.GetBytes(clientName);
         fixed (byte* clientPtr = clientBytes)
         {
@@ -98,6 +134,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                     tex2d_width = 0u,
                     texel_format = ThingNative.THING_ATLAS_FORMAT_RGBA32I,
                 },
+                text_change_debounce_ms = 0u,
+                stream_timeout_ms = 0u,
             };
 
             ThingHostHandle* created = null;
@@ -118,44 +156,37 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 PrimaryFontId = fontId;
             }
 
-            // Create GPU glyph atlas (Linear RGBA32I StructuredBuffer)
             atlasBuffer = fensalirDevice.Device.CreateCommittedResource(
                 HeapType.Default,
                 ResourceDescription.Buffer((ulong)totalTexels * BytesPerTexel),
                 ResourceStates.Common);
+            atlasBuffer.Name = "Fensalir.ThingAtlas";
             atlasTracked = new D3D12TrackedResource(atlasBuffer, ResourceStates.Common, "Fensalir.ThingAtlas", ownsResource: false);
-            atlasSrv = bindless.AllocateSrv(atlasBuffer, new ShaderResourceViewDescription
-            {
-                Format = Format.Unknown,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Buffer = new BufferShaderResourceView
-                {
-                    FirstElement = 0,
-                    NumElements = totalTexels,
-                    StructureByteStride = BytesPerTexel,
-                },
-            });
+            atlasSrv = AllocateRawSrv(bindless, atlasBuffer, (ulong)totalTexels * BytesPerTexel);
+
+            CreateFallbackWhiteTexture();
 
             for (var i = 0; i < frameBuffers.Length; i++)
             {
                 frameBuffers[i] = new PerFrameBuffers(fensalirDevice.Device, bindless, i);
             }
 
-            linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
+            uiRootSignature = CreateUiRootSignature(fensalirDevice.Device);
 
-            // Compile ThingRect + runtime HarfBuzz 15.2.0 HLSL shaders
-            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var uiHlsl = ThingNative.GetUiShaderSourceUtf8(ThingNative.THING_UI_SHADER_ALL, ThingNative.THING_SHADER_LANG_HLSL);
             var compiler = new DxcShaderCompiler();
-            var rectVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ThingRect.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
-            var rectPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ThingRect.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
+            var vsRect = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "vs_rect", DxcShaderCompiler.DefaultVertexProfile, extraArgs: NagaDxcArgs);
+            var fsRect = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "fs_rect", DxcShaderCompiler.DefaultPixelProfile, extraArgs: NagaDxcArgs);
+            var vsHb = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "vs_hbgpu", DxcShaderCompiler.DefaultVertexProfile, extraArgs: NagaDxcArgs);
+            var fsHbDraw = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "fs_hbgpu_draw", DxcShaderCompiler.DefaultPixelProfile, extraArgs: NagaDxcArgs);
+            var fsHbPaint = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "fs_hbgpu_paint", DxcShaderCompiler.DefaultPixelProfile, extraArgs: NagaDxcArgs);
+            var vsImage = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "vs_image", DxcShaderCompiler.DefaultVertexProfile, extraArgs: NagaDxcArgs);
+            var fsImage = compiler.CompileSource(uiHlsl, "thing_ui.hlsl", "fs_image", DxcShaderCompiler.DefaultPixelProfile, extraArgs: NagaDxcArgs);
 
-            var (hbDrawVs, hbDrawPs) = CompileHarfBuzzShaders(compiler, includePaint: false);
-            var (hbPaintVs, hbPaintPs) = CompileHarfBuzzShaders(compiler, includePaint: true);
-
-            rectPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, rectVs, rectPs, "Fensalir.ThingRectPso");
-            hbDrawPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, hbDrawVs, hbDrawPs, "Fensalir.ThingHbDrawPso");
-            hbPaintPso = CreateOverlayPso(fensalirDevice.Device, bindless.RootSignature, hbPaintVs, hbPaintPs, "Fensalir.ThingHbPaintPso");
+            rectPso = CreateOverlayPso(fensalirDevice.Device, uiRootSignature, vsRect, fsRect, "Fensalir.ThingRectPso");
+            hbDrawPso = CreateOverlayPso(fensalirDevice.Device, uiRootSignature, vsHb, fsHbDraw, "Fensalir.ThingHbDrawPso");
+            hbPaintPso = CreateOverlayPso(fensalirDevice.Device, uiRootSignature, vsHb, fsHbPaint, "Fensalir.ThingHbPaintPso");
+            imagePso = CreateOverlayPso(fensalirDevice.Device, uiRootSignature, vsImage, fsImage, "Fensalir.ThingImagePso");
         }
         catch
         {
@@ -175,6 +206,17 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public uint SkippedEmbedCount { get; private set; }
     public uint SkippedImageCount { get; private set; }
     public List<string> LastDiagnostics { get; } = [];
+    public ThingFrameMetadata LastFrameView { get; private set; }
+    public bool HasNextWake => LastFrameView.HasNextWake;
+    public long NextWakeMs => LastFrameView.NextWakeMs;
+    public bool WantsKeyboard => LastFrameView.WantsKeyboard;
+    public CursorShape CursorShape => LastFrameView.CursorShape;
+    public bool Dragging => LastFrameView.Dragging;
+    public bool DragOverSurface => LastFrameView.DragOverSurface;
+    public bool IsConfirming => LastFrameView.IsConfirming;
+
+    public Func<string, BindlessSrv>? ImageSrvResolver { get; set; }
+    public Action<ID3D12GraphicsCommandList, ThingEmbedSlot>? EmbedCallback { get; set; }
 
     public (uint FaceId, uint FontId) RegisterFace(byte[] fontBytes, uint faceIndex = 0u)
     {
@@ -272,16 +314,17 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         }
     }
 
-    public void AdmitAndShowSurface(
+    public void AdmitContract(
         string providerId,
-        string surfaceKey,
+        string schema,
+        string key,
         byte[] messagePackPayload,
         string storedAt = "2026-12-30T00:00:00Z")
     {
         EnsureAlive();
         var providerBytes = Encoding.UTF8.GetBytes(providerId);
-        var schemaBytes = Encoding.UTF8.GetBytes("gamecult.thing.surface");
-        var keyBytes = Encoding.UTF8.GetBytes(surfaceKey);
+        var schemaBytes = Encoding.UTF8.GetBytes(schema);
+        var keyBytes = Encoding.UTF8.GetBytes(key);
         var storedAtBytes = Encoding.UTF8.GetBytes(storedAt);
 
         fixed (byte* p = providerBytes)
@@ -298,13 +341,423 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 payload, (uint)messagePackPayload.Length,
                 ts, (uint)storedAtBytes.Length);
             ThrowOnError(rc, "thing_host_admit_contract");
+        }
+    }
 
-            rc = ThingNative.thing_host_show_surface(
+    public void AdmitState(string providerId, string schema, string key, byte[] messagePackPayload)
+    {
+        EnsureAlive();
+        var providerBytes = Encoding.UTF8.GetBytes(providerId);
+        var schemaBytes = Encoding.UTF8.GetBytes(schema);
+        var keyBytes = Encoding.UTF8.GetBytes(key);
+
+        fixed (byte* p = providerBytes)
+        fixed (byte* s = schemaBytes)
+        fixed (byte* k = keyBytes)
+        fixed (byte* payload = messagePackPayload)
+        {
+            var rc = ThingNative.thing_host_admit_state(
+                host,
+                p, (uint)providerBytes.Length,
+                s, (uint)schemaBytes.Length,
+                k, (uint)keyBytes.Length,
+                payload, (uint)messagePackPayload.Length);
+            ThrowOnError(rc, "thing_host_admit_state");
+        }
+    }
+
+    public void AdmitAndShowSurface(
+        string providerId,
+        string surfaceKey,
+        byte[] messagePackPayload,
+        string storedAt = "2026-12-30T00:00:00Z")
+    {
+        AdmitContract(providerId, ThingSurfaceBuilder.SurfaceSchema, surfaceKey, messagePackPayload, storedAt);
+
+        var providerBytes = Encoding.UTF8.GetBytes(providerId);
+        var keyBytes = Encoding.UTF8.GetBytes(surfaceKey);
+        fixed (byte* p = providerBytes)
+        fixed (byte* k = keyBytes)
+        {
+            var rc = ThingNative.thing_host_show_surface(
                 host,
                 p, (uint)providerBytes.Length,
                 k, (uint)keyBytes.Length);
             ThrowOnError(rc, "thing_host_show_surface");
         }
+    }
+
+    public ThingHostHintsSnapshot PushInputState(
+        InputState input,
+        float scale = 1.0f,
+        Func<string?>? readClipboard = null)
+    {
+        EnsureAlive();
+        ArgumentNullException.ThrowIfNull(input);
+        var safeScale = scale > 0.0f && float.IsFinite(scale) ? scale : 1.0f;
+
+        foreach (var ev in input.PendingEvents)
+        {
+            var mods = MapModifiers(ev.Modifiers);
+            var buttons = MapMouseButtonMask(ev.ButtonMask);
+            var lx = ev.Position.X / safeScale;
+            var ly = ev.Position.Y / safeScale;
+
+            switch (ev.Kind)
+            {
+                case InputEventKind.Focus:
+                {
+                    var ti = new ThingInput
+                    {
+                        kind = ThingNative.THING_INPUT_FOCUS,
+                        modifiers = mods,
+                        focused = ev.Focused ? 1u : 0u,
+                    };
+                    PushInput(&ti);
+                    break;
+                }
+                case InputEventKind.CursorLeft:
+                {
+                    var ti = new ThingInput
+                    {
+                        kind = ThingNative.THING_INPUT_CURSOR_LEFT,
+                        x = lx,
+                        y = ly,
+                        modifiers = mods,
+                        buttons = buttons,
+                    };
+                    PushInput(&ti);
+                    break;
+                }
+                case InputEventKind.PointerMove:
+                {
+                    var ti = new ThingInput
+                    {
+                        kind = ThingNative.THING_INPUT_POINTER_MOVE,
+                        x = lx,
+                        y = ly,
+                        modifiers = mods,
+                        buttons = buttons,
+                    };
+                    PushInput(&ti);
+                    break;
+                }
+                case InputEventKind.PointerDown:
+                {
+                    if (TryMapMouseButton(ev.MouseButton, out var thingBtn))
+                    {
+                        var ti = new ThingInput
+                        {
+                            kind = ThingNative.THING_INPUT_POINTER_DOWN,
+                            x = lx,
+                            y = ly,
+                            modifiers = mods,
+                            button = thingBtn,
+                            buttons = buttons,
+                        };
+                        PushInput(&ti);
+                    }
+
+                    break;
+                }
+                case InputEventKind.PointerUp:
+                {
+                    if (TryMapMouseButton(ev.MouseButton, out var thingBtn))
+                    {
+                        var ti = new ThingInput
+                        {
+                            kind = ThingNative.THING_INPUT_POINTER_UP,
+                            x = lx,
+                            y = ly,
+                            modifiers = mods,
+                            button = thingBtn,
+                            buttons = buttons,
+                        };
+                        PushInput(&ti);
+                    }
+
+                    break;
+                }
+                case InputEventKind.Wheel:
+                {
+                    var (dx, dy) = MapWheelDelta(ev.WheelDelta);
+                    var ti = new ThingInput
+                    {
+                        kind = ThingNative.THING_INPUT_WHEEL,
+                        x = lx,
+                        y = ly,
+                        dx = dx,
+                        dy = dy,
+                        modifiers = mods,
+                        wheel_unit = ev.WheelIsLines ? ThingNative.THING_WHEEL_LINES : ThingNative.THING_WHEEL_UNITS,
+                        buttons = buttons,
+                    };
+                    PushInput(&ti);
+                    break;
+                }
+                case InputEventKind.KeyDown:
+                {
+                    if (TryMapKeyCode(ev.KeyCode, out var keyKind, out var keyCode))
+                    {
+                        var ti = new ThingInput
+                        {
+                            kind = ThingNative.THING_INPUT_KEY,
+                            modifiers = mods,
+                            key_kind = keyKind,
+                            key_code = keyCode,
+                            repeat = ev.Repeat ? 1u : 0u,
+                        };
+                        PushInput(&ti);
+                    }
+
+                    if ((ev.Modifiers & KeyModifiers.Ctrl) != 0
+                        && (ev.Modifiers & (KeyModifiers.Alt | KeyModifiers.Meta)) == 0
+                        && ev.KeyCode == KeyCode.V
+                        && readClipboard is not null)
+                    {
+                        var clip = readClipboard();
+                        if (!string.IsNullOrEmpty(clip))
+                        {
+                            PushUtf8TextInput(ThingNative.THING_INPUT_TEXT, clip, mods);
+                        }
+                    }
+
+                    break;
+                }
+                case InputEventKind.KeyUp:
+                    break;
+                case InputEventKind.Text:
+                {
+                    if (!string.IsNullOrEmpty(ev.Text))
+                    {
+                        PushUtf8TextInput(ThingNative.THING_INPUT_TEXT, ev.Text, mods);
+                    }
+
+                    break;
+                }
+                case InputEventKind.Compose:
+                {
+                    var text = ev.Text ?? string.Empty;
+                    var (hasCursor, cursorStart, cursorEnd) = MapImeComposeCursor(text, ev.CursorStart, ev.CursorEnd);
+                    PushUtf8TextInput(
+                        ThingNative.THING_INPUT_COMPOSE,
+                        text,
+                        mods,
+                        hasCursor,
+                        cursorStart,
+                        cursorEnd);
+                    break;
+                }
+            }
+        }
+
+        return GetHostHintsAt(input.MousePosition.X / safeScale, input.MousePosition.Y / safeScale);
+    }
+
+    public void SyncHostOutputs(Win32Window window, float scale = 1.0f)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        SyncHostOutputs(
+            window.SetCursorShape,
+            text => window.SetClipboardText(text),
+            window.SetImeCaretRect,
+            scale);
+    }
+
+    public void SyncHostOutputs(
+        Action<CursorShape>? setCursor,
+        Action<string>? setClipboard,
+        Action<float, float, float, float>? setImeCaret,
+        float scale = 1.0f)
+    {
+        var safeScale = scale > 0.0f && float.IsFinite(scale) ? scale : 1.0f;
+        setCursor?.Invoke(CursorShape);
+
+        if (pendingClipboardText is not null)
+        {
+            var clip = pendingClipboardText;
+            pendingClipboardText = null;
+            setClipboard?.Invoke(clip);
+        }
+
+        if (imeActive)
+        {
+            setImeCaret?.Invoke(
+                imeCaretX * safeScale,
+                imeCaretY * safeScale,
+                imeCaretW * safeScale,
+                imeCaretH * safeScale);
+        }
+    }
+
+    public void SetNodeTransforms(string surfaceKey, ReadOnlySpan<ThingNodeTransformSpec> transforms)
+    {
+        EnsureAlive();
+        ArgumentException.ThrowIfNullOrEmpty(surfaceKey);
+
+        var surfaceBytes = Encoding.UTF8.GetBytes(surfaceKey);
+        var handles = new GCHandle[transforms.Length];
+        var nativeTransforms = new ThingNodeTransform[transforms.Length];
+        try
+        {
+            for (var i = 0; i < transforms.Length; i++)
+            {
+                ref readonly var spec = ref transforms[i];
+                var idBytes = Encoding.UTF8.GetBytes(spec.NodeId);
+                handles[i] = GCHandle.Alloc(idBytes, GCHandleType.Pinned);
+
+                uint flags = 0u;
+                float tx = 0f, ty = 0f;
+                if (spec.Translate is { } tr)
+                {
+                    flags |= ThingNative.THING_TRANSFORM_HAS_TRANSLATE;
+                    tx = tr.X;
+                    ty = tr.Y;
+                }
+
+                double zOrder = 0.0;
+                if (spec.ZOrder is { } z)
+                {
+                    flags |= ThingNative.THING_TRANSFORM_HAS_Z_ORDER;
+                    zOrder = z;
+                }
+
+                byte visible = 1;
+                if (spec.Visible is { } vis)
+                {
+                    flags |= ThingNative.THING_TRANSFORM_HAS_VISIBLE;
+                    visible = vis ? (byte)1 : (byte)0;
+                }
+
+                float rot = 0f;
+                if (spec.RotationRad is { } r)
+                {
+                    flags |= ThingNative.THING_TRANSFORM_HAS_ROTATION;
+                    rot = r;
+                }
+
+                float sx = 1f, sy = 1f;
+                if (spec.Scale is { } sc)
+                {
+                    flags |= ThingNative.THING_TRANSFORM_HAS_SCALE;
+                    sx = sc.X;
+                    sy = sc.Y;
+                }
+
+                nativeTransforms[i] = new ThingNodeTransform
+                {
+                    node_id_ptr = (byte*)handles[i].AddrOfPinnedObject(),
+                    node_id_len = (uint)idBytes.Length,
+                    flags = flags,
+                    tx = tx,
+                    ty = ty,
+                    z_order = zOrder,
+                    visible = visible,
+                    rotation_rad = rot,
+                    scale_x = sx,
+                    scale_y = sy,
+                };
+            }
+
+            fixed (byte* surfPtr = surfaceBytes)
+            fixed (ThingNodeTransform* xformPtr = nativeTransforms)
+            {
+                var rc = ThingNative.thing_host_set_node_transforms(
+                    host,
+                    surfPtr,
+                    (uint)surfaceBytes.Length,
+                    nativeTransforms.Length > 0 ? xformPtr : null,
+                    (uint)nativeTransforms.Length);
+                ThrowOnError(rc, "thing_host_set_node_transforms");
+            }
+        }
+        finally
+        {
+            foreach (var h in handles)
+            {
+                if (h.IsAllocated) h.Free();
+            }
+        }
+    }
+
+    public void ClearNodeTransforms(string? surfaceKey, ReadOnlySpan<string> nodeIds)
+    {
+        EnsureAlive();
+        var allSurfaces = surfaceKey is null ? 1u : 0u;
+        var surfaceBytes = surfaceKey is not null ? Encoding.UTF8.GetBytes(surfaceKey) : [];
+        var handles = new GCHandle[nodeIds.Length];
+        var slices = new ThingStrSlice[nodeIds.Length];
+        try
+        {
+            for (var i = 0; i < nodeIds.Length; i++)
+            {
+                var bytes = Encoding.UTF8.GetBytes(nodeIds[i]);
+                handles[i] = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                slices[i] = new ThingStrSlice
+                {
+                    ptr = (byte*)handles[i].AddrOfPinnedObject(),
+                    len = (uint)bytes.Length,
+                };
+            }
+
+            fixed (byte* surfPtr = surfaceBytes)
+            fixed (ThingStrSlice* slicePtr = slices)
+            {
+                var rc = ThingNative.thing_host_clear_node_transforms(
+                    host,
+                    surfaceBytes.Length > 0 ? surfPtr : null,
+                    (uint)surfaceBytes.Length,
+                    allSurfaces,
+                    slices.Length > 0 ? slicePtr : null,
+                    (uint)slices.Length);
+                ThrowOnError(rc, "thing_host_clear_node_transforms");
+            }
+        }
+        finally
+        {
+            foreach (var h in handles)
+            {
+                if (h.IsAllocated) h.Free();
+            }
+        }
+    }
+
+    public ThingHostHintsSnapshot GetHostHintsAt(float x, float y)
+    {
+        EnsureAlive();
+        ThingHostHints hints = default;
+        var rc = ThingNative.thing_host_host_hints_at(host, x, y, &hints);
+        ThrowOnError(rc, "thing_host_host_hints_at");
+        return ThingNative.ToSnapshot(in hints);
+    }
+
+    public bool WantsWheelDelta(float x, float y, float dx, float dy)
+    {
+        EnsureAlive();
+        byte wants = 0;
+        var rc = ThingNative.thing_host_wants_wheel_delta(host, x, y, dx, dy, &wants);
+        ThrowOnError(rc, "thing_host_wants_wheel_delta");
+        return wants != 0;
+    }
+
+    public bool WouldStartPointerPress(float x, float y, MouseButton button, bool fresh = true)
+    {
+        EnsureAlive();
+        if (!TryMapMouseButton(button, out var thingButton))
+        {
+            return false;
+        }
+
+        uint would = 0;
+        var rc = ThingNative.thing_host_would_start_pointer_press(host, x, y, thingButton, fresh ? 1u : 0u, &would);
+        ThrowOnError(rc, "thing_host_would_start_pointer_press");
+        return would != 0u;
+    }
+
+    public bool TryGetActiveDrag(out ThingActiveDragSnapshot drag)
+    {
+        EnsureAlive();
+        return ThingNative.TryGetActiveDrag(host, out drag);
     }
 
     public void StepCompileAndRecord(
@@ -319,48 +772,40 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         EnsureAlive();
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
-        if (slotAtlasUploads.TryGetValue(frameSlotIndex, out var oldUploads))
-        {
-            foreach (var res in oldUploads)
-            {
-                res.Dispose();
-            }
+        var safeScale = scale > 0.0f && float.IsFinite(scale) ? scale : 1.0f;
 
-            oldUploads.Clear();
-        }
-        else
+        RetireSlotDisposables(frameSlotIndex);
+
+        if (!slotAtlasUploads.TryGetValue(frameSlotIndex, out var slotUploads))
         {
-            oldUploads = [];
-            slotAtlasUploads[frameSlotIndex] = oldUploads;
+            slotUploads = [];
+            slotAtlasUploads[frameSlotIndex] = slotUploads;
+        }
+
+        if (!slotRetiredBitmaps.TryGetValue(frameSlotIndex, out var retiredBitmaps))
+        {
+            retiredBitmaps = [];
+            slotRetiredBitmaps[frameSlotIndex] = retiredBitmaps;
         }
 
         ThingFrameView* fv = null;
-        var rc = ThingNative.thing_host_step(host, nowMs, width / scale, height / scale, scale, &fv);
+        var rc = ThingNative.thing_host_step(host, nowMs, width / safeScale, height / safeScale, safeScale, &fv);
         ThrowOnError(rc, "thing_host_step");
 
-        LastDiagnostics.Clear();
-        if (fv != null && fv->diagnostics_len > 0u && fv->diagnostics_ptr != null)
-        {
-            for (uint d = 0; d < fv->diagnostics_len; d++)
-            {
-                var diag = fv->diagnostics_ptr[d];
-                var detail = diag.detail.len > 0u && fv->bytes_ptr != null
-                    ? Encoding.UTF8.GetString(fv->bytes_ptr + diag.detail.off, (int)diag.detail.len)
-                    : string.Empty;
-                LastDiagnostics.Add($"[code={diag.code}] {detail}");
-            }
-        }
+        CaptureFrameViewMetadata(fv);
 
         ThingGpuFrameView* gpu = null;
         ThingCompileError cerr = default;
-        rc = ThingNative.thing_host_compile_gpu_v2(host, frameId, completedFrameId, &gpu, &cerr);
+        rc = ThingNative.thing_host_compile_gpu(host, frameId, completedFrameId, &gpu, &cerr);
         if (rc != ThingNative.THING_OK || gpu == null)
         {
             throw new InvalidOperationException(
                 $"thing_host_compile_gpu failed (rc={rc}, kind={cerr.kind}, frameId={frameId}, completed={completedFrameId}): {ThingNative.GetLastError(host)}");
         }
 
-        ApplyAtlasDelta(commandList, oldUploads, in gpu->atlas_delta);
+        EnsureFallbackWhiteUploaded(commandList);
+        ApplyAtlasDelta(commandList, slotUploads, retiredBitmaps, in gpu->atlas_delta);
+        UploadBitmapGlyphs(commandList, slotUploads, gpu);
 
         var fb = frameBuffers[frameSlotIndex]!;
         fb.Upload(gpu);
@@ -374,25 +819,17 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             return;
         }
 
-        commandList.OMSetRenderTargets(dstRtv);
-        commandList.RSSetViewport(new Viewport(0, 0, width, height, 0f, 1f));
-        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
-        bindless.Bind(commandList);
-        commandList.SetGraphicsRootSignature(bindless.RootSignature);
-
-        var root = new ThingRootConstants
+        var globals = new ThingGpuGlobals
         {
-            InstancesSrv = fb.InstanceSrv.Index,
-            ClipsSrv = fb.ClipCount > 0 ? fb.ClipSrv.Index : InvalidBindless,
-            StopsSrv = fb.StopCount > 0 ? fb.StopSrv.Index : InvalidBindless,
-            AtlasSrv = atlasSrv.Index,
-            ImageSrv = InvalidBindless,
-            SamplerIdx = linearClampSampler.Index,
-            ViewportW = width / scale,
-            ViewportH = height / scale,
-            PhysicalW = width,
-            PhysicalH = height,
+            dpr = safeScale,
+            is_srgb = targetIsSrgb ? 1u : 0u,
         };
+        globals.logical_viewport[0] = width / safeScale;
+        globals.logical_viewport[1] = height / safeScale;
+        globals.phys_viewport[0] = width;
+        globals.phys_viewport[1] = height;
+
+        BindUiPipelineCommon(commandList, dstRtv, fb, in globals);
 
         for (uint i = 0; i < gpu->batches_len; i++)
         {
@@ -402,24 +839,12 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 continue;
             }
 
-            if (batch.kind == ThingNative.THING_BATCH_EMBED)
-            {
-                SkippedEmbedCount++;
-                continue;
-            }
-
-            if (batch.kind == ThingNative.THING_BATCH_IMAGE)
-            {
-                SkippedImageCount++;
-                continue;
-            }
-
             if (batch.has_scissor != 0u)
             {
-                var left = Math.Clamp((int)MathF.Floor(batch.scissor.x * scale), 0, (int)width);
-                var top = Math.Clamp((int)MathF.Floor(batch.scissor.y * scale), 0, (int)height);
-                var right = Math.Clamp((int)MathF.Ceiling((batch.scissor.x + batch.scissor.w) * scale), left, (int)width);
-                var bottom = Math.Clamp((int)MathF.Ceiling((batch.scissor.y + batch.scissor.h) * scale), top, (int)height);
+                var left = Math.Clamp((int)MathF.Floor(batch.scissor.x * safeScale), 0, (int)width);
+                var top = Math.Clamp((int)MathF.Floor(batch.scissor.y * safeScale), 0, (int)height);
+                var right = Math.Clamp((int)MathF.Ceiling((batch.scissor.x + batch.scissor.w) * safeScale), left, (int)width);
+                var bottom = Math.Clamp((int)MathF.Ceiling((batch.scissor.y + batch.scissor.h) * safeScale), top, (int)height);
                 if (right <= left || bottom <= top)
                 {
                     continue;
@@ -432,35 +857,225 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 commandList.RSSetScissorRect(new RectI(0, 0, (int)width, (int)height));
             }
 
-            root.BatchStart = batch.start;
-            root.HasClip = batch.has_clip;
-            root.ClipId = batch.clip_id;
-            root.ImageSrv = InvalidBindless;
-
             switch (batch.kind)
             {
                 case ThingNative.THING_BATCH_SOLID_RECT:
                 case ThingNative.THING_BATCH_GRADIENT_RECT:
                     commandList.SetPipelineState(rectPso!);
+                    commandList.SetGraphicsRootDescriptorTable(2, bindless.GetResourceGpuHandle(fallbackImageSrv.Index));
+                    SetNagaFirstInstance(commandList, batch.start);
+                    commandList.DrawInstanced(4, batch.count, 0, 0);
                     break;
+
                 case ThingNative.THING_BATCH_HBGPU_DRAW:
                     commandList.SetPipelineState(hbDrawPso!);
+                    commandList.SetGraphicsRootDescriptorTable(2, bindless.GetResourceGpuHandle(fallbackImageSrv.Index));
+                    SetNagaFirstInstance(commandList, batch.start);
+                    commandList.DrawInstanced(4, batch.count, 0, 0);
                     break;
+
                 case ThingNative.THING_BATCH_HBGPU_PAINT:
                     commandList.SetPipelineState(hbPaintPso!);
+                    commandList.SetGraphicsRootDescriptorTable(2, bindless.GetResourceGpuHandle(fallbackImageSrv.Index));
+                    SetNagaFirstInstance(commandList, batch.start);
+                    commandList.DrawInstanced(4, batch.count, 0, 0);
                     break;
-                default:
-                    continue;
+
+                case ThingNative.THING_BATCH_IMAGE:
+                    DrawImageBatch(commandList, gpu, in batch);
+                    break;
+
+                case ThingNative.THING_BATCH_BITMAP_GLYPH:
+                    DrawBitmapGlyphBatch(commandList, gpu, in batch);
+                    break;
+
+                case ThingNative.THING_BATCH_EMBED:
+                    DispatchEmbedBatch(commandList, dstRtv, fb, in globals, gpu, in batch);
+                    break;
+            }
+        }
+    }
+
+    private void DrawImageBatch(ID3D12GraphicsCommandList commandList, ThingGpuFrameView* gpu, in ThingGpuBatch batch)
+    {
+        if (ImageSrvResolver is null || gpu->images_ptr == null)
+        {
+            SkippedImageCount += batch.count;
+            return;
+        }
+
+        commandList.SetPipelineState(imagePso!);
+        for (uint j = 0; j < batch.count; j++)
+        {
+            var instIdx = batch.start + j;
+            var inst = gpu->instances_ptr[instIdx];
+            if (inst.data_offset >= gpu->images_len)
+            {
+                SkippedImageCount++;
+                continue;
             }
 
-            commandList.SetGraphicsRoot32BitConstants(0, 16, &root, 0);
-            commandList.DrawInstanced(6, batch.count, 0, 0);
+            var img = gpu->images_ptr[inst.data_offset];
+            var uri = ReadGpuString(gpu, img.uri);
+            var srv = ImageSrvResolver(uri);
+            if (!srv.IsValid)
+            {
+                SkippedImageCount++;
+                continue;
+            }
+
+            commandList.SetGraphicsRootDescriptorTable(2, bindless.GetResourceGpuHandle(srv.Index));
+            SetNagaFirstInstance(commandList, instIdx);
+            commandList.DrawInstanced(4, 1, 0, 0);
         }
+    }
+
+    private void DrawBitmapGlyphBatch(ID3D12GraphicsCommandList commandList, ThingGpuFrameView* gpu, in ThingGpuBatch batch)
+    {
+        commandList.SetPipelineState(imagePso!);
+        for (uint j = 0; j < batch.count; j++)
+        {
+            var instIdx = batch.start + j;
+            var inst = gpu->instances_ptr[instIdx];
+            if (!bitmapTextures.TryGetValue(inst.data_offset, out var entry) || !entry.Srv.IsValid)
+            {
+                continue;
+            }
+
+            commandList.SetGraphicsRootDescriptorTable(2, bindless.GetResourceGpuHandle(entry.Srv.Index));
+            SetNagaFirstInstance(commandList, instIdx);
+            commandList.DrawInstanced(4, 1, 0, 0);
+        }
+    }
+
+    private void DispatchEmbedBatch(
+        ID3D12GraphicsCommandList commandList,
+        CpuDescriptorHandle dstRtv,
+        PerFrameBuffers fb,
+        in ThingGpuGlobals globals,
+        ThingGpuFrameView* gpu,
+        in ThingGpuBatch batch)
+    {
+        if (EmbedCallback is null || gpu->embeds_ptr == null)
+        {
+            SkippedEmbedCount += batch.count;
+            return;
+        }
+
+        for (uint j = 0; j < batch.count; j++)
+        {
+            var instIdx = batch.start + j;
+            var inst = gpu->instances_ptr[instIdx];
+            if (inst.data_offset >= gpu->embeds_len)
+            {
+                SkippedEmbedCount++;
+                continue;
+            }
+
+            var embed = gpu->embeds_ptr[inst.data_offset];
+            var slotKind = ReadGpuString(gpu, embed.slot_kind);
+            var slotId = ReadGpuString(gpu, embed.slot_id);
+
+            var localW = MathF.Max(0.0f, inst.bounds[2] - inst.bounds[0]);
+            var localH = MathF.Max(0.0f, inst.bounds[3] - inst.bounds[1]);
+            var x = inst.transform.a * inst.bounds[0] + inst.transform.c * inst.bounds[1] + inst.transform.tx;
+            var y = inst.transform.b * inst.bounds[0] + inst.transform.d * inst.bounds[1] + inst.transform.ty;
+            var sx = MathF.Sqrt(inst.transform.a * inst.transform.a + inst.transform.b * inst.transform.b);
+            var sy = MathF.Sqrt(inst.transform.c * inst.transform.c + inst.transform.d * inst.transform.d);
+
+            EmbedCallback(
+                commandList,
+                new ThingEmbedSlot(slotKind, slotId, x, y, localW * sx, localH * sy, inst.opacity, inst.clip_id));
+
+            // Re-assert Thing UI pipeline state after each embed callback in case it mutated root signature / topology / viewport.
+            BindUiPipelineCommon(commandList, dstRtv, fb, in globals);
+        }
+    }
+
+    private void BindUiPipelineCommon(
+        ID3D12GraphicsCommandList commandList,
+        CpuDescriptorHandle dstRtv,
+        PerFrameBuffers fb,
+        in ThingGpuGlobals globals)
+    {
+        commandList.OMSetRenderTargets(dstRtv);
+        commandList.RSSetViewport(new Viewport(0, 0, width, height, 0f, 1f));
+        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
+        bindless.Bind(commandList);
+        commandList.SetGraphicsRootSignature(uiRootSignature!);
+
+        fixed (ThingGpuGlobals* gp = &globals)
+        {
+            commandList.SetGraphicsRoot32BitConstants(0, 8, gp, 0);
+        }
+
+        commandList.SetGraphicsRootDescriptorTable(2, bindless.GetResourceGpuHandle(fallbackImageSrv.Index));
+        commandList.SetGraphicsRootDescriptorTable(3, bindless.GetResourceGpuHandle(fb.ClipSrv.Index));
+        commandList.SetGraphicsRootDescriptorTable(4, bindless.GetResourceGpuHandle(fb.InstanceSrv.Index));
+        commandList.SetGraphicsRootDescriptorTable(5, bindless.GetResourceGpuHandle(fb.StopSrv.Index));
+        commandList.SetGraphicsRootDescriptorTable(6, bindless.GetResourceGpuHandle(atlasSrv.Index));
+    }
+
+    private static void SetNagaFirstInstance(ID3D12GraphicsCommandList commandList, uint firstInstance)
+    {
+        Span<uint> naga = [0u, firstInstance, 0u, 0u];
+        fixed (uint* ptr = naga)
+        {
+            commandList.SetGraphicsRoot32BitConstants(1, 4, ptr, 0);
+        }
+    }
+
+    private void CaptureFrameViewMetadata(ThingFrameView* fv)
+    {
+        LastDiagnostics.Clear();
+        if (fv == null)
+        {
+            LastFrameView = default;
+            imeActive = false;
+            return;
+        }
+
+        if (fv->diagnostics_len > 0u && fv->diagnostics_ptr != null)
+        {
+            for (uint d = 0; d < fv->diagnostics_len; d++)
+            {
+                var diag = fv->diagnostics_ptr[d];
+                var detail = diag.detail.len > 0u && fv->bytes_ptr != null
+                    ? Encoding.UTF8.GetString(fv->bytes_ptr + diag.detail.off, (int)diag.detail.len)
+                    : string.Empty;
+                LastDiagnostics.Add($"[code={diag.code}] {detail}");
+            }
+        }
+
+        LastFrameView = new ThingFrameMetadata(
+            HasNextWake: fv->has_next_wake != 0u,
+            NextWakeMs: fv->next_wake_ms,
+            WantsPointer: fv->wants_pointer != 0u,
+            WantsWheel: fv->wants_wheel != 0u,
+            WantsPointerHandler: fv->wants_pointer_handler != 0u,
+            OverSurface: fv->over_surface != 0u,
+            WantsKeyboard: fv->wants_keyboard != 0u,
+            CursorShape: ThingNative.MapCursorShape(fv->cursor_shape),
+            Dragging: fv->dragging != 0u,
+            DragOverSurface: fv->drag_over_surface != 0u,
+            IsConfirming: fv->is_confirming != 0u);
+
+        if (fv->has_clipboard != 0u && fv->clipboard.len > 0u && fv->bytes_ptr != null)
+        {
+            pendingClipboardText = Encoding.UTF8.GetString(fv->bytes_ptr + fv->clipboard.off, (int)fv->clipboard.len);
+        }
+
+        imeActive = fv->ime.active != 0u;
+        imeCaretX = fv->ime.caret_x;
+        imeCaretY = fv->ime.caret_y;
+        imeCaretW = fv->ime.caret_w;
+        imeCaretH = fv->ime.caret_h;
     }
 
     private void ApplyAtlasDelta(
         ID3D12GraphicsCommandList commandList,
         List<ID3D12Resource> slotUploads,
+        List<BitmapTextureEntry> retiredBitmaps,
         in ThingAtlasDelta delta)
     {
         if (delta.texel_format != ThingNative.THING_ATLAS_FORMAT_RGBA32I)
@@ -468,7 +1083,16 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             throw new NotSupportedException($"Expected RGBA32I atlas format (1), got {delta.texel_format}.");
         }
 
-        if (delta.full_reset != 0u || currentAtlasEpoch == 0UL)
+        if (delta.full_reset != 0u)
+        {
+            currentAtlasEpoch = delta.epoch;
+            if (bitmapTextures.Count > 0)
+            {
+                retiredBitmaps.AddRange(bitmapTextures.Values);
+                bitmapTextures.Clear();
+            }
+        }
+        else if (currentAtlasEpoch == 0UL)
         {
             currentAtlasEpoch = delta.epoch;
         }
@@ -519,323 +1143,465 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             commandList.CopyBufferRegion(atlasBuffer!, dstOffsetBytes, uploadBuf, 0, chunk.byte_len);
         }
 
-        atlasTracked!.Transition(commandList, ResourceStates.PixelShaderResource);
+        atlasTracked!.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
     }
 
-    private static (ReadOnlyMemory<byte> Vs, ReadOnlyMemory<byte> Ps) CompileHarfBuzzShaders(
-        DxcShaderCompiler compiler,
-        bool includePaint)
+    private void UploadBitmapGlyphs(
+        ID3D12GraphicsCommandList commandList,
+        List<ID3D12Resource> slotUploads,
+        ThingGpuFrameView* gpu)
     {
-        var vertShared = ThingNative.GetShaderSourceUtf8(
-            ThingNative.THING_SHADER_STAGE_VERTEX, ThingNative.THING_SHADER_KIND_SHARED, ThingNative.THING_SHADER_LANG_HLSL);
-        var fragShared = ThingNative.GetShaderSourceUtf8(
-            ThingNative.THING_SHADER_STAGE_FRAGMENT, ThingNative.THING_SHADER_KIND_SHARED, ThingNative.THING_SHADER_LANG_HLSL);
-        var fragDraw = ThingNative.GetShaderSourceUtf8(
-            ThingNative.THING_SHADER_STAGE_FRAGMENT, ThingNative.THING_SHADER_KIND_DRAW, ThingNative.THING_SHADER_LANG_HLSL);
-        var fragPaint = includePaint
-            ? ThingNative.GetShaderSourceUtf8(
-                ThingNative.THING_SHADER_STAGE_FRAGMENT, ThingNative.THING_SHADER_KIND_PAINT, ThingNative.THING_SHADER_LANG_HLSL)
-            : string.Empty;
+        if (gpu->bitmap_uploads_len == 0u || gpu->bitmap_uploads_ptr == null || gpu->bitmap_staging_ptr == null)
+        {
+            return;
+        }
 
-        // Replace direct hb_gpu_atlas[offset] accesses with our SM 6.6 bindless helper.
-        fragShared = fragShared.Replace("hb_gpu_atlas[offset]", "_fensalir_hb_fetch(offset)", StringComparison.Ordinal);
-
-        const string CommonHeader = """
-            #define HB_GPU_NO_MSAA
-            #define HB_GPU_UNITS_PER_EM 4
-            static const uint INVALID_BINDLESS = 0xffffffffu;
-
-            struct ThingRootConstants
+        for (uint i = 0; i < gpu->bitmap_uploads_len; i++)
+        {
+            var upload = gpu->bitmap_uploads_ptr[i];
+            if (upload.width == 0u || upload.height == 0u || bitmapTextures.ContainsKey(upload.bitmap_id))
             {
-                uint InstancesSrv;
-                uint ClipsSrv;
-                uint StopsSrv;
-                uint AtlasSrv;
-                uint ImageSrv;
-                uint SamplerIdx;
-                uint BatchStart;
-                uint HasClip;
-                uint ClipId;
-                float ViewportW;
-                float ViewportH;
-                float PhysicalW;
-                float PhysicalH;
-                uint Pad0;
-                uint Pad1;
-                uint Pad2;
+                continue;
+            }
+
+            var srcRowBytes = upload.width * 4u;
+            var requiredBytes = (ulong)srcRowBytes * upload.height;
+            if (upload.byte_len < requiredBytes || (ulong)upload.byte_offset + upload.byte_len > gpu->bitmap_staging_len)
+            {
+                continue;
+            }
+
+            var alignedRowPitch = (srcRowBytes + 255u) & ~255u;
+            var uploadSize = (ulong)alignedRowPitch * upload.height;
+
+            // Straight-alpha RGBA8_UNorm (NOT _SRGB, NOT premultiplied — fs_image converts & premultiplies).
+            var tex = fensalirDevice.Device.CreateCommittedResource(
+                HeapType.Default,
+                ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, upload.width, upload.height, mipLevels: 1),
+                ResourceStates.CopyDest);
+            tex.Name = $"Fensalir.ThingBitmapGlyph.{upload.bitmap_id}";
+
+            var uploadBuf = fensalirDevice.Device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(uploadSize),
+                ResourceStates.GenericRead);
+            uploadBuf.Name = $"Fensalir.ThingBitmapGlyphUpload.{upload.bitmap_id}";
+            slotUploads.Add(uploadBuf);
+
+            var mapped = (byte*)uploadBuf.Map<byte>(0);
+            try
+            {
+                var srcBase = gpu->bitmap_staging_ptr + upload.byte_offset;
+                for (uint row = 0; row < upload.height; row++)
+                {
+                    Buffer.MemoryCopy(
+                        srcBase + (ulong)row * srcRowBytes,
+                        mapped + (ulong)row * alignedRowPitch,
+                        alignedRowPitch,
+                        srcRowBytes);
+                }
+            }
+            finally
+            {
+                uploadBuf.Unmap(0, null);
+            }
+
+            var srcLoc = new TextureCopyLocation(uploadBuf, new PlacedSubresourceFootPrint
+            {
+                Offset = 0,
+                Footprint = new SubresourceFootPrint(Format.R8G8B8A8_UNorm, upload.width, upload.height, 1, alignedRowPitch),
+            });
+            var dstLoc = new TextureCopyLocation(tex, 0);
+            commandList.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+            commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(tex, ResourceStates.CopyDest, ResourceStates.PixelShaderResource));
+
+            var srv = bindless.AllocateSrv(tex, new ShaderResourceViewDescription
+            {
+                Format = Format.R8G8B8A8_UNorm,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
+            });
+
+            bitmapTextures[upload.bitmap_id] = new BitmapTextureEntry(tex, srv);
+        }
+    }
+
+    private void CreateFallbackWhiteTexture()
+    {
+        fallbackImageTex = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 1, 1, mipLevels: 1),
+            ResourceStates.Common);
+        fallbackImageTex.Name = "Fensalir.ThingFallbackWhite";
+        fallbackImageTracked = new D3D12TrackedResource(fallbackImageTex, ResourceStates.Common, "Fensalir.ThingFallbackWhite", ownsResource: false);
+
+        fallbackImageUpload = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(256),
+            ResourceStates.GenericRead);
+        fallbackImageUpload.Name = "Fensalir.ThingFallbackWhiteUpload";
+
+        var mapped = (byte*)fallbackImageUpload.Map<byte>(0);
+        try
+        {
+            mapped[0] = 255;
+            mapped[1] = 255;
+            mapped[2] = 255;
+            mapped[3] = 255;
+        }
+        finally
+        {
+            fallbackImageUpload.Unmap(0, null);
+        }
+
+        fallbackImageSrv = bindless.AllocateSrv(fallbackImageTex, new ShaderResourceViewDescription
+        {
+            Format = Format.R8G8B8A8_UNorm,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
+        });
+    }
+
+    private void EnsureFallbackWhiteUploaded(ID3D12GraphicsCommandList commandList)
+    {
+        if (!fallbackImageDirty || fallbackImageTex is null || fallbackImageUpload is null || fallbackImageTracked is null)
+        {
+            return;
+        }
+
+        fallbackImageTracked.Transition(commandList, ResourceStates.CopyDest);
+        var srcLoc = new TextureCopyLocation(fallbackImageUpload, new PlacedSubresourceFootPrint
+        {
+            Offset = 0,
+            Footprint = new SubresourceFootPrint(Format.R8G8B8A8_UNorm, 1, 1, 1, 256u),
+        });
+        commandList.CopyTextureRegion(new TextureCopyLocation(fallbackImageTex, 0), 0, 0, 0, srcLoc, null);
+        fallbackImageTracked.Transition(commandList, ResourceStates.PixelShaderResource);
+        fallbackImageDirty = false;
+    }
+
+    private void RetireSlotDisposables(int frameSlotIndex)
+    {
+        if (slotAtlasUploads.TryGetValue(frameSlotIndex, out var oldUploads))
+        {
+            foreach (var res in oldUploads)
+            {
+                res.Dispose();
+            }
+
+            oldUploads.Clear();
+        }
+
+        if (slotRetiredBitmaps.TryGetValue(frameSlotIndex, out var retired))
+        {
+            foreach (var entry in retired)
+            {
+                entry.Dispose(bindless);
+            }
+
+            retired.Clear();
+        }
+    }
+
+    private void PushInput(ThingInput* input)
+    {
+        var rc = ThingNative.thing_host_push_input(host, input);
+        ThrowOnError(rc, "thing_host_push_input");
+    }
+
+    private void PushUtf8TextInput(
+        uint kind,
+        string text,
+        uint modifiers,
+        bool hasCursor = false,
+        uint cursorStart = 0u,
+        uint cursorEnd = 0u)
+    {
+        var bytes = string.IsNullOrEmpty(text) ? [] : Encoding.UTF8.GetBytes(text);
+        fixed (byte* ptr = bytes)
+        {
+            var ti = new ThingInput
+            {
+                text_ptr = bytes.Length > 0 ? ptr : null,
+                kind = kind,
+                text_len = (uint)bytes.Length,
+                modifiers = modifiers,
+                has_cursor = hasCursor ? 1u : 0u,
+                cursor_start = cursorStart,
+                cursor_end = cursorEnd,
             };
-            ConstantBuffer<ThingRootConstants> gThing : register(b0);
+            PushInput(&ti);
+        }
+    }
 
-            struct ThingAffine2D { float a; float b; float c; float d; float tx; float ty; };
-            struct ThingGpuInstance
+    private static string ReadGpuString(ThingGpuFrameView* gpu, ThingSpan span)
+    {
+        if (gpu->strings_ptr == null || span.len == 0u || (ulong)span.off + span.len > gpu->strings_len)
+        {
+            return string.Empty;
+        }
+
+        return Encoding.UTF8.GetString(gpu->strings_ptr + span.off, (int)span.len);
+    }
+
+    internal static (float Dx, float Dy) MapWheelDelta(Vector2 wheelDelta) =>
+        (wheelDelta.X, wheelDelta.Y == 0.0f ? 0.0f : -wheelDelta.Y);
+
+    internal static (bool HasCursor, uint StartByteOffset, uint EndByteOffset) MapImeComposeCursor(
+        string text,
+        int? cursorStart,
+        int? cursorEnd)
+    {
+        if (!cursorStart.HasValue)
+        {
+            return (false, 0u, 0u);
+        }
+
+        var safeText = text ?? string.Empty;
+        var charStart = Math.Clamp(cursorStart.Value, 0, safeText.Length);
+        var charEnd = Math.Clamp(cursorEnd ?? charStart, charStart, safeText.Length);
+        var byteStart = (uint)Encoding.UTF8.GetByteCount(safeText.AsSpan(0, charStart));
+        var byteEnd = (uint)Encoding.UTF8.GetByteCount(safeText.AsSpan(0, charEnd));
+        return (true, byteStart, byteEnd);
+    }
+
+    internal static uint MapModifiers(KeyModifiers modifiers)
+    {
+        uint bits = 0u;
+        if ((modifiers & KeyModifiers.Shift) != 0) bits |= ThingNative.THING_MOD_SHIFT;
+        if ((modifiers & KeyModifiers.Ctrl) != 0) bits |= ThingNative.THING_MOD_CTRL;
+        if ((modifiers & KeyModifiers.Alt) != 0) bits |= ThingNative.THING_MOD_ALT;
+        if ((modifiers & KeyModifiers.Meta) != 0) bits |= ThingNative.THING_MOD_META;
+        return bits;
+    }
+
+    internal static bool TryMapMouseButton(MouseButton button, out uint thingButton)
+    {
+        switch (button)
+        {
+            case MouseButton.Left:
+                thingButton = ThingNative.THING_BUTTON_PRIMARY;
+                return true;
+            case MouseButton.Right:
+                thingButton = ThingNative.THING_BUTTON_SECONDARY;
+                return true;
+            case MouseButton.Middle:
+                thingButton = ThingNative.THING_BUTTON_MIDDLE;
+                return true;
+            default:
+                thingButton = 0u;
+                return false;
+        }
+    }
+
+    internal static uint MapMouseButtonMask(uint buttonMask) =>
+        buttonMask & (ThingNative.THING_BUTTON_MASK_PRIMARY | ThingNative.THING_BUTTON_MASK_SECONDARY | ThingNative.THING_BUTTON_MASK_MIDDLE);
+
+    internal static bool TryMapKeyCode(KeyCode key, out uint keyKind, out uint keyCode)
+    {
+        if (key is >= KeyCode.A and <= KeyCode.Z)
+        {
+            keyKind = ThingNative.THING_KEY_CHAR;
+            keyCode = (uint)('a' + (key - KeyCode.A));
+            return true;
+        }
+
+        if (key is >= KeyCode.Digit0 and <= KeyCode.Digit9)
+        {
+            keyKind = ThingNative.THING_KEY_CHAR;
+            keyCode = (uint)('0' + (key - KeyCode.Digit0));
+            return true;
+        }
+
+        if (key is >= KeyCode.NumPad0 and <= KeyCode.NumPad9)
+        {
+            keyKind = ThingNative.THING_KEY_CHAR;
+            keyCode = (uint)('0' + (key - KeyCode.NumPad0));
+            return true;
+        }
+
+        if (key is >= KeyCode.F1 and <= KeyCode.F12)
+        {
+            keyKind = ThingNative.THING_KEY_F;
+            keyCode = (uint)(1 + (key - KeyCode.F1));
+            return true;
+        }
+
+        switch (key)
+        {
+            case KeyCode.Enter:
+            case KeyCode.NumPadEnter:
+                keyKind = ThingNative.THING_KEY_ENTER;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Tab:
+                keyKind = ThingNative.THING_KEY_TAB;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Backspace:
+                keyKind = ThingNative.THING_KEY_BACKSPACE;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Delete:
+                keyKind = ThingNative.THING_KEY_DELETE;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Escape:
+                keyKind = ThingNative.THING_KEY_ESCAPE;
+                keyCode = 0u;
+                return true;
+            case KeyCode.LeftArrow:
+                keyKind = ThingNative.THING_KEY_LEFT;
+                keyCode = 0u;
+                return true;
+            case KeyCode.RightArrow:
+                keyKind = ThingNative.THING_KEY_RIGHT;
+                keyCode = 0u;
+                return true;
+            case KeyCode.UpArrow:
+                keyKind = ThingNative.THING_KEY_UP;
+                keyCode = 0u;
+                return true;
+            case KeyCode.DownArrow:
+                keyKind = ThingNative.THING_KEY_DOWN;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Home:
+                keyKind = ThingNative.THING_KEY_HOME;
+                keyCode = 0u;
+                return true;
+            case KeyCode.End:
+                keyKind = ThingNative.THING_KEY_END;
+                keyCode = 0u;
+                return true;
+            case KeyCode.PageUp:
+                keyKind = ThingNative.THING_KEY_PAGE_UP;
+                keyCode = 0u;
+                return true;
+            case KeyCode.PageDown:
+                keyKind = ThingNative.THING_KEY_PAGE_DOWN;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Insert:
+                keyKind = ThingNative.THING_KEY_INSERT;
+                keyCode = 0u;
+                return true;
+            case KeyCode.Space:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = ' ';
+                return true;
+            case KeyCode.OemTilde:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '`';
+                return true;
+            case KeyCode.OemMinus:
+            case KeyCode.NumPadSubtract:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '-';
+                return true;
+            case KeyCode.OemPlus:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '=';
+                return true;
+            case KeyCode.OemOpenBrackets:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '[';
+                return true;
+            case KeyCode.OemCloseBrackets:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = ']';
+                return true;
+            case KeyCode.OemBackslash:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '\\';
+                return true;
+            case KeyCode.OemSemicolon:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = ';';
+                return true;
+            case KeyCode.OemQuotes:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '\'';
+                return true;
+            case KeyCode.OemComma:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = ',';
+                return true;
+            case KeyCode.OemPeriod:
+            case KeyCode.NumPadDecimal:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '.';
+                return true;
+            case KeyCode.OemQuestion:
+            case KeyCode.NumPadDivide:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '/';
+                return true;
+            case KeyCode.NumPadMultiply:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '*';
+                return true;
+            case KeyCode.NumPadAdd:
+                keyKind = ThingNative.THING_KEY_CHAR;
+                keyCode = '+';
+                return true;
+            default:
+                keyKind = 0u;
+                keyCode = 0u;
+                return false;
+        }
+    }
+
+    private static BindlessSrv AllocateRawSrv(BindlessHeap bindless, ID3D12Resource buffer, ulong byteLength)
+    {
+        var numDwords = (uint)Math.Max(1UL, byteLength / 4UL);
+        return bindless.AllocateSrv(buffer, new ShaderResourceViewDescription
+        {
+            Format = Format.R32_Typeless,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Buffer = new BufferShaderResourceView
             {
-                float4 bounds;
-                float4 radii;
-                ThingAffine2D transform;
-                float4 color;
-                float4 gradient;
-                float opacity;
-                float stroke_width;
-                float shadow_blur_px;
-                uint atlas_offset;
-                uint flags;
-                uint data_offset;
-                uint data_len;
-            };
-            struct ThingGpuClipRect
-            {
-                float4 rect;
-                float4 radii;
-                ThingAffine2D inv_transform;
-                uint has_parent;
-                uint parent;
-            };
-            struct ThingGradientStop { float offset; uint rgba; };
+                FirstElement = 0,
+                NumElements = numDwords,
+                Flags = BufferShaderResourceViewFlags.Raw,
+            },
+        });
+    }
 
-            static const float2 kThingQuad[6] = {
-                float2(0.0f, 0.0f), float2(1.0f, 0.0f), float2(1.0f, 1.0f),
-                float2(0.0f, 0.0f), float2(1.0f, 1.0f), float2(0.0f, 1.0f)
-            };
+    private static ID3D12RootSignature CreateUiRootSignature(ID3D12Device device)
+    {
+        const DescriptorRangeFlags tableFlags = DescriptorRangeFlags.DescriptorsVolatile | DescriptorRangeFlags.DataVolatile;
+        var parameters = new[]
+        {
+            // 0: globals @ b0 (ThingGpuGlobals = 32 bytes = 8 dwords)
+            new RootParameter1(new RootConstants(shaderRegister: 0, registerSpace: 0, num32BitValues: 8), ShaderVisibility.All),
+            // 1: _NagaConstants @ b1 (first_vertex, first_instance, other, _pad)
+            new RootParameter1(new RootConstants(shaderRegister: 1, registerSpace: 0, num32BitValues: 4), ShaderVisibility.Vertex),
+            // 2: img_tex @ t0
+            new RootParameter1(new RootDescriptorTable1(new DescriptorRange1(DescriptorRangeType.ShaderResourceView, 1u, 0u, 0u, 0u, tableFlags)), ShaderVisibility.Pixel),
+            // 3: clips @ t1
+            new RootParameter1(new RootDescriptorTable1(new DescriptorRange1(DescriptorRangeType.ShaderResourceView, 1u, 1u, 0u, 0u, tableFlags)), ShaderVisibility.All),
+            // 4: instances @ t2
+            new RootParameter1(new RootDescriptorTable1(new DescriptorRange1(DescriptorRangeType.ShaderResourceView, 1u, 2u, 0u, 0u, tableFlags)), ShaderVisibility.All),
+            // 5: stops @ t3
+            new RootParameter1(new RootDescriptorTable1(new DescriptorRange1(DescriptorRangeType.ShaderResourceView, 1u, 3u, 0u, 0u, tableFlags)), ShaderVisibility.All),
+            // 6: hb_gpu_atlas @ t4
+            new RootParameter1(new RootDescriptorTable1(new DescriptorRange1(DescriptorRangeType.ShaderResourceView, 1u, 4u, 0u, 0u, tableFlags)), ShaderVisibility.All),
+        };
 
-            float2 ThingApplyAffine(ThingAffine2D m, float2 p)
-            {
-                return float2(m.a * p.x + m.c * p.y + m.tx, m.b * p.x + m.d * p.y + m.ty);
-            }
+        var staticSamplers = new[]
+        {
+            new StaticSamplerDescription(SamplerDescription.LinearClamp, ShaderVisibility.Pixel, shaderRegister: 0, registerSpace: 0),
+        };
 
-            float4x4 ThingAffineToMatrix(ThingAffine2D m)
-            {
-                return float4x4(
-                    m.a, m.c, 0.0f, m.tx,
-                    m.b, m.d, 0.0f, m.ty,
-                    0.0f, 0.0f, 1.0f, 0.0f,
-                    0.0f, 0.0f, 0.0f, 1.0f);
-            }
-
-            float4x4 ThingMakeOrtho()
-            {
-                float sx = 2.0f / max(gThing.ViewportW, 1.0f);
-                float sy = -2.0f / max(gThing.ViewportH, 1.0f);
-                return float4x4(
-                    sx, 0.0f, 0.0f, -1.0f,
-                    0.0f, sy, 0.0f, 1.0f,
-                    0.0f, 0.0f, 1.0f, 0.0f,
-                    0.0f, 0.0f, 0.0f, 1.0f);
-            }
-
-            int4 _fensalir_hb_fetch(int offset)
-            {
-                StructuredBuffer<int4> atlas = ResourceDescriptorHeap[gThing.AtlasSrv];
-                return atlas[offset];
-            }
-            """;
-
-        var vsSource = $$"""
-            {{CommonHeader}}
-            {{vertShared}}
-
-            struct VsOut
-            {
-                float4 Position : SV_Position;
-                float2 TexCoord : TEXCOORD0;
-                float2 ScreenPos : TEXCOORD1;
-                nointerpolation uint InstIdx : TEXCOORD2;
-            };
-
-            VsOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID)
-            {
-                StructuredBuffer<ThingGpuInstance> instances = ResourceDescriptorHeap[gThing.InstancesSrv];
-                uint idx = gThing.BatchStart + iid;
-                ThingGpuInstance inst = instances[idx];
-                float2 c01 = kThingQuad[vid];
-                float2 pos = lerp(inst.bounds.xy, inst.bounds.zw, c01);
-                float2 normal = c01 * 2.0f - 1.0f;
-
-                if ((inst.flags & 1u) != 0u && inst.shadow_blur_px > 0.0f)
-                {
-                    float det = inst.transform.a * inst.transform.d - inst.transform.b * inst.transform.c;
-                    float invDet = abs(det) > 1e-6f ? (1.0f / abs(det)) : 0.0f;
-                    float2 emPad = float2(
-                        abs(inst.transform.d) + abs(inst.transform.c),
-                        abs(inst.transform.b) + abs(inst.transform.a)) * (inst.shadow_blur_px * invDet);
-                    pos += normal * emPad;
-                }
-
-                float2 texcoord = pos;
-                float4x4 m = mul(ThingMakeOrtho(), ThingAffineToMatrix(inst.transform));
-                hb_gpu_dilate(pos, texcoord, normal, float4(1.0f, 0.0f, 0.0f, 1.0f), m, float2(gThing.PhysicalW, gThing.PhysicalH));
-
-                VsOut o;
-                o.Position = mul(m, float4(pos, 0.0f, 1.0f));
-                o.TexCoord = texcoord;
-                o.ScreenPos = ThingApplyAffine(inst.transform, pos);
-                o.InstIdx = idx;
-                return o;
-            }
-            """;
-
-        var psBody = includePaint
-            ? """
-              if ((inst.flags & 1u) != 0u && inst.shadow_blur_px > 0.0f)
-              {
-                  discard;
-              }
-              float covUnused = 0.0f;
-              float4 acc = hb_gpu_paint(input.TexCoord, inst.atlas_offset, inst.color, covUnused);
-              return acc * (clipCov * inst.opacity);
-              """
-            : """
-              float2 basePixelsPerEm = 1.0f / max(fwidth(input.TexCoord), float2(1e-6f, 1e-6f));
-              float cov;
-              if ((inst.flags & 1u) != 0u && inst.shadow_blur_px > 0.0f)
-              {
-                  float scaleX = gThing.PhysicalW / max(gThing.ViewportW, 1.0f);
-                  float blurPhysicalPx = inst.shadow_blur_px * scaleX;
-                  float2 blurPixelsPerEm = basePixelsPerEm / max(1.0f, 2.0f * blurPhysicalPx);
-                  cov = _hb_gpu_slug(input.TexCoord, blurPixelsPerEm, (int)inst.atlas_offset);
-              }
-              else
-              {
-                  cov = _hb_gpu_slug(input.TexCoord, basePixelsPerEm, (int)inst.atlas_offset);
-              }
-              float4 fillPremul = ThingEvalFillSrgbPremul(inst, input.TexCoord);
-              return fillPremul * (cov * clipCov * inst.opacity);
-              """;
-
-        var psSource = $$"""
-            {{CommonHeader}}
-            {{fragShared}}
-            {{fragDraw}}
-            {{fragPaint}}
-
-            float4 ThingUnpackRgbaSrgb(uint rgba)
-            {
-                return float4(
-                    (float)(rgba & 0xffu) / 255.0f,
-                    (float)((rgba >> 8) & 0xffu) / 255.0f,
-                    (float)((rgba >> 16) & 0xffu) / 255.0f,
-                    (float)((rgba >> 24) & 0xffu) / 255.0f);
-            }
-
-            float4 ThingEvalFillSrgbPremul(ThingGpuInstance inst, float2 samplePos)
-            {
-                if (inst.data_len == 0u || gThing.StopsSrv == INVALID_BINDLESS)
-                {
-                    return float4(inst.color.rgb * inst.color.a, inst.color.a);
-                }
-
-                float t = 0.0f;
-                if ((inst.flags & 2u) != 0u)
-                {
-                    float rad = max(inst.gradient.z, 1e-6f);
-                    t = length(samplePos - inst.gradient.xy) / rad;
-                }
-                else
-                {
-                    float2 d = inst.gradient.zw - inst.gradient.xy;
-                    float denom = dot(d, d);
-                    t = (denom > 1e-6f) ? dot(samplePos - inst.gradient.xy, d) / denom : 0.0f;
-                }
-                t = saturate(t);
-
-                StructuredBuffer<ThingGradientStop> stops = ResourceDescriptorHeap[gThing.StopsSrv];
-                ThingGradientStop s0 = stops[inst.data_offset];
-                float4 c0 = ThingUnpackRgbaSrgb(s0.rgba);
-                float4 p0 = float4(c0.rgb * c0.a, c0.a);
-                if (t <= s0.offset || inst.data_len == 1u)
-                {
-                    return p0;
-                }
-
-                float offPrev = s0.offset;
-                float4 pPrev = p0;
-                [loop]
-                for (uint i = 1u; i < inst.data_len; i++)
-                {
-                    ThingGradientStop s1 = stops[inst.data_offset + i];
-                    float4 c1 = ThingUnpackRgbaSrgb(s1.rgba);
-                    float4 p1 = float4(c1.rgb * c1.a, c1.a);
-                    if (t <= s1.offset)
-                    {
-                        float span = s1.offset - offPrev;
-                        float f = (span > 1e-6f) ? (t - offPrev) / span : 0.0f;
-                        return lerp(pPrev, p1, f);
-                    }
-                    offPrev = s1.offset;
-                    pPrev = p1;
-                }
-
-                return pPrev;
-            }
-
-            float4 ThingClampCssRadii(float w, float h, float4 r)
-            {
-                float f = 1.0f;
-                float s0 = r.x + r.y;
-                float s1 = r.w + r.z;
-                float s2 = r.x + r.w;
-                float s3 = r.y + r.z;
-                if (s0 > w && s0 > 0.0f) f = min(f, w / s0);
-                if (s1 > w && s1 > 0.0f) f = min(f, w / s1);
-                if (s2 > h && s2 > 0.0f) f = min(f, h / s2);
-                if (s3 > h && s3 > 0.0f) f = min(f, h / s3);
-                return r * f;
-            }
-
-            float ThingSdRoundedBox(float2 p, float2 halfSize, float4 radii)
-            {
-                float2 rSide = (p.x > 0.0f) ? float2(radii.y, radii.z) : float2(radii.x, radii.w);
-                float r = (p.y > 0.0f) ? rSide.y : rSide.x;
-                float2 q = abs(p) - halfSize + r;
-                return min(max(q.x, q.y), 0.0f) + length(max(q, 0.0f)) - r;
-            }
-
-            float ThingEvalClipCoverage(float2 screenPos)
-            {
-                if (gThing.HasClip == 0u || gThing.ClipsSrv == INVALID_BINDLESS)
-                {
-                    return 1.0f;
-                }
-                StructuredBuffer<ThingGpuClipRect> clips = ResourceDescriptorHeap[gThing.ClipsSrv];
-                float cov = 1.0f;
-                uint cid = gThing.ClipId;
-                [loop]
-                for (int step = 0; step < 16; step++)
-                {
-                    ThingGpuClipRect c = clips[cid];
-                    float2 lp = ThingApplyAffine(c.inv_transform, screenPos);
-                    float2 halfSize = 0.5f * c.rect.zw;
-                    float2 center = c.rect.xy + halfSize;
-                    float4 radii = ThingClampCssRadii(c.rect.z, c.rect.w, c.radii);
-                    float sd = ThingSdRoundedBox(lp - center, halfSize, radii);
-                    float aa = max(length(float2(ddx(sd), ddy(sd))), 1e-4f);
-                    cov *= saturate(0.5f - sd / aa);
-                    if (c.has_parent == 0u) break;
-                    cid = c.parent;
-                }
-                return cov;
-            }
-
-            struct PsIn
-            {
-                float4 Position : SV_Position;
-                float2 TexCoord : TEXCOORD0;
-                float2 ScreenPos : TEXCOORD1;
-                nointerpolation uint InstIdx : TEXCOORD2;
-            };
-
-            float4 main(PsIn input) : SV_Target0
-            {
-                StructuredBuffer<ThingGpuInstance> instances = ResourceDescriptorHeap[gThing.InstancesSrv];
-                ThingGpuInstance inst = instances[input.InstIdx];
-                float clipCov = ThingEvalClipCoverage(input.ScreenPos);
-                {{psBody}}
-            }
-            """;
-
-        var tag = includePaint ? "HbPaint" : "HbDraw";
-        var vs = compiler.CompileSource(vsSource, $"Thing{tag}.vs.hlsl", "main", DxcShaderCompiler.DefaultVertexProfile);
-        var ps = compiler.CompileSource(psSource, $"Thing{tag}.ps.hlsl", "main", DxcShaderCompiler.DefaultPixelProfile);
-        return (vs, ps);
+        var versionedDesc = new VersionedRootSignatureDescription(
+            new RootSignatureDescription1(RootSignatureFlags.None, parameters, staticSamplers));
+        var rootSignature = device.CreateRootSignature(0, versionedDesc);
+        rootSignature.Name = "Fensalir.ThingUiRootSignature";
+        return rootSignature;
     }
 
     private static ID3D12PipelineState CreateOverlayPso(
@@ -899,6 +1665,25 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     public void Dispose()
     {
+        foreach (var entry in bitmapTextures.Values)
+        {
+            entry.Dispose(bindless);
+        }
+
+        bitmapTextures.Clear();
+
+        foreach (var list in slotRetiredBitmaps.Values)
+        {
+            foreach (var entry in list)
+            {
+                entry.Dispose(bindless);
+            }
+
+            list.Clear();
+        }
+
+        slotRetiredBitmaps.Clear();
+
         foreach (var list in slotAtlasUploads.Values)
         {
             foreach (var res in list)
@@ -917,27 +1702,38 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             frameBuffers[i] = null;
         }
 
+        if (fallbackImageSrv.IsValid)
+        {
+            bindless.Free(fallbackImageSrv);
+            fallbackImageSrv = BindlessSrv.Invalid;
+        }
+
+        fallbackImageUpload?.Dispose();
+        fallbackImageUpload = null;
+        fallbackImageTex?.Dispose();
+        fallbackImageTex = null;
+        fallbackImageTracked = null;
+
         if (atlasSrv.IsValid)
         {
             bindless.Free(atlasSrv);
-            atlasSrv = default;
+            atlasSrv = BindlessSrv.Invalid;
         }
 
         atlasBuffer?.Dispose();
         atlasBuffer = null;
+        atlasTracked = null;
 
-        if (linearClampSampler.IsValid)
-        {
-            bindless.Free(linearClampSampler);
-            linearClampSampler = default;
-        }
-
+        imagePso?.Dispose();
+        imagePso = null;
         hbPaintPso?.Dispose();
         hbPaintPso = null;
         hbDrawPso?.Dispose();
         hbDrawPso = null;
         rectPso?.Dispose();
         rectPso = null;
+        uiRootSignature?.Dispose();
+        uiRootSignature = null;
 
         if (host != null)
         {
@@ -946,50 +1742,98 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         }
     }
 
+    private readonly record struct BitmapTextureEntry(ID3D12Resource Texture, BindlessSrv Srv)
+    {
+        public void Dispose(BindlessHeap heap)
+        {
+            if (Srv.IsValid)
+            {
+                heap.Free(Srv);
+            }
+
+            Texture.Dispose();
+        }
+    }
+
     private sealed class PerFrameBuffers : IDisposable
     {
+        private readonly ID3D12Device device;
         private readonly BindlessHeap bindless;
-        private readonly ID3D12Resource instanceBuffer;
-        private readonly ID3D12Resource clipBuffer;
-        private readonly ID3D12Resource stopBuffer;
+        private readonly int slotIndex;
+        private ID3D12Resource instanceBuffer;
+        private ID3D12Resource clipBuffer;
+        private ID3D12Resource stopBuffer;
+        private int instanceCapacity;
+        private int clipCapacity;
+        private int stopCapacity;
 
         public PerFrameBuffers(ID3D12Device device, BindlessHeap bindless, int slotIndex)
         {
+            this.device = device;
             this.bindless = bindless;
+            this.slotIndex = slotIndex;
+            instanceCapacity = InitialInstanceCapacity;
+            clipCapacity = InitialClipCapacity;
+            stopCapacity = InitialStopCapacity;
 
-            (instanceBuffer, InstanceSrv) = CreateStructuredUpload<ThingGpuInstance>(
-                device, bindless, InitialInstanceCapacity, $"Fensalir.ThingInstances[{slotIndex}]");
-            (clipBuffer, ClipSrv) = CreateStructuredUpload<ThingGpuClipRect>(
-                device, bindless, InitialClipCapacity, $"Fensalir.ThingClips[{slotIndex}]");
-            (stopBuffer, StopSrv) = CreateStructuredUpload<ThingGradientStop>(
-                device, bindless, InitialStopCapacity, $"Fensalir.ThingStops[{slotIndex}]");
+            (instanceBuffer, InstanceSrv) = CreateRawUpload<ThingGpuInstance>(
+                device, bindless, instanceCapacity, $"Fensalir.ThingInstances[{slotIndex}]");
+            (clipBuffer, ClipSrv) = CreateRawUpload<ThingGpuClipRect>(
+                device, bindless, clipCapacity, $"Fensalir.ThingClips[{slotIndex}]");
+            (stopBuffer, StopSrv) = CreateRawUpload<ThingGpuStop>(
+                device, bindless, stopCapacity, $"Fensalir.ThingStops[{slotIndex}]");
         }
 
-        public BindlessSrv InstanceSrv { get; }
-        public BindlessSrv ClipSrv { get; }
-        public BindlessSrv StopSrv { get; }
+        public BindlessSrv InstanceSrv { get; private set; }
+        public BindlessSrv ClipSrv { get; private set; }
+        public BindlessSrv StopSrv { get; private set; }
         public uint ClipCount { get; private set; }
         public uint StopCount { get; private set; }
 
         public void Upload(ThingGpuFrameView* gpu)
         {
-            CopyBuffer(instanceBuffer, gpu->instances_ptr, gpu->instances_len, InitialInstanceCapacity, Unsafe.SizeOf<ThingGpuInstance>(), "instances");
-            CopyBuffer(clipBuffer, gpu->clips_ptr, gpu->clips_len, InitialClipCapacity, Unsafe.SizeOf<ThingGpuClipRect>(), "clips");
+            if (gpu->instances_len > (uint)instanceCapacity)
+            {
+                var nextCap = Math.Max(instanceCapacity * 2, (int)gpu->instances_len);
+                bindless.Free(InstanceSrv);
+                instanceBuffer.Dispose();
+                instanceCapacity = nextCap;
+                (instanceBuffer, InstanceSrv) = CreateRawUpload<ThingGpuInstance>(
+                    device, bindless, instanceCapacity, $"Fensalir.ThingInstances[{slotIndex}]");
+            }
+
+            if (gpu->clips_len > (uint)clipCapacity)
+            {
+                var nextCap = Math.Max(clipCapacity * 2, (int)gpu->clips_len);
+                bindless.Free(ClipSrv);
+                clipBuffer.Dispose();
+                clipCapacity = nextCap;
+                (clipBuffer, ClipSrv) = CreateRawUpload<ThingGpuClipRect>(
+                    device, bindless, clipCapacity, $"Fensalir.ThingClips[{slotIndex}]");
+            }
+
+            if (gpu->stops_len > (uint)stopCapacity)
+            {
+                var nextCap = Math.Max(stopCapacity * 2, (int)gpu->stops_len);
+                bindless.Free(StopSrv);
+                stopBuffer.Dispose();
+                stopCapacity = nextCap;
+                (stopBuffer, StopSrv) = CreateRawUpload<ThingGpuStop>(
+                    device, bindless, stopCapacity, $"Fensalir.ThingStops[{slotIndex}]");
+            }
+
+            CopyBuffer(instanceBuffer, gpu->instances_ptr, gpu->instances_len, instanceCapacity, Unsafe.SizeOf<ThingGpuInstance>());
+            CopyBuffer(clipBuffer, gpu->clips_ptr, gpu->clips_len, clipCapacity, Unsafe.SizeOf<ThingGpuClipRect>());
             ClipCount = gpu->clips_len;
-            CopyBuffer(stopBuffer, gpu->stops_ptr, gpu->stops_len, InitialStopCapacity, Unsafe.SizeOf<ThingGradientStop>(), "stops");
+            CopyBuffer(stopBuffer, gpu->stops_ptr, gpu->stops_len, stopCapacity, Unsafe.SizeOf<ThingGpuStop>());
             StopCount = gpu->stops_len;
         }
 
-        private static void CopyBuffer(ID3D12Resource buffer, void* src, uint count, int capacity, int stride, string label)
+        private static void CopyBuffer(ID3D12Resource buffer, void* src, uint count, int capacity, int stride)
         {
             if (src == null || count == 0u)
             {
                 return;
-            }
-
-            if (count > capacity)
-            {
-                throw new InvalidOperationException($"Thing overlay {label} buffer overflow: {count} > {capacity}.");
             }
 
             var byteLen = (ulong)count * (ulong)stride;
@@ -1004,31 +1848,20 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             }
         }
 
-        private static (ID3D12Resource, BindlessSrv) CreateStructuredUpload<T>(
+        private static (ID3D12Resource, BindlessSrv) CreateRawUpload<T>(
             ID3D12Device device,
             BindlessHeap bindless,
             int count,
             string name)
             where T : unmanaged
         {
-            var stride = (uint)Unsafe.SizeOf<T>();
+            var byteSize = (ulong)count * (ulong)Unsafe.SizeOf<T>();
             var res = device.CreateCommittedResource(
                 HeapType.Upload,
-                ResourceDescription.Buffer((ulong)count * stride),
+                ResourceDescription.Buffer(byteSize),
                 ResourceStates.GenericRead);
             res.Name = name;
-            var srv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
-            {
-                Format = Format.Unknown,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Buffer = new BufferShaderResourceView
-                {
-                    FirstElement = 0,
-                    NumElements = (uint)count,
-                    StructureByteStride = stride,
-                },
-            });
+            var srv = AllocateRawSrv(bindless, res, byteSize);
             return (res, srv);
         }
 
@@ -1041,26 +1874,5 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             clipBuffer.Dispose();
             instanceBuffer.Dispose();
         }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ThingRootConstants
-    {
-        public uint InstancesSrv;
-        public uint ClipsSrv;
-        public uint StopsSrv;
-        public uint AtlasSrv;
-        public uint ImageSrv;
-        public uint SamplerIdx;
-        public uint BatchStart;
-        public uint HasClip;
-        public uint ClipId;
-        public float ViewportW;
-        public float ViewportH;
-        public float PhysicalW;
-        public float PhysicalH;
-        public uint Pad0;
-        public uint Pad1;
-        public uint Pad2;
     }
 }

@@ -1512,8 +1512,7 @@ public static class SponzaShowcaseRunner
 
         var baseDirDll = Path.Combine(AppContext.BaseDirectory, "thing_ffi.dll");
         return File.Exists(baseDirDll)
-            || File.Exists(ThingNative.DefaultDevDllPath)
-            || File.Exists(ThingNative.FallbackDevDllPath);
+            || File.Exists(ThingNative.DefaultDevDllPath);
     }
 
     private static string ResolveAssetPath(string relativePath)

@@ -21,6 +21,7 @@ public sealed class BindlessHeap : IDisposable
     private readonly uint resourceIncrementSize;
     private readonly uint samplerIncrementSize;
     private readonly CpuDescriptorHandle resourceCpuStart;
+    private readonly GpuDescriptorHandle resourceGpuStart;
     private readonly CpuDescriptorHandle samplerCpuStart;
 
     private readonly Stack<uint> freeResources = new();
@@ -43,6 +44,7 @@ public sealed class BindlessHeap : IDisposable
         resourceIncrementSize = device.GetDescriptorHandleIncrementSize(
             DescriptorHeapType.ConstantBufferViewShaderResourceViewUnorderedAccessView);
         resourceCpuStart = resourceHeap.GetCPUDescriptorHandleForHeapStart();
+        resourceGpuStart = resourceHeap.GetGPUDescriptorHandleForHeapStart();
 
         samplerHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
             DescriptorHeapType.Sampler,
@@ -251,6 +253,16 @@ public sealed class BindlessHeap : IDisposable
             liveSamplers[index] = false;
             freeSamplers.Push(index);
         }
+    }
+
+    internal GpuDescriptorHandle GetResourceGpuHandle(uint index)
+    {
+        if (index >= MaxResourceDescriptors)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), index, "Resource descriptor index out of bounds.");
+        }
+
+        return resourceGpuStart + (int)(index * resourceIncrementSize);
     }
 
     private CpuDescriptorHandle GetResourceCpuHandle(uint index) =>

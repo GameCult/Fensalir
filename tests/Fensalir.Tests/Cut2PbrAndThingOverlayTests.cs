@@ -19,10 +19,10 @@ public sealed class Cut2PbrAndThingOverlayTests
     private const string ArsenalDepotGlb = @"F:\Projects\Aetheria\GameData\Mods\aetheria.arsenal-depot\ship.glb";
 
     [Fact]
-    public void ThingGpuInstance_LayoutMatchesAbiV2_116Bytes()
+    public void ThingGpuInstance_LayoutMatchesAbiV7_128Bytes()
     {
-        Assert.Equal(116, Marshal.SizeOf<ThingGpuInstance>());
-        Assert.Equal(3u, ThingNative.thing_ffi_abi_version());
+        Assert.Equal(128, Marshal.SizeOf<ThingGpuInstance>());
+        Assert.Equal(7u, ThingNative.thing_ffi_abi_version());
     }
 
     [Fact]

@@ -4,12 +4,14 @@ using System.Text;
 namespace Fensalir.D3D12.Thing;
 
 /// <summary>
-/// Canonical MessagePack builder for Thing 2.1 <c>gamecult.thing.surface.v3</c> documents.
-/// Matches <c>thing-contract</c> slot layouts verbatim (NodeCommon 4, BoxStyle 26, BoxNode 7,
-/// TextNode 9, PathNode 10 under Node arm 14, SurfaceDocument 7).
+/// Canonical MessagePack builder for Thing 3.0 <c>gamecult.thing3.surface</c> (v1) and
+/// <c>gamecult.thing3.asset_catalog</c> (v1) documents matching <c>contracts/thing3/thing.cult.ron</c>.
 /// </summary>
 public sealed class ThingSurfaceBuilder
 {
+    public const string SurfaceSchema = "gamecult.thing3.surface";
+    public const string AssetCatalogSchema = "gamecult.thing3.asset_catalog";
+
     public enum DimensionKind : uint
     {
         Px = 0,
@@ -79,6 +81,14 @@ public sealed class ThingSurfaceBuilder
         Auto = 0,
         Ignore = 1,
         DropTarget = 2,
+    }
+
+    public enum ImageFit : uint
+    {
+        Contain = 0,
+        Cover = 1,
+        Fill = 2,
+        Unscaled = 3,
     }
 
     public readonly record struct ColorRef
@@ -161,6 +171,14 @@ public sealed class ThingSurfaceBuilder
         public static Edges Uniform(double v) => new(v, v, v, v);
     }
 
+    public readonly record struct InsetSpec(double? Top = null, double? Right = null, double? Bottom = null, double? Left = null)
+    {
+        public static InsetSpec Auto => default;
+        public static implicit operator InsetSpec(Edges e) => new(e.Top, e.Right, e.Bottom, e.Left);
+    }
+
+    public readonly record struct AssetEntrySpec(string Id, string MediaType, string Uri, int Width, int Height);
+
     public readonly record struct PathOp
     {
         public uint Arm { get; }
@@ -214,7 +232,7 @@ public sealed class ThingSurfaceBuilder
     public abstract class NodeSpec
     {
         public string Id { get; init; } = string.Empty;
-        public HitMode HitMode { get; init; } = HitMode.Ignore;
+        public HitMode HitMode { get; init; } = HitMode.Auto;
     }
 
     public sealed class BoxSpec : NodeSpec
@@ -227,7 +245,7 @@ public sealed class ThingSurfaceBuilder
         public double Gap { get; init; }
         public Edges Padding { get; init; } = Edges.Zero;
         public Edges Margin { get; init; } = Edges.Zero;
-        public Edges Inset { get; init; } = Edges.Zero;
+        public InsetSpec Inset { get; init; } = InsetSpec.Auto;
         public Align AlignItems { get; init; } = Align.Auto;
         public Align JustifyContent { get; init; } = Align.Auto;
         public FillPaint? Background { get; init; }
@@ -252,11 +270,28 @@ public sealed class ThingSurfaceBuilder
         public List<PathOp> Ops { get; } = [];
         public FillPaint? Fill { get; init; }
         public StrokeStyleSpec? Stroke { get; init; }
+        public FillPaint? StrokePaint { get; init; }
         public DropShadowSpec? Shadow { get; init; }
     }
 
+    public sealed class ImageSpec : NodeSpec
+    {
+        public string Catalog { get; init; } = string.Empty;
+        public string Asset { get; init; } = string.Empty;
+        public ImageFit Fit { get; init; } = ImageFit.Contain;
+        public string Alt { get; init; } = string.Empty;
+    }
+
+    public sealed class EmbedSpec : NodeSpec
+    {
+        public string SlotKind { get; init; } = string.Empty;
+        public string SlotId { get; init; } = string.Empty;
+        public double Width { get; init; }
+        public double Height { get; init; }
+    }
+
     /// <summary>
-    /// Helper for building a standard Fensalir HUD card surface document (v3).
+    /// Helper for building a standard Fensalir HUD card surface document (Thing 3.0).
     /// </summary>
     public static byte[] BuildHudSurface(
         string providerId,
@@ -282,6 +317,7 @@ public sealed class ThingSurfaceBuilder
         var root = new BoxSpec
         {
             Id = "hud-card",
+            HitMode = HitMode.Ignore,
             Display = Display.Flex,
             Direction = Direction.Column,
             Gap = gap,
@@ -312,8 +348,8 @@ public sealed class ThingSurfaceBuilder
     public static byte[] BuildSurface(string providerId, string label, long version, string title, NodeSpec root)
     {
         var w = new MsgPackWriter();
-        // SurfaceDocument (7 slots)
-        w.Array(7);
+        // SurfaceDocument (8 slots)
+        w.Array(8);
         w.Str(providerId);
         w.Str(label);
         w.Int(version);
@@ -321,6 +357,34 @@ public sealed class ThingSurfaceBuilder
         WriteNode(w, root);
         w.Array(0); // commands
         w.Array(0); // shortcuts
+        w.Nil();    // styles
+        return w.ToArray();
+    }
+
+    public static byte[] BuildAssetCatalog(
+        string providerId,
+        string catalogId,
+        long version,
+        IReadOnlyList<AssetEntrySpec> assets)
+    {
+        var w = new MsgPackWriter();
+        // AssetCatalog (4 slots)
+        w.Array(4);
+        w.Str(providerId);
+        w.Str(catalogId);
+        w.Int(version);
+        w.Array(assets.Count);
+        foreach (var entry in assets)
+        {
+            // AssetEntry (5 slots)
+            w.Array(5);
+            w.Str(entry.Id);
+            w.Str(entry.MediaType);
+            w.Str(entry.Uri);
+            w.Int(entry.Width);
+            w.Int(entry.Height);
+        }
+
         return w.ToArray();
     }
 
@@ -332,11 +396,12 @@ public sealed class ThingSurfaceBuilder
         var box = new BoxSpec
         {
             Id = id,
+            HitMode = HitMode.Auto,
             Display = Display.Block,
             Position = Position.Absolute,
             Width = width,
             Height = height,
-            Inset = new Edges(Top: top, Right: 0.0, Bottom: 0.0, Left: left),
+            Inset = new InsetSpec(Top: top, Left: left),
             Role = Role.Group,
         };
         box.Children.Add(child);
@@ -353,6 +418,12 @@ public sealed class ThingSurfaceBuilder
             case TextSpec t:
                 WriteTextNode(w, t);
                 break;
+            case ImageSpec img:
+                WriteImageNode(w, img);
+                break;
+            case EmbedSpec emb:
+                WriteEmbedNode(w, emb);
+                break;
             case PathSpec p:
                 WritePathNode(w, p);
                 break;
@@ -363,19 +434,28 @@ public sealed class ThingSurfaceBuilder
 
     private static void WriteCommon(MsgPackWriter w, NodeSpec node)
     {
-        // NodeCommon (4 slots): id, visible, a11y_label, hit_mode
-        w.Array(4);
+        // NodeCommon (13 slots)
+        w.Array(13);
         w.Str(node.Id);
-        WriteBoolLiteral(w, true);
-        w.Nil();
-        WriteUnitUnion(w, (uint)node.HitMode);
+        WriteBoolLiteral(w, true);               // visible: ValBool
+        WriteValFiniteF64(w, 1.0);               // opacity: ValOpacity
+        w.Nil();                                 // a11y_label
+        w.Nil();                                 // tooltip
+        WriteUnitUnion(w, (uint)node.HitMode);   // hit_mode
+        WriteUnitUnion(w, 0u);                   // cursor: CursorIcon::Default
+        w.Nil();                                 // states
+        w.Nil();                                 // translate
+        w.Nil();                                 // z_order
+        w.Nil();                                 // drag
+        w.Nil();                                 // selected
+        w.Nil();                                 // style_class
     }
 
     private static void WriteBoxNode(MsgPackWriter w, BoxSpec b)
     {
         w.Array(2);
         w.UInt(0); // Node::Box
-        w.Array(7);
+        w.Array(8);
         WriteCommon(w, b);
         WriteBoxStyle(w, b);
         WritePaint(w, b.Background, b.Border, b.Radii, b.Shadow);
@@ -387,15 +467,16 @@ public sealed class ThingSurfaceBuilder
         }
         w.Nil(); // on_pointer
         w.Nil(); // on_wheel
+        w.Nil(); // tooltip_node
     }
 
     private static void WriteTextNode(MsgPackWriter w, TextSpec t)
     {
         w.Array(2);
         w.UInt(1); // Node::Text
-        w.Array(9);
+        w.Array(11);
         WriteCommon(w, t);
-        w.Array(2); w.UInt(0); w.Array(1); w.Str(t.Text); // TextSource::Literal
+        w.Array(2); w.UInt(0); w.Array(1); w.Str(t.Text); // ValString::Const
         w.Str(t.StyleToken);
         w.Bool(t.Wrap);
         w.Nil(); // max_lines
@@ -403,13 +484,45 @@ public sealed class ThingSurfaceBuilder
         w.Array(0); // axes
         w.Array(0); // features
         w.Nil(); // palette
+        w.Nil(); // ellipsis
+        w.Nil(); // spans
+    }
+
+    private static void WriteImageNode(MsgPackWriter w, ImageSpec img)
+    {
+        w.Array(2);
+        w.UInt(2); // Node::Image
+        w.Array(6);
+        WriteCommon(w, img);
+        w.Str(img.Catalog);
+        w.Str(img.Asset);
+        WriteUnitUnion(w, (uint)img.Fit);
+        w.Array(2); w.UInt(0); w.Array(1); w.Str(img.Alt); // ValString::Const
+        w.Nil(); // tooltip_node
+    }
+
+    private static void WriteEmbedNode(MsgPackWriter w, EmbedSpec emb)
+    {
+        w.Array(2);
+        w.UInt(11); // Node::Embed
+        w.Array(5);
+        WriteCommon(w, emb);
+        w.Str(emb.SlotKind);
+        w.Str(emb.SlotId);
+        w.Double(emb.Width);
+        w.Double(emb.Height);
     }
 
     private static void WritePathNode(MsgPackWriter w, PathSpec p)
     {
+        // When Stroke is provided without an explicit StrokePaint, treat Fill as the stroke paint
+        // so Thing 2.1 stroked polyline specs emit a valid Thing 3.0 PathNode with 0 diagnostics.
+        var fill = p.Stroke is not null && p.StrokePaint is null ? null : p.Fill;
+        var strokePaint = p.Stroke is not null ? (p.StrokePaint ?? p.Fill) : p.StrokePaint;
+
         w.Array(2);
         w.UInt(14); // Node::Path
-        w.Array(10);
+        w.Array(12);
         WriteCommon(w, p);
         w.Double(p.Width);
         w.Double(p.Height);
@@ -419,7 +532,7 @@ public sealed class ThingSurfaceBuilder
             WritePathOp(w, op);
         }
         w.Nil(); // cache_key
-        if (p.Fill is not null) WriteFillPaint(w, p.Fill); else w.Nil();
+        if (fill is not null) WriteFillPaint(w, fill); else w.Nil();
         if (p.Stroke is { } s)
         {
             w.Array(4);
@@ -432,9 +545,11 @@ public sealed class ThingSurfaceBuilder
         {
             w.Nil();
         }
+        if (strokePaint is not null) WriteFillPaint(w, strokePaint); else w.Nil();
         if (p.Shadow is { } sh) WriteDropShadow(w, sh); else w.Nil();
         w.Nil(); // on_pointer
         w.Nil(); // on_wheel
+        w.Nil(); // tooltip_node
     }
 
     private static void WritePathOp(MsgPackWriter w, PathOp op)
@@ -508,8 +623,8 @@ public sealed class ThingSurfaceBuilder
                 w.Double(op.B);
                 w.Double(op.C);
                 w.Double(op.D);
-                w.Double(op.E);
-                w.Double(op.F);
+                WriteValFiniteF64(w, op.E);
+                WriteValFiniteF64(w, op.F);
                 break;
             default:
                 throw new NotSupportedException($"Unknown PathOp arm {op.Arm}");
@@ -530,7 +645,11 @@ public sealed class ThingSurfaceBuilder
         WriteOptSize2(w, null, null); // min_size
         WriteOptSize2(w, null, null); // max_size
         WriteUnitUnion(w, (uint)b.Position);
-        WriteEdges(w, b.Inset);
+        w.Array(4);
+        WriteOptDimPx(w, b.Inset.Top);
+        WriteOptDimPx(w, b.Inset.Right);
+        WriteOptDimPx(w, b.Inset.Bottom);
+        WriteOptDimPx(w, b.Inset.Left);
         WriteUnitUnion(w, 0); // Overflow::Visible
         WriteUnitUnion(w, (uint)b.AlignItems);
         WriteUnitUnion(w, 0); // align_self: Auto
@@ -556,7 +675,7 @@ public sealed class ThingSurfaceBuilder
         {
             w.Array(2);
             WriteFillPaint(w, bd.Fill);
-            w.Double(bd.Width);
+            WriteValFiniteF64(w, bd.Width);
         }
         else
         {
@@ -584,20 +703,22 @@ public sealed class ThingSurfaceBuilder
         {
             w.Array(2);
             w.UInt(1); // GradientKind::Radial
-            w.Array(3);
+            w.Array(4);
             w.Double(fill.X0);
             w.Double(fill.Y0);
             w.Double(fill.Radius);
+            WriteUnitUnion(w, 1u); // GradientUnits::UserSpace
         }
         else
         {
             w.Array(2);
             w.UInt(0); // GradientKind::Linear
-            w.Array(4);
+            w.Array(5);
             w.Double(fill.X0);
             w.Double(fill.Y0);
             w.Double(fill.X1);
             w.Double(fill.Y1);
+            WriteUnitUnion(w, 1u); // GradientUnits::UserSpace
         }
 
         w.Array(fill.Stops.Count);
@@ -633,19 +754,27 @@ public sealed class ThingSurfaceBuilder
     private static void WriteDropShadow(MsgPackWriter w, DropShadowSpec sh)
     {
         w.Array(4);
-        w.Double(sh.OffsetX);
-        w.Double(sh.OffsetY);
-        w.Double(sh.BlurPx);
+        WriteValFiniteF64(w, sh.OffsetX);
+        WriteValFiniteF64(w, sh.OffsetY);
+        WriteValFiniteF64(w, sh.BlurPx);
         WriteColorRef(w, sh.Color);
     }
 
     private static void WriteRadii(MsgPackWriter w, CornerRadii r)
     {
         w.Array(4);
-        w.Double(r.Tl);
-        w.Double(r.Tr);
-        w.Double(r.Br);
-        w.Double(r.Bl);
+        WriteValFiniteF64(w, r.Tl);
+        WriteValFiniteF64(w, r.Tr);
+        WriteValFiniteF64(w, r.Br);
+        WriteValFiniteF64(w, r.Bl);
+    }
+
+    private static void WriteValFiniteF64(MsgPackWriter w, double v)
+    {
+        w.Array(2);
+        w.UInt(0);
+        w.Array(1);
+        w.Double(v);
     }
 
     private static void WriteDimPx(MsgPackWriter w, double px)
@@ -653,7 +782,19 @@ public sealed class ThingSurfaceBuilder
         w.Array(2);
         w.UInt((uint)DimensionKind.Px);
         w.Array(1);
-        w.Double(px);
+        WriteValFiniteF64(w, px);
+    }
+
+    private static void WriteOptDimPx(MsgPackWriter w, double? px)
+    {
+        if (px.HasValue)
+        {
+            WriteDimPx(w, px.Value);
+        }
+        else
+        {
+            w.Nil();
+        }
     }
 
     private static void WriteDimAuto(MsgPackWriter w)

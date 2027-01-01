@@ -1,8 +1,6 @@
-using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using Fensalir.D3D12;
 using Fensalir.D3D12.Thing;
 using Vortice.Direct3D12;
@@ -706,11 +704,25 @@ public sealed class Cut5TaaAndIndirectTests
             ("hud.text", new ThingRgba(244, 240, 232, 255)),
         ]);
 
-        var surfacePayload = BuildHudSurfaceMessagePack(
+        var surfacePayload = ThingSurfaceBuilder.BuildHudSurface(
             providerId: "fensalir.cut5",
             label: "hud",
             version: 1,
-            title: "Fensalir v2 Sponza");
+            title: "Fensalir v2 Sponza",
+            lines:
+            [
+                "FENSALIR v2 // SPONZA CUT 5",
+                "MOTION VEC | HALTON TAA | RCAS | EXECUTEINDIRECT",
+            ],
+            cardWidth: 520.0,
+            cardHeight: 84.0,
+            margin: 18.0,
+            padding: 14.0,
+            gap: 5.0,
+            borderWidth: 1.5,
+            cornerRadius: 8.0,
+            gradStart: new ThingRgba(12, 16, 24, 224),
+            gradEnd: new ThingRgba(28, 34, 46, 206));
         thingPass.AdmitAndShowSurface(
             providerId: "fensalir.cut5",
             surfaceKey: "thing:surface:fensalir.cut5.hud",
@@ -1103,150 +1115,5 @@ public sealed class Cut5TaaAndIndirectTests
             dir = dir.Parent;
         }
         throw new DirectoryNotFoundException("Could not locate Fensalir.sln above test output directory.");
-    }
-
-    private static byte[] BuildHudSurfaceMessagePack(string providerId, string label, long version, string title)
-    {
-        var w = new MsgPackWriter();
-
-        void WriteDimPx(double px) { w.Array(2); w.UInt(0); w.Array(1); w.Double(px); }
-        void WriteDimAuto() { w.Array(2); w.UInt(3); w.Array(0); }
-        void WriteSize2(double width, double height, bool auto)
-        {
-            w.Array(2);
-            if (auto) { WriteDimAuto(); WriteDimAuto(); }
-            else { WriteDimPx(width); WriteDimPx(height); }
-        }
-        void WriteEdgesUniform(double px) { w.Array(4); WriteDimPx(px); WriteDimPx(px); WriteDimPx(px); WriteDimPx(px); }
-        void WriteColorToken(string name) { w.Array(2); w.UInt(0); w.Array(1); w.Str(name); }
-        void WriteColorRgba(byte r, byte g, byte b, byte a) { w.Array(2); w.UInt(1); w.Array(4); w.UInt(r); w.UInt(g); w.UInt(b); w.UInt(a); }
-        void WriteBoolLiteral(bool v) { w.Array(2); w.UInt(0); w.Array(1); w.Bool(v); }
-        void WriteTextLiteral(string text) { w.Array(2); w.UInt(0); w.Array(1); w.Str(text); }
-        void WriteCommon(string id) { w.Array(3); w.Str(id); WriteBoolLiteral(true); w.Nil(); }
-
-        void WriteBoxStyle(double pad, double gap, double margin = 0.0)
-        {
-            w.Array(26);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(1); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            WriteSize2(gap, gap, auto: false);
-            WriteEdgesUniform(pad);
-            WriteEdgesUniform(margin);
-            WriteSize2(0, 0, auto: true);
-            WriteSize2(0, 0, auto: true);
-            WriteSize2(0, 0, auto: true);
-            w.Array(2); w.UInt(0); w.Array(0);
-            WriteEdgesUniform(0.0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            w.Double(0.0);
-            w.Double(0.0);
-            WriteDimAuto();
-            w.Array(0);
-            w.Array(0);
-            w.Array(2); w.UInt(0); w.Array(0);
-            WriteDimAuto();
-            WriteDimAuto();
-            w.UInt(0);
-            w.UInt(0);
-        }
-
-        void WriteTextNode(string id, string text)
-        {
-            w.Array(2);
-            w.UInt(1);
-            w.Array(9);
-            WriteCommon(id);
-            WriteTextLiteral(text);
-            w.Str("body");
-            w.Bool(false);
-            w.Nil();
-            w.Bool(false);
-            w.Array(0);
-            w.Array(0);
-            w.Nil();
-        }
-
-        w.Array(6);
-        w.Str(providerId);
-        w.Str(label);
-        w.Int(version);
-        w.Str(title);
-
-        w.Array(2);
-        w.UInt(0);
-        w.Array(5);
-        WriteCommon("hud-card");
-        WriteBoxStyle(pad: 14.0, gap: 5.0, margin: 18.0);
-
-        w.Array(4);
-        w.Array(2);
-        w.UInt(1);
-        w.Array(2);
-        w.Array(2); w.UInt(0); w.Array(4); w.Double(0.0); w.Double(0.0); w.Double(520.0); w.Double(84.0);
-        w.Array(2);
-        w.Array(2); w.Double(0.0); WriteColorRgba(12, 16, 24, 224);
-        w.Array(2); w.Double(1.0); WriteColorRgba(28, 34, 46, 206);
-        w.Array(2);
-        w.Array(2); w.UInt(0); w.Array(1); WriteColorToken("hud.border");
-        w.Double(1.5);
-        w.Array(4); w.Double(8.0); w.Double(8.0); w.Double(8.0); w.Double(8.0);
-        w.Nil();
-
-        w.Array(2); w.UInt(1); w.Array(0);
-
-        w.Array(2);
-        WriteTextNode("hud-title", "FENSALIR v2 // SPONZA CUT 5");
-        WriteTextNode("hud-pipe", "MOTION VEC | HALTON TAA | RCAS | EXECUTEINDIRECT");
-
-        w.Array(0);
-        return w.ToArray();
-    }
-
-    private sealed class MsgPackWriter
-    {
-        private readonly List<byte> buf = new(512);
-        public void Nil() => buf.Add(0xC0);
-        public void Bool(bool v) => buf.Add(v ? (byte)0xC3 : (byte)0xC2);
-        public void UInt(ulong v)
-        {
-            if (v <= 0x7F) buf.Add((byte)v);
-            else if (v <= 0xFF) { buf.Add(0xCC); buf.Add((byte)v); }
-            else if (v <= 0xFFFF) { buf.Add(0xCD); WriteU16((ushort)v); }
-            else { buf.Add(0xCE); WriteU32((uint)v); }
-        }
-        public void Int(long v)
-        {
-            if (v >= 0) UInt((ulong)v);
-            else { buf.Add(0xD3); WriteI64(v); }
-        }
-        public void Double(double v)
-        {
-            buf.Add(0xCB);
-            Span<byte> tmp = stackalloc byte[8];
-            BinaryPrimitives.WriteDoubleBigEndian(tmp, v);
-            buf.AddRange(tmp);
-        }
-        public void Str(string s)
-        {
-            var bytes = Encoding.UTF8.GetBytes(s);
-            if (bytes.Length <= 31) buf.Add((byte)(0xA0 | bytes.Length));
-            else if (bytes.Length <= 255) { buf.Add(0xD9); buf.Add((byte)bytes.Length); }
-            else { buf.Add(0xDA); WriteU16((ushort)bytes.Length); }
-            buf.AddRange(bytes);
-        }
-        public void Array(int count)
-        {
-            if (count <= 15) buf.Add((byte)(0x90 | count));
-            else { buf.Add(0xDC); WriteU16((ushort)count); }
-        }
-        public byte[] ToArray() => [.. buf];
-        private void WriteU16(ushort v) { Span<byte> t = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(t, v); buf.AddRange(t); }
-        private void WriteU32(uint v) { Span<byte> t = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(t, v); buf.AddRange(t); }
-        private void WriteI64(long v) { Span<byte> t = stackalloc byte[8]; BinaryPrimitives.WriteInt64BigEndian(t, v); buf.AddRange(t); }
     }
 }

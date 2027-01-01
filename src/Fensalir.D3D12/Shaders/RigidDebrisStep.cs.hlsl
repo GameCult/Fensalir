@@ -160,15 +160,35 @@ float3 ApplyWorldInvInertia(float4 q, float3 invILocal, float3 vWorld)
     return RotateVec(q, invILocal * vLocal);
 }
 
-float3 DeepestSupportLever(float3 ax, float3 ay, float3 az, float3 halfExtents, float3 n)
+float3 SanitizeVec3(float3 v, float3 fallback)
 {
-    float dx = dot(ax, n);
-    float dy = dot(ay, n);
-    float dz = dot(az, n);
-    float3 rx = (abs(dx) > 1e-4f) ? (ax * (dx > 0.0f ? -halfExtents.x : halfExtents.x)) : float3(0.0f, 0.0f, 0.0f);
-    float3 ry = (abs(dy) > 1e-4f) ? (ay * (dy > 0.0f ? -halfExtents.y : halfExtents.y)) : float3(0.0f, 0.0f, 0.0f);
-    float3 rz = (abs(dz) > 1e-4f) ? (az * (dz > 0.0f ? -halfExtents.z : halfExtents.z)) : float3(0.0f, 0.0f, 0.0f);
-    return rx + ry + rz;
+    return (any(isnan(v)) || any(isinf(v))) ? fallback : v;
+}
+
+float3 SupportManifoldLever(float3 ax, float3 ay, float3 az, float3 halfExtents, float3 n)
+{
+    float minProj = -(halfExtents.x * abs(dot(ax, n))
+                    + halfExtents.y * abs(dot(ay, n))
+                    + halfExtents.z * abs(dot(az, n)));
+    float minHalf = min(halfExtents.x, min(halfExtents.y, halfExtents.z));
+    float manifoldEps = max(0.03f, 0.35f * minHalf);
+
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    uint count = 0u;
+    [unroll]
+    for (uint i = 0u; i < 8u; i++)
+    {
+        float sx = ((i & 1u) != 0u) ? 1.0f : -1.0f;
+        float sy = ((i & 2u) != 0u) ? 1.0f : -1.0f;
+        float sz = ((i & 4u) != 0u) ? 1.0f : -1.0f;
+        float3 c = ax * (sx * halfExtents.x) + ay * (sy * halfExtents.y) + az * (sz * halfExtents.z);
+        if (dot(c, n) <= minProj + manifoldEps)
+        {
+            acc += c;
+            count++;
+        }
+    }
+    return (count > 0u) ? (acc / float(count)) : float3(0.0f, 0.0f, 0.0f);
 }
 
 float2 ToBakedUvWorld(float2 worldXz, RigidDebrisStepParams p)
@@ -232,6 +252,17 @@ float SampleDemWorldHeight(float2 worldXz, RigidDebrisStepParams p)
     return clamp(baseH, hMin, hMax);
 }
 
+void SampleDemHeightAndNormal(float2 worldXz, RigidDebrisStepParams p, out float h, out float3 n)
+{
+    float stepM = max(0.05f, p.DemNormalStep);
+    h = SampleDemWorldHeight(worldXz, p);
+    float hL = SampleDemWorldHeight(worldXz - float2(stepM, 0.0f), p);
+    float hR = SampleDemWorldHeight(worldXz + float2(stepM, 0.0f), p);
+    float hD = SampleDemWorldHeight(worldXz - float2(0.0f, stepM), p);
+    float hU = SampleDemWorldHeight(worldXz + float2(0.0f, stepM), p);
+    n = normalize(float3(hL - hR, 2.0f * stepM, hD - hU));
+}
+
 bool EvalObbOverlap(
     float3 pos,
     float3 halfExtents,
@@ -246,6 +277,12 @@ bool EvalObbOverlap(
     nWorld = float3(0.0f, 1.0f, 0.0f);
     rDebris = 0.0f;
     pen = 0.0f;
+
+    if (any(isnan(coll.Center)) || any(isinf(coll.Center))
+        || any(isnan(coll.HalfExtents)) || any(isinf(coll.HalfExtents)))
+    {
+        return false;
+    }
 
     float4 collQ = SafeNormalizeQuat(coll.Rotation);
     float3 collHalf = max(coll.HalfExtents, float3(1e-3f, 1e-3f, 1e-3f));
@@ -345,8 +382,13 @@ void ApplyContactImpulse(
         }
     }
 
-    if (dampRestingSpin && vN > -bounceMinSpeed)
+    if (dampRestingSpin && abs(vN) < bounceMinSpeed)
     {
+        float vnCom = dot(vel, n);
+        if (vnCom < 0.0f)
+        {
+            vel -= n * vnCom;
+        }
         angVel *= 0.65f;
     }
 }
@@ -371,27 +413,31 @@ void SpawnDebris(uint3 id : SV_DispatchThreadID)
     }
 
     float4 q = SafeNormalizeQuat(sp.Rotation);
-    float3 halfExtents = max(sp.HalfExtents, float3(1e-3f, 1e-3f, 1e-3f));
+    float3 halfExtents = max(SanitizeVec3(sp.HalfExtents, float3(0.1f, 0.1f, 0.1f)), float3(1e-3f, 1e-3f, 1e-3f));
+    float3 pos = SanitizeVec3(sp.Position, float3(0.0f, 0.0f, 0.0f));
+    float3 vel = SanitizeVec3(sp.Velocity, float3(0.0f, 0.0f, 0.0f));
+    float3 angVel = SanitizeVec3(sp.AngularVelocity, float3(0.0f, 0.0f, 0.0f));
+    float maxLife = (isnan(sp.MaxLife) || isinf(sp.MaxLife)) ? 1.0f : max(0.01f, sp.MaxLife);
 
     RigidDebrisState st;
-    st.Position = sp.Position;
+    st.Position = pos;
     st.Age = 0.0f;
-    st.Velocity = sp.Velocity;
-    st.MaxLife = max(0.01f, sp.MaxLife);
+    st.Velocity = vel;
+    st.MaxLife = maxLife;
     st.Rotation = q;
-    st.AngularVelocity = sp.AngularVelocity;
+    st.AngularVelocity = angVel;
     st.Flags = DEBRIS_FLAG_ACTIVE | (sp.KindAndFlags & ~(DEBRIS_FLAG_ACTIVE | DEBRIS_FLAG_SLEEPING | DEBRIS_SLEEP_FRAMES_MASK));
-    st.PrevPosition = sp.Position;
+    st.PrevPosition = pos;
     st.HeatGlow = (isnan(sp.HeatGlow) || isinf(sp.HeatGlow)) ? 0.0f : max(0.0f, sp.HeatGlow);
     st.PrevRotation = q;
     st.HalfExtents = halfExtents;
     st.PrevAge = 0.0f;
-    st.Albedo = saturate(sp.Albedo);
-    st.Metallic = saturate(sp.Metallic);
-    st.Roughness = clamp(sp.Roughness, 0.05f, 1.0f);
-    st.Scorch = saturate(sp.Scorch);
-    st.Restitution = clamp(sp.Restitution, 0.0f, 0.99f);
-    st.Friction = max(0.0f, sp.Friction);
+    st.Albedo = saturate(SanitizeVec3(sp.Albedo, float3(0.5f, 0.5f, 0.5f)));
+    st.Metallic = (isnan(sp.Metallic) || isinf(sp.Metallic)) ? 0.0f : saturate(sp.Metallic);
+    st.Roughness = (isnan(sp.Roughness) || isinf(sp.Roughness)) ? 0.8f : clamp(sp.Roughness, 0.05f, 1.0f);
+    st.Scorch = (isnan(sp.Scorch) || isinf(sp.Scorch)) ? 0.0f : saturate(sp.Scorch);
+    st.Restitution = (isnan(sp.Restitution) || isinf(sp.Restitution)) ? 0.3f : clamp(sp.Restitution, 0.0f, 0.99f);
+    st.Friction = (isnan(sp.Friction) || isinf(sp.Friction)) ? 0.5f : max(0.0f, sp.Friction);
 
     states[sp.PoolIndex] = st;
 }
@@ -449,18 +495,42 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
         float3 ay = RotateVec(q, float3(0.0f, 1.0f, 0.0f));
         float3 az = RotateVec(q, float3(0.0f, 0.0f, 1.0f));
 
-        if (sleeping && p.ColliderCount > 0u)
+        bool hasDem = (p.BaseDemSrv != INVALID_BINDLESS) || (p.DeltaHeightSrv != INVALID_BINDLESS);
+
+        if (sleeping)
         {
-            for (uint c = 0u; c < p.ColliderCount; c++)
+            if (p.ColliderCount > 0u)
             {
-                float3 dummyN;
-                float dummyR;
-                float dummyPen;
-                if (EvalObbOverlap(pos, halfExtents, ax, ay, az, colliders[c], dummyN, dummyR, dummyPen))
+                for (uint c = 0u; c < p.ColliderCount; c++)
+                {
+                    float3 dummyN;
+                    float dummyR;
+                    float dummyPen;
+                    if (EvalObbOverlap(pos, halfExtents, ax, ay, az, colliders[c], dummyN, dummyR, dummyPen))
+                    {
+                        sleeping = false;
+                        sleepFrames = 0u;
+                        break;
+                    }
+                }
+            }
+
+            if (sleeping && (hasDem || p.GroundY > -1e4f))
+            {
+                float hWake = p.GroundY;
+                float3 nWake = float3(0.0f, 1.0f, 0.0f);
+                if (hasDem)
+                {
+                    SampleDemHeightAndNormal(pos.xz, p, hWake, nWake);
+                }
+                float supportRWake = halfExtents.x * abs(dot(ax, nWake))
+                                   + halfExtents.y * abs(dot(ay, nWake))
+                                   + halfExtents.z * abs(dot(az, nWake));
+                float penWake = supportRWake - (pos.y - hWake) * nWake.y;
+                if (abs(penWake) > 0.05f)
                 {
                     sleeping = false;
                     sleepFrames = 0u;
-                    break;
                 }
             }
         }
@@ -493,22 +563,18 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                 float3(1e-4f, 1e-4f, 1e-4f));
 
             bool onGround = false;
-            if (p.BaseDemSrv != INVALID_BINDLESS)
+            if (hasDem)
             {
-                float stepM = max(0.05f, p.DemNormalStep);
-                float h = SampleDemWorldHeight(pos.xz, p);
-                float hL = SampleDemWorldHeight(pos.xz - float2(stepM, 0.0f), p);
-                float hR = SampleDemWorldHeight(pos.xz + float2(stepM, 0.0f), p);
-                float hD = SampleDemWorldHeight(pos.xz - float2(0.0f, stepM), p);
-                float hU = SampleDemWorldHeight(pos.xz + float2(0.0f, stepM), p);
-                float3 n = normalize(float3(hL - hR, 2.0f * stepM, hD - hU));
+                float h;
+                float3 n;
+                SampleDemHeightAndNormal(pos.xz, p, h, n);
 
                 float supportR = hx * abs(dot(ax, n)) + hy * abs(dot(ay, n)) + hz * abs(dot(az, n));
                 float pen = supportR - (pos.y - h) * n.y;
                 if (pen > 0.0f)
                 {
                     pos += n * pen;
-                    float3 r = DeepestSupportLever(ax, ay, az, halfExtents, n);
+                    float3 r = SupportManifoldLever(ax, ay, az, halfExtents, n);
                     float mu = 0.5f * (st.Friction + p.GroundFriction);
                     ApplyContactImpulse(
                         vel,
@@ -533,7 +599,7 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                 if (pen > 0.0f)
                 {
                     pos.y += pen;
-                    float3 r = DeepestSupportLever(ax, ay, az, halfExtents, n);
+                    float3 r = SupportManifoldLever(ax, ay, az, halfExtents, n);
                     float mu = 0.5f * (st.Friction + p.GroundFriction);
                     ApplyContactImpulse(
                         vel,
@@ -561,9 +627,10 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                 if (EvalObbOverlap(pos, halfExtents, ax, ay, az, coll, nWorld, rDebris, pen))
                 {
                     pos += nWorld * pen;
-                    float3 r = DeepestSupportLever(ax, ay, az, halfExtents, nWorld);
+                    float3 r = SupportManifoldLever(ax, ay, az, halfExtents, nWorld);
                     float mu = 0.5f * (st.Friction + coll.Friction);
                     float e = 0.5f * (st.Restitution + coll.Restitution);
+                    float3 collVel = SanitizeVec3(coll.Velocity, float3(0.0f, 0.0f, 0.0f));
                     ApplyContactImpulse(
                         vel,
                         angVel,
@@ -571,13 +638,13 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                         invILocal,
                         r,
                         nWorld,
-                        coll.Velocity,
+                        collVel,
                         e,
                         mu,
                         1.0f,
                         false);
                     sleepFrames = 0u;
-                    if (dot(coll.Velocity, coll.Velocity) > 1e-6f)
+                    if (dot(collVel, collVel) > 1e-6f)
                     {
                         hitMovingCollider = true;
                     }

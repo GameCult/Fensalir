@@ -338,6 +338,11 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         writeCursor = 0;
     }
 
+    /// <summary>
+    /// Advances the GPU rigid debris simulation by <paramref name="deltaTime"/> and compacts live indices.
+    /// Uploads into <paramref name="frameSlotIndex"/>'s per-slot parameter, spawn, and collider buffers;
+    /// callers must issue at most one <see cref="RecordStep"/> per <paramref name="frameSlotIndex"/> per in-flight frame.
+    /// </summary>
     public void RecordStep(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
@@ -356,7 +361,16 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        var spawnCount = (uint)Math.Min(spawns.Length, (int)maxSpawnsPerFrame);
+        var activeSpawns = spawns.Length > (int)maxSpawnsPerFrame
+            ? spawns[..(int)maxSpawnsPerFrame]
+            : spawns;
+        if (activeSpawns.Length > (int)maxDebris)
+        {
+            var skipped = (uint)(activeSpawns.Length - (int)maxDebris);
+            writeCursor = (writeCursor + skipped) % maxDebris;
+            activeSpawns = activeSpawns[(int)skipped..];
+        }
+        var spawnCount = (uint)activeSpawns.Length;
         var colliderCount = (uint)Math.Min(colliders.Length, (int)maxColliders);
 
         if (needsClear && zeroStateUpload is not null)
@@ -398,7 +412,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             FadeDuration = fadeDuration,
             SleepLinSpeed = 0.35f,
             SleepAngSpeed = 0.55f,
-            SleepFrameThreshold = 6u,
+            SleepFrameThreshold = 12u,
             GroundRestitutionScale = 1.0f,
             GroundFriction = 0.62f,
             DemNormalStep = dem.DemNormalStep > 0f ? dem.DemNormalStep : 0.5f,
@@ -411,7 +425,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             var sMapped = spawnBuffers[frameSlotIndex]!.Map<RigidDebrisSpawnGpu>(0, (int)spawnCount);
             for (var i = 0; i < (int)spawnCount; i++)
             {
-                var sp = spawns[i];
+                var sp = activeSpawns[i];
                 sp.PoolIndex = writeCursor;
                 writeCursor = (writeCursor + 1u) % maxDebris;
                 sMapped[i] = sp;

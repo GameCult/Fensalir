@@ -249,11 +249,19 @@ public sealed class Cut3cRigidDebrisTests
             Assert.True(frame0.PrevPosition.Y > frame0.Position.Y, $"Expected PrevPosition.Y > Position.Y, got {frame0.PrevPosition.Y} vs {frame0.Position.Y}");
 
             var maxVy = float.MinValue;
+            var nDem = Vector3.Normalize(new Vector3(-0.1f, 1.0f, 0.0f));
             for (var f = 0; f < impactFrames; f++)
             {
                 var st = traceSpan[f];
                 var demH = 2.0f + 0.1f * st.Position.X;
-                Assert.True(st.Position.Y >= demH - 0.02f, $"Frame {f} penetrated below DEM: pos.Y={st.Position.Y:F4}, h={demH:F4}");
+                var axF = Vector3.Transform(Vector3.UnitX, st.Rotation);
+                var ayF = Vector3.Transform(Vector3.UnitY, st.Rotation);
+                var azF = Vector3.Transform(Vector3.UnitZ, st.Rotation);
+                var supR = brickHalf.X * MathF.Abs(Vector3.Dot(axF, nDem))
+                         + brickHalf.Y * MathF.Abs(Vector3.Dot(ayF, nDem))
+                         + brickHalf.Z * MathF.Abs(Vector3.Dot(azF, nDem));
+                var planeDist = (st.Position.Y - demH) * nDem.Y;
+                Assert.True(planeDist >= supR - 0.05f, $"Frame {f} penetrated DEM plane: planeDist={planeDist:F4}, supportR={supR:F4}");
                 if (st.Velocity.Y > maxVy)
                 {
                     maxVy = st.Velocity.Y;
@@ -344,13 +352,13 @@ public sealed class Cut3cRigidDebrisTests
         };
         using var beforeWakeRb = CreateReadback(device.Device, stateStride);
         using var afterWakeRb = CreateReadback(device.Device, stateStride);
-        for (var f = 0; f < 16; f++)
+        for (var f = 0; f < 24; f++)
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? wakeSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
             debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in noDem, groundY: 0f, gravity: -20f);
-            if (f == 15)
+            if (f == 23)
             {
                 debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
                 cmd.CopyBufferRegion(beforeWakeRb, 0, debrisPass.StateBuffer.Resource, 0, stateStride);
@@ -376,7 +384,7 @@ public sealed class Cut3cRigidDebrisTests
                     restitution: 0.4f,
                     friction: 0.5f),
             };
-            debrisPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, mover, dt, (17 + f) * dt, in noDem, groundY: 0f, gravity: -20f);
+            debrisPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, mover, dt, (25 + f) * dt, in noDem, groundY: 0f, gravity: -20f);
             if (f == 5)
             {
                 debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
@@ -406,6 +414,7 @@ public sealed class Cut3cRigidDebrisTests
 
         using var wrapAliveRb = CreateReadback(device.Device, argsSize);
         using var wrapDeadRb = CreateReadback(device.Device, argsSize);
+        using var wrapStatesRb = CreateReadback(device.Device, stateStride * wrapCap);
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
@@ -413,6 +422,9 @@ public sealed class Cut3cRigidDebrisTests
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyBufferRegion(wrapAliveRb, 0, wrapPass.IndirectArgsBuffer.Resource, 0, argsSize);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);
+            wrapPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(wrapStatesRb, 0, wrapPass.StateBuffer.Resource, 0, stateStride * wrapCap);
+            wrapPass.StateBuffer.Transition(cmd, ResourceStates.Common);
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
@@ -455,6 +467,21 @@ public sealed class Cut3cRigidDebrisTests
         Assert.Equal(wrapCap, wrapAlive.InstanceCount);
         Assert.Equal(0u, wrapDead.InstanceCount);
 
+        var wrapStates = wrapStatesRb.Map<RigidDebrisStateGpu>(0, (int)wrapCap);
+        try
+        {
+            for (var i = 0; i < (int)wrapCap; i++)
+            {
+                Assert.True((wrapStates[i].Flags & RigidDebrisFlags.Active) != 0u);
+                // Tail slice [48..80) starts at x = 4.8m
+                Assert.True(wrapStates[i].Position.X >= 4.79f, $"Expected newest tail slice (X >= 4.8), got {wrapStates[i].Position.X}");
+            }
+        }
+        finally
+        {
+            wrapStatesRb.Unmap(0, null);
+        }
+
         AssertNoDebugErrors(device);
     }
 
@@ -494,7 +521,7 @@ public sealed class Cut3cRigidDebrisTests
                 seed: 10u),
         };
         var noDem = RigidDebrisDemConfig.Disabled;
-        for (var f = 0; f < 10; f++)
+        for (var f = 0; f < 24; f++)
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
@@ -574,7 +601,7 @@ public sealed class Cut3cRigidDebrisTests
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? activeSpawns.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
-            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (11 + f) * dt, in noDem, groundY: -100f, gravity: 0f);
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (25 + f) * dt, in noDem, groundY: -100f, gravity: 0f);
 
             if (f == 5)
             {
@@ -694,6 +721,293 @@ public sealed class Cut3cRigidDebrisTests
         Assert.Equal(0f, velPixels[slIdx].Y);
 
         AssertNoDebugErrors(device);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void RigidDebrisPass_TiltedRestSleep_DeltaHeightCraterWake_AndEmptyDtZero()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var debrisPass = new RigidDebrisPass(device, bindless, frameCount: frameRing.FrameCount, maxDebris: 32, maxSpawnsPerFrame: 32, maxColliders: 8);
+
+        const float dt = 1f / 60f;
+        var stateStride = (ulong)Unsafe.SizeOf<RigidDebrisStateGpu>();
+        var argsSize = (ulong)Unsafe.SizeOf<RigidDebrisIndirectArgs>();
+        var tiltRot = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 10f * MathF.PI / 180f);
+        var brickHalf = new Vector3(0.25f, 0.15f, 0.20f);
+
+        // 1. Tilted brick (10 deg) on flat floor settles to Sleeping without limit-cycle rocking
+        var flatTiltSpawn = new[]
+        {
+            RigidDebrisSpawnGpu.CreateFromPreset(
+                RigidDebrisKind.Brick,
+                new Vector3(0f, 0.28f, 0f),
+                brickHalf,
+                Vector3.Zero,
+                Vector3.Zero,
+                rot: tiltRot,
+                maxLife: 10f),
+        };
+        var noDem = RigidDebrisDemConfig.Disabled;
+        using var flatSettledRb = CreateReadback(device.Device, stateStride);
+        for (var f = 0; f < 180; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            var batch = f == 0 ? flatTiltSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in noDem, groundY: 0f, gravity: -20f);
+            if (f == 179)
+            {
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyBufferRegion(flatSettledRb, 0, debrisPass.StateBuffer.Resource, 0, stateStride);
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.Common);
+            }
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // 2. Tilted brick (10 deg) on sloped raw DEM settles to Sleeping
+        const uint demRes = 32;
+        const float mapSizeM = 64f;
+        var (demTex, demSrv, demUpload, demFp) = CreateRawDemTexture(device.Device, bindless, demRes, (x, _) => 2.0f + 0.1f * x, mapSizeM);
+        using var _demTex = demTex;
+        using var _demUpload = demUpload;
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            demTex.Transition(cmd, ResourceStates.CopyDest);
+            cmd.CopyTextureRegion(new TextureCopyLocation(demTex.Resource, 0), 0, 0, 0, new TextureCopyLocation(demUpload, demFp), null);
+            demTex.Transition(cmd, ResourceStates.AllShaderResource);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        debrisPass.Clear();
+        var demCfg = RigidDebrisDemConfig.FromRawDem(demSrv, demRes, mapSizeM, heightMin: -50f, heightMax: 50f, demNormalStep: 0.5f);
+        var slopeTiltSpawn = new[]
+        {
+            RigidDebrisSpawnGpu.CreateFromPreset(
+                RigidDebrisKind.Brick,
+                new Vector3(0f, 2.30f, 0f),
+                brickHalf,
+                Vector3.Zero,
+                Vector3.Zero,
+                rot: tiltRot,
+                maxLife: 10f),
+        };
+        using var slopeSettledRb = CreateReadback(device.Device, stateStride);
+        for (var f = 0; f < 180; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            var batch = f == 0 ? slopeTiltSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in demCfg, groundY: -1e5f, gravity: -20f);
+            if (f == 179)
+            {
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyBufferRegion(slopeSettledRb, 0, debrisPass.StateBuffer.Resource, 0, stateStride);
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.Common);
+            }
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // 3. DeltaHeightSrv-only crater wakes sleeping piece (with BaseDemSrv unset)
+        const uint deltaSize = 32;
+        var (deltaTex, deltaSrv, deltaUploadZero, deltaFp) = CreateDeltaHeightTexture(device.Device, bindless, deltaSize, 0.0f);
+        var deltaUploadCrater = CreateDeltaHeightUpload(device.Device, deltaSize, deltaFp, -1.5f);
+        using var _deltaTex = deltaTex;
+        using var _deltaUploadZero = deltaUploadZero;
+        using var _deltaUploadCrater = deltaUploadCrater;
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            deltaTex.Transition(cmd, ResourceStates.CopyDest);
+            cmd.CopyTextureRegion(new TextureCopyLocation(deltaTex.Resource, 0), 0, 0, 0, new TextureCopyLocation(deltaUploadZero, deltaFp), null);
+            deltaTex.Transition(cmd, ResourceStates.AllShaderResource);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        debrisPass.Clear();
+        var deltaOnlyCfg = new RigidDebrisDemConfig
+        {
+            BaseDemSrv = null,
+            DeltaHeightSrv = deltaSrv,
+            DemInfo = new Vector4(0f, 0f, deltaSize, mapSizeM),
+            DeltaTileOriginSizeInner = new Vector4(-32f, -32f, mapSizeM, 28f),
+            DeltaTexGutterBounds = new Vector4(deltaSize, 2.0f, -50f, 50f),
+            DemNormalStep = 0.5f,
+        };
+        var craterSpawn = new[]
+        {
+            RigidDebrisSpawnGpu.CreateFromPreset(
+                RigidDebrisKind.Concrete,
+                new Vector3(0f, 0.22f, 0f),
+                new Vector3(0.20f, 0.20f, 0.20f),
+                Vector3.Zero,
+                Vector3.Zero,
+                maxLife: 10f),
+        };
+        using var beforeCraterRb = CreateReadback(device.Device, stateStride);
+        using var afterCraterRb = CreateReadback(device.Device, stateStride);
+        for (var f = 0; f < 24; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            var batch = f == 0 ? craterSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in deltaOnlyCfg);
+            if (f == 23)
+            {
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyBufferRegion(beforeCraterRb, 0, debrisPass.StateBuffer.Resource, 0, stateStride);
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.Common);
+            }
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Carve 1.5m crater in DeltaHeightSrv underneath sleeping piece
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            deltaTex.Transition(cmd, ResourceStates.CopyDest);
+            cmd.CopyTextureRegion(new TextureCopyLocation(deltaTex.Resource, 0), 0, 0, 0, new TextureCopyLocation(deltaUploadCrater, deltaFp), null);
+            deltaTex.Transition(cmd, ResourceStates.AllShaderResource);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        for (var f = 0; f < 18; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            debrisPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (25 + f) * dt, in deltaOnlyCfg);
+            if (f == 17)
+            {
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyBufferRegion(afterCraterRb, 0, debrisPass.StateBuffer.Resource, 0, stateStride);
+                debrisPass.StateBuffer.Transition(cmd, ResourceStates.Common);
+            }
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // 4. Empty pool + dt == 0f + RecordDraw smoke
+        debrisPass.Clear();
+        var camPos = new Vector3(0f, 0f, 10f);
+        var viewProj = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY)
+                     * PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(MathF.PI / 3f, 1f, NearPlane, FarPlane);
+        var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, 8, w, h, out var hdrBytes);
+        using var emptyArgsRb = CreateReadback(device.Device, argsSize);
+        using var emptyHdrRb = CreateReadback(device.Device, hdrBytes);
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            debrisPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 0f, 0f, in noDem);
+            pbrPass.Record(cmd, slot.Index, viewProj, camPos, [], new Color4(0f, 0f, 0f, 1f));
+            debrisPass.RecordDraw(cmd, pbrPass.GetFrameCameraSrv(slot.Index), pbrPass.GetFrameLightingSrv(slot.Index), pbrPass);
+
+            debrisPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(emptyArgsRb, 0, debrisPass.IndirectArgsBuffer.Resource, 0, argsSize);
+            debrisPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);
+            CopyTarget(cmd, pbrPass.HdrColor, emptyHdrRb, hdrFp);
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        device.WaitForIdle();
+        bindless.Free(demSrv);
+        bindless.Free(deltaSrv);
+
+        var flatSettled = ReadStruct<RigidDebrisStateGpu>(flatSettledRb);
+        Assert.True((flatSettled.Flags & RigidDebrisFlags.Sleeping) != 0u, $"Expected tilted flat brick to sleep, flags=0x{flatSettled.Flags:X}");
+        Assert.Equal(Vector3.Zero, flatSettled.Velocity);
+        Assert.Equal(Vector3.Zero, flatSettled.AngularVelocity);
+
+        var slopeSettled = ReadStruct<RigidDebrisStateGpu>(slopeSettledRb);
+        Assert.True((slopeSettled.Flags & RigidDebrisFlags.Sleeping) != 0u, $"Expected tilted sloped brick to sleep, flags=0x{slopeSettled.Flags:X}");
+        Assert.Equal(Vector3.Zero, slopeSettled.Velocity);
+        Assert.Equal(Vector3.Zero, slopeSettled.AngularVelocity);
+
+        var beforeCrater = ReadStruct<RigidDebrisStateGpu>(beforeCraterRb);
+        var afterCrater = ReadStruct<RigidDebrisStateGpu>(afterCraterRb);
+        Assert.True((beforeCrater.Flags & RigidDebrisFlags.Sleeping) != 0u, "Expected debris to sleep before crater carve");
+        Assert.True((afterCrater.Flags & RigidDebrisFlags.Sleeping) == 0u, "Expected DeltaHeightSrv crater to wake sleeping debris");
+        Assert.True(afterCrater.Position.Y < 0.0f, $"Expected debris to fall into -1.5m crater, got Y={afterCrater.Position.Y:F4}");
+
+        var emptyArgs = ReadStruct<RigidDebrisIndirectArgs>(emptyArgsRb);
+        Assert.Equal(0u, emptyArgs.InstanceCount);
+        var emptyHdr = ReadRgba16f(emptyHdrRb, hdrFp, (int)w, (int)h);
+        foreach (var px in emptyHdr)
+        {
+            Assert.True(float.IsFinite(px.X) && float.IsFinite(px.Y) && float.IsFinite(px.Z));
+        }
+
+        AssertNoDebugErrors(device);
+    }
+
+    private static (D3D12TrackedResource Tex, BindlessSrv Srv, ID3D12Resource Upload, PlacedSubresourceFootPrint Fp)
+        CreateDeltaHeightTexture(ID3D12Device device, BindlessHeap bindless, uint size, float deltaMeters)
+    {
+        var texRes = device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(TerrainPass.DeltaHeightFormat, size, size, 1, 1),
+            ResourceStates.Common);
+        var tex = new D3D12TrackedResource(texRes, ResourceStates.Common, "Fensalir.Cut3cTestDeltaHeight");
+        var srv = bindless.AllocateSrv(texRes, new ShaderResourceViewDescription
+        {
+            Format = TerrainPass.DeltaHeightFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+        var fp = GetPlacedFootprint(TerrainPass.DeltaHeightFormat, 8, size, size, out _);
+        var upload = CreateDeltaHeightUpload(device, size, fp, deltaMeters);
+        return (tex, srv, upload, fp);
+    }
+
+    private static ID3D12Resource CreateDeltaHeightUpload(ID3D12Device device, uint size, PlacedSubresourceFootPrint fp, float deltaMeters)
+    {
+        var totalBytes = (ulong)fp.Footprint.RowPitch * size;
+        var upload = device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(totalBytes), ResourceStates.GenericRead);
+        var span = upload.Map<byte>(0, (int)totalBytes);
+        try
+        {
+            var hVal = (Half)deltaMeters;
+            var hZero = (Half)0f;
+            for (var y = 0; y < (int)size; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(span.Slice(y * (int)fp.Footprint.RowPitch, (int)size * 8));
+                for (var x = 0; x < (int)size; x++)
+                {
+                    row[x * 4 + 0] = hVal;
+                    row[x * 4 + 1] = hZero;
+                    row[x * 4 + 2] = hZero;
+                    row[x * 4 + 3] = hZero;
+                }
+            }
+        }
+        finally
+        {
+            upload.Unmap(0, null);
+        }
+        return upload;
     }
 
     private static (int X, int Y) ProjectToPixel(Vector3 worldPos, Matrix4x4 viewProj, uint width, uint height)

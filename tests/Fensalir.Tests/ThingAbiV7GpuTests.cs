@@ -11,7 +11,7 @@ namespace Fensalir.Tests;
 
 [Collection("D3D12Gpu")]
 [Trait("Category", "Gpu")]
-public sealed unsafe class ThingAbiV7GpuTests
+public sealed class ThingAbiV7GpuTests
 {
     private const uint Width = 640;
     private const uint Height = 360;
@@ -36,14 +36,14 @@ public sealed unsafe class ThingAbiV7GpuTests
             ResourceDescription.Buffer((ulong)alignedPitch * texH),
             ResourceStates.GenericRead);
 
-        var mapped = (byte*)imgUpload.Map<byte>(0);
+        var mapped = imgUpload.Map<byte>(0, (int)(alignedPitch * texH));
         try
         {
-            for (uint y = 0; y < texH; y++)
+            for (var y = 0; y < (int)texH; y++)
             {
-                for (uint x = 0; x < texW; x++)
+                for (var x = 0; x < (int)texW; x++)
                 {
-                    var off = y * alignedPitch + x * 4u;
+                    var off = y * (int)alignedPitch + x * 4;
                     mapped[off + 0] = 0;
                     mapped[off + 1] = 255;
                     mapped[off + 2] = 40;

@@ -49,6 +49,17 @@ public static class SponzaShowcaseRunner
         new Vector3( 8.958f, 1.064f,  3.230f), // SE
     ];
 
+    private static DecodedGltfAsset DecodeSponza(string sponzaPath) =>
+        GltfMeshLoader.DecodeFromFile(sponzaPath, static (in GltfMaterialInfo info, ref PbrMaterialGpu mat) =>
+        {
+            if (info.AlphaMode == 0u && info.MetallicHighFraction is > 0.01f and < 0.25f && info.RoughnessMean > 0.55f)
+            {
+                mat.MaterialFlags |= (uint)PbrMaterialFlags.Cloth;
+                mat.SheenColorRoughnessPacked = PbrMaterialGpu.PackClothSheen(new Vector3(0.55f, 0.55f, 0.55f), 0.42f);
+                mat.ClothWrapSubsurface = 0.35f;
+            }
+        });
+
     public static bool ShouldIgnoreMovementInput(bool lWinDown, bool rWinDown, bool altDown, bool ctrlDown) =>
         lWinDown || rWinDown || altDown || ctrlDown;
 
@@ -443,7 +454,7 @@ public static class SponzaShowcaseRunner
                     string loadingStatus = "Decoding Sponza glTF & Textures...";
                     var loadTask = Task.Run(() =>
                     {
-                        var decoded = GltfMeshLoader.DecodeFromFile(options.SponzaPath);
+                        var decoded = DecodeSponza(options.SponzaPath);
                         Volatile.Write(ref loadingStatus, "Reading IBL Environment Maps...");
                         // Warm OS page cache for IBL DDS files on the worker thread so GPU load does not stall.
                         _ = File.ReadAllBytes(irrPath);
@@ -471,12 +482,16 @@ public static class SponzaShowcaseRunner
                 using var shadowPass = new ShadowPass(device, bindless, 2048, frameRing.FrameCount);
                 using var skyPass = new SkyPass(device, bindless);
 
-                decodedSponza ??= GltfMeshLoader.DecodeFromFile(options.SponzaPath);
+                decodedSponza ??= DecodeSponza(options.SponzaPath);
                 var skyVisHeightGrid = SkyVisibilityPass.BuildOccluderHeightGrid(
                     decodedSponza,
                     SkyVisibilityPass.DefaultResolution,
                     out var skyVisWorldMinXZ,
-                    out var skyVisWorldSizeXZ);
+                    out var skyVisWorldSizeXZ,
+                    excludeMaterial: matIdx =>
+                        matIdx < decodedSponza.Materials.Count
+                        && ((decodedSponza.Materials[(int)matIdx].MaterialFlags & (uint)PbrMaterialFlags.Cloth) != 0u
+                            || decodedSponza.Materials[(int)matIdx].AlphaMode == 1u));
                 using var skyVisPass = new SkyVisibilityPass(device, bindless, SkyVisibilityPass.DefaultResolution);
                 skyVisPass.BakeFromHeightGrid(device, frameRing, skyVisHeightGrid, skyVisWorldMinXZ, skyVisWorldSizeXZ);
 

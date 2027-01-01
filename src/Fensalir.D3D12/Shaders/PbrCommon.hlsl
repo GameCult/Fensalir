@@ -4,7 +4,8 @@
 #ifndef FENSALIR_PBR_COMMON_HLSL
 #define FENSALIR_PBR_COMMON_HLSL
 
-static const float PI = 3.14159265359f;
+#include "BrdfCommon.hlsl"
+
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
@@ -156,9 +157,9 @@ struct PbrMaterial
     uint DoubleSided;
     uint AlphaMode;
     float AlphaCutoff;
-    uint Pad0;
-    uint Pad1;
-    uint Pad2;
+    uint MaterialFlags;
+    uint SheenColorRoughnessPacked;
+    float ClothWrapSubsurface;
 };
 
 struct ShadowDataGpu
@@ -193,37 +194,6 @@ struct PbrPsOut
     float4 NormalRoughness : SV_Target2;
     float4 AlbedoMetallic : SV_Target3;
 };
-
-float DistributionGgx(float nDotH, float roughness)
-{
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
-    return a2 / max(PI * denom * denom, 1e-6f);
-}
-
-float GeometrySchlickGgx(float nDotV, float roughness)
-{
-    float r = roughness + 1.0f;
-    float k = (r * r) / 8.0f;
-    return nDotV / max(nDotV * (1.0f - k) + k, 1e-6f);
-}
-
-float GeometrySmith(float nDotV, float nDotL, float roughness)
-{
-    return GeometrySchlickGgx(nDotV, roughness) * GeometrySchlickGgx(nDotL, roughness);
-}
-
-float3 FresnelSchlick(float cosTheta, float3 f0)
-{
-    return f0 + (1.0f - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
-}
-
-float3 FresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
-{
-    float invR = 1.0f - roughness;
-    return f0 + (max(float3(invR, invR, invR), f0) - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
-}
 
 float3 PerturbNormal(float3 worldPos, float3 baseN, float2 uv, float3 mapNormal, float scale)
 {
@@ -443,7 +413,7 @@ void Fensalir_SampleStandardMaterial(
     }
 }
 
-float3 Fensalir_EvaluatePbrLighting(
+float3 Fensalir_EvaluatePbrLightingWithMaterial(
     PbrRootConstants root,
     PbrFrameCameraGpu cam,
     FrameLightingDataGpu fl,
@@ -455,13 +425,49 @@ float3 Fensalir_EvaluatePbrLighting(
     float3 baseColorRgb,
     float metallic,
     float roughness,
-    float3 emissive)
+    float3 emissive,
+    uint materialFlags,
+    uint sheenColorRoughnessPacked,
+    float clothWrapSubsurface)
 {
     SamplerState clampSmp = SamplerDescriptorHeap[root.ClampSamplerIdx];
 
     float3 v = normalize(cam.CameraPos - worldPos);
     float nDotV = max(dot(n, v), 1e-4f);
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColorRgb, metallic);
+    bool isCloth = (materialFlags & MAT_FLAG_CLOTH) != 0u;
+    BrdfClothParams cloth = Brdf_UnpackClothParams(sheenColorRoughnessPacked, clothWrapSubsurface);
+
+    float skyVis = 1.0f;
+    if (fl.HeightOccSrv != INVALID_BINDLESS || fl.SkyVisSrv != INVALID_BINDLESS)
+    {
+        float2 skyUv = (worldPos.xz - fl.SkyVisWorldMinXZ) * fl.SkyVisWorldInvSizeXZ;
+        if (all(skyUv >= 0.0f) && all(skyUv <= 1.0f))
+        {
+            float roofFactor = 1.0f;
+            if (fl.HeightOccSrv != INVALID_BINDLESS)
+            {
+                Texture2D<float> heightOccTex = ResourceDescriptorHeap[fl.HeightOccSrv];
+                float roofY = heightOccTex.SampleLevel(clampSmp, skyUv, 0.0f);
+                if (roofY > worldPos.y + 0.50f)
+                {
+                    roofFactor = lerp(1.0f, 0.14f, smoothstep(0.50f, 2.20f, roofY - worldPos.y));
+                }
+            }
+
+            float horizonVis = 1.0f;
+            if (fl.SkyVisSrv != INVALID_BINDLESS)
+            {
+                Texture2D<float4> skyVisTex = ResourceDescriptorHeap[fl.SkyVisSrv];
+                float4 hSin = skyVisTex.SampleLevel(clampSmp, skyUv, 0.0f);
+                float4 w = float4(max(n.x, 0.15f), max(-n.x, 0.15f), max(n.z, 0.15f), max(-n.z, 0.15f));
+                w /= dot(w, 1.0f);
+                horizonVis = saturate(1.0f - dot(hSin, w) * 0.85f);
+            }
+
+            skyVis = clamp(roofFactor * lerp(0.25f, 1.0f, horizonVis), 0.10f, 1.0f);
+        }
+    }
 
     float3 color = 0.0f;
     float iblIntensity = 1.0f;
@@ -481,7 +487,16 @@ float3 Fensalir_EvaluatePbrLighting(
         float3 sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
         float3 sunRadiance = sd.LightColorAndIntensity.rgb * sd.LightColorAndIntensity.w;
         float shadow = SampleShadowCascade(sd, worldPos, geomN, viewDepth, svPosition.xy, root.ClampSamplerIdx) * contactShadow;
-        color += EvalDirectionalLight(n, v, sunDir, sunRadiance, baseColorRgb, metallic, roughness, f0) * shadow;
+        [branch]
+        if (isCloth)
+        {
+            color += Brdf_EvalDirectCloth(n, v, sunDir, sunRadiance, baseColorRgb, metallic, roughness, f0, cloth) * shadow;
+        }
+        else
+        {
+            color += EvalDirectionalLight(n, v, sunDir, sunRadiance, baseColorRgb, metallic, roughness, f0) * shadow;
+            color += Brdf_EvalFrostGlint(worldPos, n, v, sunDir, sunRadiance, roughness, skyVis, 1.0f) * shadow;
+        }
         iblIntensity = sd.IblIntensity;
     }
     else
@@ -494,9 +509,19 @@ float3 Fensalir_EvaluatePbrLighting(
         float3 backDir = normalize(float3(-0.2f, 0.85f, -0.5f));
         float3 backRadiance = float3(0.55f, 0.65f, 0.85f);
 
-        color += EvalDirectionalLight(n, v, keyDir, keyRadiance, baseColorRgb, metallic, roughness, f0);
-        color += EvalDirectionalLight(n, v, fillDir, fillRadiance, baseColorRgb, metallic, roughness, f0);
-        color += EvalDirectionalLight(n, v, backDir, backRadiance, baseColorRgb, metallic, roughness, f0);
+        [branch]
+        if (isCloth)
+        {
+            color += Brdf_EvalDirectCloth(n, v, keyDir, keyRadiance, baseColorRgb, metallic, roughness, f0, cloth);
+            color += Brdf_EvalDirectCloth(n, v, fillDir, fillRadiance, baseColorRgb, metallic, roughness, f0, cloth);
+            color += Brdf_EvalDirectCloth(n, v, backDir, backRadiance, baseColorRgb, metallic, roughness, f0, cloth);
+        }
+        else
+        {
+            color += EvalDirectionalLight(n, v, keyDir, keyRadiance, baseColorRgb, metallic, roughness, f0);
+            color += EvalDirectionalLight(n, v, fillDir, fillRadiance, baseColorRgb, metallic, roughness, f0);
+            color += EvalDirectionalLight(n, v, backDir, backRadiance, baseColorRgb, metallic, roughness, f0);
+        }
     }
 
     // Tiled dynamic point & spot lights.
@@ -541,7 +566,15 @@ float3 Fensalir_EvaluatePbrLighting(
             if (atten > 1e-5f)
             {
                 float3 radiance = light.Color * (light.Intensity * atten);
-                color += EvalDirectionalLight(n, v, l, radiance, baseColorRgb, metallic, roughness, f0);
+                [branch]
+                if (isCloth)
+                {
+                    color += Brdf_EvalDirectCloth(n, v, l, radiance, baseColorRgb, metallic, roughness, f0, cloth);
+                }
+                else
+                {
+                    color += EvalDirectionalLight(n, v, l, radiance, baseColorRgb, metallic, roughness, f0);
+                }
             }
         }
     }
@@ -552,37 +585,6 @@ float3 Fensalir_EvaluatePbrLighting(
         Texture2D<float> aoTex = ResourceDescriptorHeap[fl.AoSrv];
         int2 px = int2(svPosition.xy);
         ao = saturate(aoTex.Load(int3(px, 0)));
-    }
-
-    float skyVis = 1.0f;
-    if (fl.HeightOccSrv != INVALID_BINDLESS || fl.SkyVisSrv != INVALID_BINDLESS)
-    {
-        float2 skyUv = (worldPos.xz - fl.SkyVisWorldMinXZ) * fl.SkyVisWorldInvSizeXZ;
-        if (all(skyUv >= 0.0f) && all(skyUv <= 1.0f))
-        {
-            float roofFactor = 1.0f;
-            if (fl.HeightOccSrv != INVALID_BINDLESS)
-            {
-                Texture2D<float> heightOccTex = ResourceDescriptorHeap[fl.HeightOccSrv];
-                float roofY = heightOccTex.SampleLevel(clampSmp, skyUv, 0.0f);
-                if (roofY > worldPos.y + 0.50f)
-                {
-                    roofFactor = lerp(1.0f, 0.14f, smoothstep(0.50f, 2.20f, roofY - worldPos.y));
-                }
-            }
-
-            float horizonVis = 1.0f;
-            if (fl.SkyVisSrv != INVALID_BINDLESS)
-            {
-                Texture2D<float4> skyVisTex = ResourceDescriptorHeap[fl.SkyVisSrv];
-                float4 hSin = skyVisTex.SampleLevel(clampSmp, skyUv, 0.0f);
-                float4 w = float4(max(n.x, 0.15f), max(-n.x, 0.15f), max(n.z, 0.15f), max(-n.z, 0.15f));
-                w /= dot(w, 1.0f);
-                horizonVis = saturate(1.0f - dot(hSin, w) * 0.85f);
-            }
-
-            skyVis = clamp(roofFactor * lerp(0.25f, 1.0f, horizonVis), 0.10f, 1.0f);
-        }
     }
 
     if (fl.IrradianceSrv != INVALID_BINDLESS &&
@@ -598,28 +600,73 @@ float3 Fensalir_EvaluatePbrLighting(
         float3 irradiance = irradianceTex.SampleLevel(clampSmp, n, 0.0f).rgb;
         float3 prefiltered = pmremTex.SampleLevel(clampSmp, r, roughness * maxMip).rgb;
         float2 envBrdf = brdfLutTex.SampleLevel(clampSmp, float2(nDotV, roughness), 0.0f);
-
-        float3 f = FresnelSchlickRoughness(nDotV, f0, roughness);
-        float3 kD = (1.0f - f) * (1.0f - metallic);
-        float3 diffuseIbl = irradiance * baseColorRgb * kD * ao;
         float specAo = ComputeSpecularOcclusion(nDotV, ao, roughness);
-        float3 specularIbl = prefiltered * (f * envBrdf.x + envBrdf.y) * specAo;
 
-        color += (diffuseIbl + specularIbl) * (fl.IblTint * skyVis * iblIntensity);
+        [branch]
+        if (isCloth)
+        {
+            float3 prefilteredSheen = pmremTex.SampleLevel(clampSmp, r, cloth.SheenRoughness * maxMip).rgb;
+            float3 clothIbl = Brdf_EvalIblCloth(
+                irradiance, prefiltered, prefilteredSheen, envBrdf,
+                baseColorRgb, metallic, roughness, f0, nDotV, ao, specAo, cloth);
+            color += clothIbl * (fl.IblTint * skyVis * iblIntensity);
+        }
+        else
+        {
+            float3 f = FresnelSchlickRoughness(nDotV, f0, roughness);
+            float3 kD = (1.0f - f) * (1.0f - metallic);
+            float3 diffuseIbl = irradiance * baseColorRgb * kD * ao;
+            float3 specularIbl = prefiltered * (f * envBrdf.x + envBrdf.y) * specAo;
+            color += (diffuseIbl + specularIbl) * (fl.IblTint * skyVis * iblIntensity);
+        }
     }
     else
     {
         float hemi = 0.5f + 0.5f * n.y;
         float3 ambientIrradiance = lerp(float3(0.06f, 0.09f, 0.14f), float3(0.24f, 0.30f, 0.42f), hemi);
-        float3 fresnelView = FresnelSchlick(nDotV, f0);
-        float3 fallbackIbl =
-            baseColorRgb * ambientIrradiance * (1.0f - metallic * 0.65f) * ao +
-            fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * ComputeSpecularOcclusion(nDotV, ao, roughness);
-        color += fallbackIbl * (fl.IblTint * skyVis * iblIntensity);
+        float specAo = ComputeSpecularOcclusion(nDotV, ao, roughness);
+        [branch]
+        if (isCloth)
+        {
+            float2 fallbackBrdf = float2(1.0f - roughness * 0.5f, 0.04f);
+            float3 clothFallback = Brdf_EvalIblCloth(
+                ambientIrradiance, ambientIrradiance, ambientIrradiance, fallbackBrdf,
+                baseColorRgb, metallic, roughness, f0, nDotV, ao, specAo, cloth);
+            color += clothFallback * (fl.IblTint * skyVis * iblIntensity);
+        }
+        else
+        {
+            float3 fresnelView = FresnelSchlick(nDotV, f0);
+            float3 fallbackIbl =
+                baseColorRgb * ambientIrradiance * (1.0f - metallic * 0.65f) * ao +
+                fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * specAo;
+            color += fallbackIbl * (fl.IblTint * skyVis * iblIntensity);
+        }
     }
 
     color += emissive * 1.6f;
     return color;
+}
+
+// Public Cut 0d ABI (12-arg non-cloth wrapper preserving custom material shaders & tests).
+float3 Fensalir_EvaluatePbrLighting(
+    PbrRootConstants root,
+    PbrFrameCameraGpu cam,
+    FrameLightingDataGpu fl,
+    float4 svPosition,
+    float3 worldPos,
+    float3 geomN,
+    float3 n,
+    float viewDepth,
+    float3 baseColorRgb,
+    float metallic,
+    float roughness,
+    float3 emissive)
+{
+    return Fensalir_EvaluatePbrLightingWithMaterial(
+        root, cam, fl, svPosition, worldPos, geomN, n, viewDepth,
+        baseColorRgb, metallic, roughness, emissive,
+        0u, 0u, 0.0f);
 }
 
 #endif

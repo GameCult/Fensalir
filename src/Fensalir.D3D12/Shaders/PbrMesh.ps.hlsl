@@ -42,7 +42,7 @@ PbrPsOut main(PbrVsOut input, bool isFrontFace : SV_IsFrontFace)
         n,
         emissive);
 
-    float3 color = Fensalir_EvaluatePbrLighting(
+    float3 color = Fensalir_EvaluatePbrLightingWithMaterial(
         gRoot,
         cam,
         fl,
@@ -54,7 +54,10 @@ PbrPsOut main(PbrVsOut input, bool isFrontFace : SV_IsFrontFace)
         baseColor.rgb,
         metallic,
         roughness,
-        emissive);
+        emissive,
+        mat.MaterialFlags,
+        mat.SheenColorRoughnessPacked,
+        mat.ClothWrapSubsurface);
 
     PbrPsOut o;
     o.Color = float4(color, 1.0f);

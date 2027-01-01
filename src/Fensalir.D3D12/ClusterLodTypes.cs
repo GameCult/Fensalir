@@ -243,7 +243,7 @@ public sealed record ClusterPagePoolOptions
 public sealed record ClusterLodPassOptions
 {
     public int FrameCount { get; init; } = FrameRing.DefaultFrameCount;
-    public uint MaxClusters { get; init; } = 524_288u;
+    public uint MaxClusters { get; init; } = 655_360u;
     public uint MaxPages { get; init; } = 16_384u;
     public uint MaxGroupWords { get; init; } = 65_536u;
     public uint MaxTileBounds { get; init; } = 1_024u;
@@ -251,6 +251,8 @@ public sealed record ClusterLodPassOptions
     public uint MaxVisibleClusters { get; init; } = 65_536u;
     public uint MaxCandidates { get; init; } = 65_536u;
     public uint MaxClusterTris { get; init; } = ClusterLodConstants.MaxClusterTris;
+    public int MaxUploadsPerFrame { get; init; } = 32;
+    public int EvictionGraceFrames { get; init; } = 4;
     public ClusterPagePoolOptions PagePoolOptions { get; init; } = new();
     public IClusterRasterBackend? RasterBackend { get; init; }
 }

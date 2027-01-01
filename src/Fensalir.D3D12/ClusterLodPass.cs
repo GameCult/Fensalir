@@ -34,9 +34,21 @@ public sealed unsafe class ClusterLodPass : IDisposable
         public uint TileBoundsOffset;
         public uint TileBoundsCount;
         public bool GroupBitsetDirty;
+        public bool StreamingEnabled;
+        public Matrix4x4 NearestModel = Matrix4x4.Identity;
+        public Matrix4x4 PrevUpdatedSlotModel = Matrix4x4.Identity;
+        public float NearestMaxScale = 1f;
+        public float NearestInstanceDistSq;
+        public bool HasInstanceTransform;
+        public bool HasSlotBoundsModel;
     }
 
     private readonly record struct PendingPageRequest(ClusterAssetHandle Handle, ushort PageId, bool Pinned);
+    private readonly record struct DeferredUploadCandidate(
+        CompletedPage Page,
+        float WorldDistance,
+        Vector3 WorldCenter,
+        float WorldRadius);
 
     private readonly ID3D12Device device;
     private readonly BindlessHeap bindless;
@@ -103,6 +115,26 @@ public sealed unsafe class ClusterLodPass : IDisposable
     private readonly List<PendingPageRequest> pendingPages = [];
     private readonly HashSet<(int AssetIdx, uint Generation, ushort PageId)> pendingPageSet = [];
 
+    private readonly uint feedbackGroupWordOffset;
+    private readonly uint feedbackGroupWordCount;
+    private readonly uint feedbackTotalWords;
+    private readonly ulong feedbackByteCount;
+    private readonly ID3D12Resource?[] feedbackReadbackBuffers;
+    private readonly bool[] feedbackSlotHasCopy;
+    private D3D12TrackedResource? feedbackBuffer;
+    private BindlessUav feedbackUav = BindlessUav.Invalid;
+    private ClusterPageStreamer? streamer;
+    private bool hasStreamingAssets;
+
+    private readonly List<CompletedPage> deferredUploads = [];
+    private readonly HashSet<(int AssetIdx, uint Generation, ushort PageId)> deferredUploadSet = [];
+    private readonly List<DeferredUploadCandidate> sortedDeferredScratch = [];
+    private readonly List<CompletedPage> drainScratch = [];
+    private readonly List<ushort> missingPagesScratch = [];
+    private uint[] pageMaskScratch = [];
+    private uint[] expandedMaskScratch = [];
+    private bool[] pageBoolScratch = [];
+
     private uint allocatedClusters;
     private uint allocatedPages;
     private uint allocatedGroupWords;
@@ -115,7 +147,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
     private Vector3 prevCameraPos;
     private bool hasPrevCameraPos;
+    private Vector3 lastCameraPos;
+    private bool hasLastCameraPos;
     private ulong frameNumber;
+    private int evictionCount;
+    private long uploadedPagesTotal;
     private bool disposed;
 
     public ClusterLodPass(
@@ -149,9 +185,24 @@ public sealed unsafe class ClusterLodPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(options), $"MaxClusterTris must be in [1, {ClusterLodConstants.MaxClusterTris}].");
         }
+        if (this.options.MaxUploadsPerFrame < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxUploadsPerFrame must be >= 1.");
+        }
+        if (this.options.EvictionGraceFrames < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "EvictionGraceFrames must be >= 0.");
+        }
 
         device = fensalirDevice.Device;
         frameCount = this.options.FrameCount;
+
+        feedbackGroupWordOffset = (this.options.MaxPages + 31u) >> 5;
+        feedbackGroupWordCount = this.options.MaxGroupWords;
+        feedbackTotalWords = feedbackGroupWordOffset + feedbackGroupWordCount;
+        feedbackByteCount = (ulong)feedbackTotalWords * sizeof(uint);
+        feedbackReadbackBuffers = new ID3D12Resource?[frameCount];
+        feedbackSlotHasCopy = new bool[frameCount];
 
         clusterDescCpu = new GpuClodCluster[this.options.MaxClusters];
         tileBoundsCpu = new ClodTileBoundsGpu[Math.Max(1u, this.options.MaxTileBounds)];
@@ -308,11 +359,25 @@ public sealed unsafe class ClusterLodPass : IDisposable
     public D3D12TrackedResource Phase1VisibleBuffer => phase1VisibleBuffer!;
     public D3D12TrackedResource Phase2VisibleBuffer => phase2VisibleBuffer!;
     public D3D12TrackedResource CandidateListBuffer => candidateList!;
+    public int PendingIoCount => streamer?.PendingIoCount ?? 0;
+    public int DeferredUploadCount => deferredUploads.Count;
+    public int FailedIoCount => streamer?.FailedIoCount ?? 0;
+    public int EvictionCount => evictionCount;
+    public long UploadedPagesTotal => uploadedPagesTotal;
 
     public ClusterAssetHandle RegisterAsset(ClodAsset asset, BindlessSrv? materialTableSrv = null)
+        => RegisterAsset(asset, materialTableSrv, enableStreaming: false);
+
+    public ClusterAssetHandle RegisterAsset(ClodAsset asset, BindlessSrv? materialTableSrv, bool enableStreaming)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(asset);
+
+        if (enableStreaming && !asset.CanReadPages && asset.PageCount > asset.PinnedPageCount)
+        {
+            throw new InvalidOperationException(
+                $"Streaming requires ClodAsset '{asset.SourcePath ?? "<stream>"}' to retain bytes or originate from a file path (open with retainBytesForPaging: true).");
+        }
 
         var cCount = (uint)asset.ClusterCount;
         var pCount = (uint)asset.PageCount;
@@ -338,6 +403,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         {
             throw new InvalidOperationException(
                 $"TileBoundsBuffer capacity exceeded ({allocatedTileBounds} + {tbCount} > {options.MaxTileBounds}).");
+        }
+
+        if (enableStreaming)
+        {
+            EnsureStreamingInfrastructure();
         }
 
         var cOff = allocatedClusters;
@@ -428,10 +498,21 @@ public sealed unsafe class ClusterLodPass : IDisposable
             TileBoundsOffset = tbOff,
             TileBoundsCount = tbCount,
             GroupBitsetDirty = false,
+            StreamingEnabled = enableStreaming,
         };
         assets.Add(record);
 
-        return new ClusterAssetHandle(idx, record.Generation);
+        var handle = new ClusterAssetHandle(idx, record.Generation);
+        if (enableStreaming)
+        {
+            hasStreamingAssets = true;
+            for (var p = 0; p < asset.PinnedPageCount; p++)
+            {
+                QueuePageUpload(handle, (ushort)p, pinned: true);
+            }
+        }
+
+        return handle;
     }
 
     public void QueuePageUpload(ClusterAssetHandle handle, ushort pageId, bool pinned = false)
@@ -504,6 +585,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
         pageResidentCpu[rec.PageOffset + pageId] = ClusterLodConstants.InvalidIndex;
         pageTableDirty = true;
         rec.GroupBitsetDirty = true;
+        evictionCount++;
         return true;
     }
 
@@ -522,6 +604,24 @@ public sealed unsafe class ClusterLodPass : IDisposable
         }
         transients.Clear();
         pagePool!.BeginFrame(frameSlot, frameNumber);
+
+        if (hasStreamingAssets && feedbackSlotHasCopy[frameSlot])
+        {
+            var rb = feedbackReadbackBuffers[frameSlot]!;
+            var fbBytes = rb.Map<byte>(0, (int)feedbackByteCount);
+            try
+            {
+                var fbWords = MemoryMarshal.Cast<byte, uint>(fbBytes);
+                var usedPageWords = fbWords.Slice(0, (int)feedbackGroupWordOffset);
+                var requestedGroupWords = fbWords.Slice((int)feedbackGroupWordOffset, (int)feedbackGroupWordCount);
+                ProcessFeedbackReadback(usedPageWords, requestedGroupWords);
+            }
+            finally
+            {
+                rb.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
+                feedbackSlotHasCopy[frameSlot] = false;
+            }
+        }
     }
 
     public void ResetHistory()
@@ -545,6 +645,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlot);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
+        if (frameSlot != pagePool!.ActiveFrameSlot)
+        {
+            throw new InvalidOperationException(
+                $"ClusterLodPass.RecordFrame frameSlot ({frameSlot}) does not match active BeginFrame slot ({pagePool.ActiveFrameSlot}).");
+        }
 
         if ((uint)instances.Length > options.MaxInstances)
         {
@@ -559,8 +664,9 @@ public sealed unsafe class ClusterLodPass : IDisposable
             hasPrevCameraPos = false;
         }
 
-        // Step 2: Flush pending page + metadata table uploads & per-frame instance/param buffers.
-        FlushPendingPagesAndMetadata(cmd, frameSlot);
+        // Step 2: Update per-asset nearest instance transforms, flush pending/streamed pages & metadata.
+        UpdateAssetInstanceTransforms(instances, frameParams.CameraPos);
+        FlushPendingPagesAndMetadata(cmd, frameSlot, frameParams.CameraPos);
         var maxClustersInFrame = UploadFrameInstances(frameSlot, instances);
 
         var usePrevHiZ = !frameParams.ForceDisableHiZ && hiZ.HasValidHistory && hasPrevCameraPos;
@@ -583,31 +689,60 @@ public sealed unsafe class ClusterLodPass : IDisposable
         var verseIdSrv = frameParams.VerseIdSrv is { IsValid: true } vs ? vs : BindlessSrv.Invalid;
         var portalSrv = frameParams.PortalBufferSrv is { IsValid: true } ps ? ps : BindlessSrv.Invalid;
 
-        // Step 3: Mode 0 counter reset (sync prior UAV reads across consecutive RecordFrame calls on one cmd list).
+        // Step 3: Mode 0 counter + feedback reset (sync prior UAV reads across consecutive RecordFrame calls).
         phase1Counter!.Transition(cmd, ResourceStates.UnorderedAccess);
         phase2Counter!.Transition(cmd, ResourceStates.UnorderedAccess);
         candidateCounter!.Transition(cmd, ResourceStates.UnorderedAccess);
         candidateList!.Transition(cmd, ResourceStates.UnorderedAccess);
-        cmd.ResourceBarrier(
-        [
-            ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
-            ResourceBarrier.BarrierUnorderedAccessView(candidateList.Resource),
-        ]);
+        if (hasStreamingAssets)
+        {
+            feedbackBuffer!.Transition(cmd, ResourceStates.UnorderedAccess);
+            cmd.ResourceBarrier(
+            [
+                ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(candidateList.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(feedbackBuffer.Resource),
+            ]);
+        }
+        else
+        {
+            cmd.ResourceBarrier(
+            [
+                ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(candidateList.Resource),
+            ]);
+        }
 
         bindless.Bind(cmd);
         cmd.SetComputeRootSignature(bindless.RootSignature);
         cmd.SetPipelineState(cullPso!);
 
-        var resetRc = BuildCullRootConstants(mode: 0u, frameSlot, frameCameraSrv, BindlessSrv.Invalid);
-        cmd.SetComputeRoot32BitConstants(0, 16, &resetRc, 0);
-        cmd.Dispatch(1u, 1u, 1u);
+        var resetRc = BuildCullRootConstants(mode: 0u, frameSlot, frameCameraSrv, BindlessSrv.Invalid, enableFeedback: hasStreamingAssets);
+        cmd.SetComputeRoot32BitConstants(0, 18, &resetRc, 0);
+        var mode0Groups = hasStreamingAssets
+            ? Math.Max(1u, Math.Min(1024u, (feedbackTotalWords + 63u) / 64u))
+            : 1u;
+        cmd.Dispatch(mode0Groups, 1u, 1u);
 
-        cmd.ResourceBarrier(
-        [
-            ResourceBarrier.BarrierUnorderedAccessView(phase1Counter.Resource),
-            ResourceBarrier.BarrierUnorderedAccessView(phase2Counter.Resource),
-            ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
-        ]);
+        if (hasStreamingAssets)
+        {
+            cmd.ResourceBarrier(
+            [
+                ResourceBarrier.BarrierUnorderedAccessView(phase1Counter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(phase2Counter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(feedbackBuffer!.Resource),
+            ]);
+        }
+        else
+        {
+            cmd.ResourceBarrier(
+            [
+                ResourceBarrier.BarrierUnorderedAccessView(phase1Counter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(phase2Counter.Resource),
+                ResourceBarrier.BarrierUnorderedAccessView(candidateCounter.Resource),
+            ]);
+        }
 
         // Step 4: Mode 1 Phase 1 cull vs prevHiZ.
         phase1VisibleBuffer!.Transition(cmd, ResourceStates.UnorderedAccess);
@@ -622,9 +757,22 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 mode: 1u,
                 frameSlot,
                 frameCameraSrv,
-                usePrevHiZ ? hiZ.PrevHiZSrv : BindlessSrv.Invalid);
-            cmd.SetComputeRoot32BitConstants(0, 16, &p1Rc, 0);
+                usePrevHiZ ? hiZ.PrevHiZSrv : BindlessSrv.Invalid,
+                enableFeedback: hasStreamingAssets);
+            cmd.SetComputeRoot32BitConstants(0, 18, &p1Rc, 0);
             cmd.Dispatch((maxClustersInFrame + 63u) / 64u, (uint)instances.Length, 1u);
+        }
+
+        if (hasStreamingAssets)
+        {
+            feedbackBuffer!.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(
+                feedbackReadbackBuffers[frameSlot]!,
+                0ul,
+                feedbackBuffer.Resource,
+                0ul,
+                feedbackByteCount);
+            feedbackSlotHasCopy[frameSlot] = true;
         }
 
         // Step 5: Phase 1 raster draw into PbrMeshPass 4-RT + Depth.
@@ -668,16 +816,16 @@ public sealed unsafe class ClusterLodPass : IDisposable
             cmd.SetComputeRootSignature(bindless.RootSignature);
             cmd.SetPipelineState(cullPso!);
 
-            var argsRc = BuildCullRootConstants(mode: 2u, frameSlot, frameCameraSrv, BindlessSrv.Invalid);
-            cmd.SetComputeRoot32BitConstants(0, 16, &argsRc, 0);
+            var argsRc = BuildCullRootConstants(mode: 2u, frameSlot, frameCameraSrv, BindlessSrv.Invalid, enableFeedback: false);
+            cmd.SetComputeRoot32BitConstants(0, 18, &argsRc, 0);
             cmd.Dispatch(1u, 1u, 1u);
 
             phase2DispatchArgs.Transition(cmd, ResourceStates.IndirectArgument);
             phase2VisibleBuffer!.Transition(cmd, ResourceStates.UnorderedAccess);
             phase2Counter.Transition(cmd, ResourceStates.UnorderedAccess);
 
-            var p2Rc = BuildCullRootConstants(mode: 3u, frameSlot, frameCameraSrv, hiZ.CurrHiZSrv);
-            cmd.SetComputeRoot32BitConstants(0, 16, &p2Rc, 0);
+            var p2Rc = BuildCullRootConstants(mode: 3u, frameSlot, frameCameraSrv, hiZ.CurrHiZSrv, enableFeedback: false);
+            cmd.SetComputeRoot32BitConstants(0, 18, &p2Rc, 0);
             cmd.ExecuteIndirect(dispatchCommandSignature!, 1u, phase2DispatchArgs.Resource, 0u, null, 0u);
 
             // Phase 2 raster draw without clears.
@@ -703,9 +851,236 @@ public sealed unsafe class ClusterLodPass : IDisposable
         hiZ.SwapAndAdvanceHistory();
         prevCameraPos = frameParams.CameraPos;
         hasPrevCameraPos = true;
+        lastCameraPos = frameParams.CameraPos;
+        hasLastCameraPos = true;
     }
 
-    private void FlushPendingPagesAndMetadata(ID3D12GraphicsCommandList cmd, int frameSlot)
+    private void EnsureStreamingInfrastructure()
+    {
+        if (feedbackBuffer is null)
+        {
+            (feedbackBuffer, _, feedbackUav) = CreateUavSrvBuffer(
+                feedbackTotalWords,
+                sizeof(uint),
+                "Fensalir.ClusterFeedback",
+                allocateSrv: false);
+        }
+
+        for (var i = 0; i < frameCount; i++)
+        {
+            if (feedbackReadbackBuffers[i] is null)
+            {
+                var rb = device.CreateCommittedResource(
+                    HeapType.Readback,
+                    ResourceDescription.Buffer(feedbackByteCount),
+                    ResourceStates.CopyDest);
+                rb.Name = $"Fensalir.ClusterFeedbackReadback[{i}]";
+                feedbackReadbackBuffers[i] = rb;
+            }
+        }
+
+        streamer ??= new ClusterPageStreamer();
+    }
+
+    private void EnsureScratchCapacity(int pageCount, int pageBitsetWordCount)
+    {
+        if (pageMaskScratch.Length < pageBitsetWordCount)
+        {
+            pageMaskScratch = new uint[pageBitsetWordCount];
+        }
+        if (expandedMaskScratch.Length < pageBitsetWordCount)
+        {
+            expandedMaskScratch = new uint[pageBitsetWordCount];
+        }
+        if (pageBoolScratch.Length < pageCount)
+        {
+            pageBoolScratch = new bool[pageCount];
+        }
+    }
+
+    private void UpdateAssetInstanceTransforms(ReadOnlySpan<ClusterInstanceDesc> instances, Vector3 camPosWorld)
+    {
+        for (var i = 0; i < assets.Count; i++)
+        {
+            assets[i].HasInstanceTransform = false;
+        }
+
+        for (var i = 0; i < instances.Length; i++)
+        {
+            ref readonly var desc = ref instances[i];
+            var rec = ValidateAssetHandle(desc.Asset);
+            var localCenter = (rec.Asset.Header.BoundsMin + rec.Asset.Header.BoundsMax) * 0.5f;
+            var worldCenter = Vector3.Transform(localCenter, desc.Model);
+            var distSq = Vector3.DistanceSquared(worldCenter, camPosWorld);
+            if (!rec.HasInstanceTransform || distSq < rec.NearestInstanceDistSq)
+            {
+                rec.HasInstanceTransform = true;
+                rec.NearestInstanceDistSq = distSq;
+                rec.NearestModel = desc.Model;
+                rec.NearestMaxScale = ClusterPageCachePolicy.GetMaxRowScale(desc.Model);
+            }
+        }
+
+        if (!hasStreamingAssets)
+        {
+            return;
+        }
+
+        for (var i = 0; i < assets.Count; i++)
+        {
+            var rec = assets[i];
+            if (!rec.StreamingEnabled || !rec.HasInstanceTransform)
+            {
+                continue;
+            }
+            if (rec.HasSlotBoundsModel && rec.NearestModel == rec.PrevUpdatedSlotModel)
+            {
+                continue;
+            }
+
+            rec.PrevUpdatedSlotModel = rec.NearestModel;
+            rec.HasSlotBoundsModel = true;
+
+            var pageBounds = rec.Asset.PageBounds;
+            for (var p = 0; p < (int)rec.PageCount; p++)
+            {
+                var slot = pageResidentCpu[rec.PageOffset + (uint)p];
+                if (slot == ClusterLodConstants.InvalidIndex)
+                {
+                    continue;
+                }
+                ClusterPageCachePolicy.TransformPageBounds(
+                    in pageBounds[p],
+                    in rec.NearestModel,
+                    rec.NearestMaxScale,
+                    out var wCenter,
+                    out var wRadius);
+                pagePool!.UpdateSlotBounds(slot, wCenter, wRadius);
+            }
+        }
+    }
+
+    private void ProcessFeedbackReadback(ReadOnlySpan<uint> usedPageWords, ReadOnlySpan<uint> requestedGroupWords)
+    {
+        var channelFull = false;
+        for (var i = 0; i < assets.Count; i++)
+        {
+            var rec = assets[i];
+            if (!rec.StreamingEnabled)
+            {
+                continue;
+            }
+
+            var pageWordCount = rec.Asset.PageBitsetWordCount;
+            var pageCount = (int)rec.PageCount;
+            EnsureScratchCapacity(pageCount, pageWordCount);
+
+            var pageMask = pageMaskScratch.AsSpan(0, pageWordCount);
+            var expandedMask = expandedMaskScratch.AsSpan(0, pageWordCount);
+            CopyBitRange(usedPageWords, rec.PageOffset, rec.PageCount, pageMask);
+            rec.Asset.ExpandUsedPagesWithAncestors(pageMask, expandedMask);
+
+            for (var w = 0; w < pageWordCount; w++)
+            {
+                var bits = expandedMask[w];
+                while (bits != 0u)
+                {
+                    var bit = BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1u;
+                    var p = (w << 5) | bit;
+                    if (p >= pageCount)
+                    {
+                        break;
+                    }
+                    var slot = pageResidentCpu[rec.PageOffset + (uint)p];
+                    if (slot != ClusterLodConstants.InvalidIndex)
+                    {
+                        pagePool!.TouchSlot(slot, frameNumber);
+                    }
+                }
+            }
+
+            if (channelFull)
+            {
+                continue;
+            }
+
+            var pageBool = pageBoolScratch.AsSpan(0, pageCount);
+            for (var p = 0; p < pageCount; p++)
+            {
+                pageBool[p] = pageResidentCpu[rec.PageOffset + (uint)p] != ClusterLodConstants.InvalidIndex;
+            }
+
+            var reqGroupSlice = requestedGroupWords.Slice((int)rec.GroupWordOffset, (int)rec.GroupWordCount);
+            rec.Asset.CollectMissingPagesForRequestedGroups(reqGroupSlice, pageBool, missingPagesScratch);
+
+            if (missingPagesScratch.Count == 0)
+            {
+                continue;
+            }
+
+            if (hasLastCameraPos)
+            {
+                var camLocal = rec.HasInstanceTransform && Matrix4x4.Invert(rec.NearestModel, out var invModel)
+                    ? Vector3.Transform(lastCameraPos, invModel)
+                    : lastCameraPos;
+                ClusterPageCachePolicy.SortPagesByCameraDistance(missingPagesScratch, rec.Asset.PageBounds, camLocal);
+            }
+
+            for (var mi = 0; mi < missingPagesScratch.Count; mi++)
+            {
+                var pid = missingPagesScratch[mi];
+                var key = (rec.Index, rec.Generation, pid);
+                if (pendingPageSet.Contains(key) || deferredUploadSet.Contains(key))
+                {
+                    continue;
+                }
+                if (streamer!.TryEnqueue(new PageIoRequest(rec.Index, rec.Generation, pid, rec.Asset)) == EnqueueResult.ChannelFull)
+                {
+                    channelFull = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    private static void CopyBitRange(ReadOnlySpan<uint> srcBits, uint bitOffset, uint bitCount, Span<uint> dstBits)
+    {
+        dstBits.Clear();
+        if (bitCount == 0u)
+        {
+            return;
+        }
+
+        var wordOffset = (int)(bitOffset >> 5);
+        var shift = (int)(bitOffset & 31u);
+        var dstWords = (int)((bitCount + 31u) >> 5);
+
+        for (var w = 0; w < dstWords; w++)
+        {
+            var sIdx = wordOffset + w;
+            if ((uint)sIdx >= (uint)srcBits.Length)
+            {
+                break;
+            }
+
+            var val = srcBits[sIdx] >> shift;
+            if (shift != 0 && (uint)(sIdx + 1) < (uint)srcBits.Length)
+            {
+                val |= srcBits[sIdx + 1] << (32 - shift);
+            }
+
+            dstBits[w] = val;
+        }
+
+        var remBits = (int)(bitCount & 31u);
+        if (remBits != 0)
+        {
+            dstBits[dstWords - 1] &= (1u << remBits) - 1u;
+        }
+    }
+
+    private void FlushPendingPagesAndMetadata(ID3D12GraphicsCommandList cmd, int frameSlot, Vector3 camPosWorld)
     {
         if (pendingPages.Count > 0)
         {
@@ -718,12 +1093,22 @@ public sealed unsafe class ClusterLodPass : IDisposable
                     ? rec.Asset.GetPinnedPageBytes(req.PageId)
                     : rec.Asset.ReadPage(req.PageId);
 
-                if (pagePool!.TryAllocateAndStagePage(req.Handle.Index, req.PageId, rawBytes, req.Pinned, out var slot))
+                ref readonly var localBounds = ref rec.Asset.GetPageBounds(req.PageId);
+                var model = rec.HasInstanceTransform ? rec.NearestModel : Matrix4x4.Identity;
+                var maxScale = rec.HasInstanceTransform ? rec.NearestMaxScale : 1f;
+                ClusterPageCachePolicy.TransformPageBounds(in localBounds, in model, maxScale, out var wCenter, out var wRadius);
+
+                var wasAlreadyResident = pagePool!.IsPageResident(req.Handle.Index, req.PageId);
+                if (pagePool.TryAllocateAndStagePage(req.Handle.Index, req.PageId, rawBytes, req.Pinned, wCenter, wRadius, out var slot))
                 {
                     pagePool.TouchSlot(slot, frameNumber);
                     pageResidentCpu[rec.PageOffset + req.PageId] = slot;
                     pageTableDirty = true;
                     rec.GroupBitsetDirty = true;
+                    if (!wasAlreadyResident)
+                    {
+                        uploadedPagesTotal++;
+                    }
                 }
                 else
                 {
@@ -743,6 +1128,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
             }
         }
 
+        if (hasStreamingAssets)
+        {
+            DrainAndUploadStreamedPages(camPosWorld);
+        }
+
         for (var i = 0; i < assets.Count; i++)
         {
             var rec = assets[i];
@@ -751,8 +1141,10 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 continue;
             }
 
-            var pageBool = new bool[rec.PageCount];
-            for (var p = 0; p < (int)rec.PageCount; p++)
+            var pageCount = (int)rec.PageCount;
+            EnsureScratchCapacity(pageCount, rec.Asset.PageBitsetWordCount);
+            var pageBool = pageBoolScratch.AsSpan(0, pageCount);
+            for (var p = 0; p < pageCount; p++)
             {
                 pageBool[p] = pageResidentCpu[rec.PageOffset + (uint)p] != ClusterLodConstants.InvalidIndex;
             }
@@ -822,6 +1214,180 @@ public sealed unsafe class ClusterLodPass : IDisposable
         }
 
         pagePool!.FlushUploads(cmd, frameSlot);
+    }
+
+    private void DrainAndUploadStreamedPages(Vector3 camPosWorld)
+    {
+        if (streamer is null)
+        {
+            return;
+        }
+
+        streamer.DrainCompleted(drainScratch);
+        for (var i = 0; i < drainScratch.Count; i++)
+        {
+            var cp = drainScratch[i];
+            if ((uint)cp.AssetIndex >= (uint)assets.Count)
+            {
+                continue;
+            }
+            var rec = assets[cp.AssetIndex];
+            if (rec.Generation != cp.Generation || !rec.StreamingEnabled || cp.PageId >= rec.PageCount)
+            {
+                continue;
+            }
+            if (pageResidentCpu[rec.PageOffset + cp.PageId] != ClusterLodConstants.InvalidIndex)
+            {
+                continue;
+            }
+            var key = (cp.AssetIndex, cp.Generation, cp.PageId);
+            if (pendingPageSet.Contains(key))
+            {
+                continue;
+            }
+            if (deferredUploadSet.Add(key))
+            {
+                deferredUploads.Add(cp);
+            }
+        }
+        drainScratch.Clear();
+
+        if (deferredUploads.Count == 0)
+        {
+            return;
+        }
+
+        sortedDeferredScratch.Clear();
+        for (var i = 0; i < deferredUploads.Count; i++)
+        {
+            var cp = deferredUploads[i];
+            var rec = assets[cp.AssetIndex];
+            if (rec.Generation != cp.Generation ||
+                !rec.StreamingEnabled ||
+                pageResidentCpu[rec.PageOffset + cp.PageId] != ClusterLodConstants.InvalidIndex)
+            {
+                deferredUploadSet.Remove((cp.AssetIndex, cp.Generation, cp.PageId));
+                continue;
+            }
+
+            ref readonly var localBounds = ref rec.Asset.GetPageBounds(cp.PageId);
+            var model = rec.HasInstanceTransform ? rec.NearestModel : Matrix4x4.Identity;
+            var maxScale = rec.HasInstanceTransform ? rec.NearestMaxScale : 1f;
+            ClusterPageCachePolicy.TransformPageBounds(in localBounds, in model, maxScale, out var wCenter, out var wRadius);
+            var wDist = MathF.Max(0f, Vector3.Distance(camPosWorld, wCenter) - wRadius);
+            sortedDeferredScratch.Add(new DeferredUploadCandidate(cp, wDist, wCenter, wRadius));
+        }
+
+        deferredUploads.Clear();
+        if (sortedDeferredScratch.Count == 0)
+        {
+            return;
+        }
+
+        sortedDeferredScratch.Sort(static (a, b) =>
+        {
+            var cmp = a.WorldDistance.CompareTo(b.WorldDistance);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+            cmp = a.Page.AssetIndex.CompareTo(b.Page.AssetIndex);
+            return cmp != 0 ? cmp : a.Page.PageId.CompareTo(b.Page.PageId);
+        });
+
+        var maxDeferred = Math.Max(options.MaxUploadsPerFrame * 8, 256);
+        if (sortedDeferredScratch.Count > maxDeferred)
+        {
+            for (var d = maxDeferred; d < sortedDeferredScratch.Count; d++)
+            {
+                var dropped = sortedDeferredScratch[d].Page;
+                deferredUploadSet.Remove((dropped.AssetIndex, dropped.Generation, dropped.PageId));
+            }
+            sortedDeferredScratch.RemoveRange(maxDeferred, sortedDeferredScratch.Count - maxDeferred);
+        }
+
+        var uploadsThisFrame = 0;
+        var dynamicSlots = pagePool!.DynamicSlotCount;
+        var pendingCap = Math.Min(options.MaxUploadsPerFrame, Math.Max(1, dynamicSlots / 2));
+        var uploadBudgetExhausted = false;
+
+        for (var i = 0; i < sortedDeferredScratch.Count; i++)
+        {
+            var item = sortedDeferredScratch[i];
+            var cp = item.Page;
+            var rec = assets[cp.AssetIndex];
+            var key = (cp.AssetIndex, cp.Generation, cp.PageId);
+
+            if (uploadBudgetExhausted)
+            {
+                deferredUploads.Add(cp);
+                continue;
+            }
+
+            if (pagePool.FreeSlotCount == 0)
+            {
+                var remainingDeferred = sortedDeferredScratch.Count - i;
+                for (var k = 0; k < remainingDeferred; k++)
+                {
+                    if (pagePool.PendingReclaimSlotCount >= pendingCap ||
+                        pagePool.FreeSlotCount + pagePool.PendingReclaimSlotCount >= remainingDeferred)
+                    {
+                        break;
+                    }
+
+                    if (!pagePool.TryEvictBestCandidate(
+                            frameNumber,
+                            options.EvictionGraceFrames,
+                            hasCamera: true,
+                            camPosWorld,
+                            sortedDeferredScratch[i + k].WorldDistance,
+                            out var evictedAssetId,
+                            out var evictedPageId))
+                    {
+                        break;
+                    }
+
+                    var evictedRec = assets[evictedAssetId];
+                    pageResidentCpu[evictedRec.PageOffset + evictedPageId] = ClusterLodConstants.InvalidIndex;
+                    pageTableDirty = true;
+                    evictedRec.GroupBitsetDirty = true;
+                    evictionCount++;
+                }
+
+                uploadBudgetExhausted = true;
+                deferredUploads.Add(cp);
+                continue;
+            }
+
+            if (!pagePool.TryAllocateAndStagePage(
+                    cp.AssetIndex,
+                    cp.PageId,
+                    cp.Bytes,
+                    pinned: false,
+                    item.WorldCenter,
+                    item.WorldRadius,
+                    out var slot))
+            {
+                uploadBudgetExhausted = true;
+                deferredUploads.Add(cp);
+                continue;
+            }
+
+            pagePool.TouchSlot(slot, frameNumber);
+            pageResidentCpu[rec.PageOffset + cp.PageId] = slot;
+            pageTableDirty = true;
+            rec.GroupBitsetDirty = true;
+            uploadedPagesTotal++;
+            deferredUploadSet.Remove(key);
+
+            uploadsThisFrame++;
+            if (uploadsThisFrame >= options.MaxUploadsPerFrame)
+            {
+                uploadBudgetExhausted = true;
+            }
+        }
+
+        sortedDeferredScratch.Clear();
     }
 
     private void StageAndCopyMetadata<T>(
@@ -1011,7 +1577,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
         uint mode,
         int frameSlot,
         BindlessSrv frameCameraSrv,
-        BindlessSrv hiZSrv) => new()
+        BindlessSrv hiZSrv,
+        bool enableFeedback) => new()
         {
             Mode = mode,
             FrameCameraSrv = frameCameraSrv.Index,
@@ -1028,7 +1595,9 @@ public sealed unsafe class ClusterLodPass : IDisposable
             CandidateListUav = candidateListUav.Index,
             CandidateCounterUav = candidateCounterUav.Index,
             Phase2DispatchArgsUav = phase2DispatchArgsUav.Index,
-            Pad0 = 0u,
+            FeedbackUav = enableFeedback && feedbackUav.IsValid ? feedbackUav.Index : BindlessUav.InvalidIndex,
+            FeedbackGroupWordOffset = feedbackGroupWordOffset,
+            FeedbackGroupWordCount = feedbackGroupWordCount,
         };
 
     private RegisteredAsset ValidateAssetHandle(ClusterAssetHandle handle)
@@ -1107,6 +1676,18 @@ public sealed unsafe class ClusterLodPass : IDisposable
             return;
         }
         disposed = true;
+
+        streamer?.Dispose();
+
+        if (feedbackUav.IsValid) bindless.Free(feedbackUav);
+        feedbackBuffer?.Dispose();
+        if (feedbackReadbackBuffers is not null)
+        {
+            for (var i = 0; i < feedbackReadbackBuffers.Length; i++)
+            {
+                feedbackReadbackBuffers[i]?.Dispose();
+            }
+        }
 
         if (phase2DispatchArgsUav.IsValid) bindless.Free(phase2DispatchArgsUav);
         phase2DispatchArgs?.Dispose();
@@ -1195,6 +1776,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
         public uint CandidateListUav;
         public uint CandidateCounterUav;
         public uint Phase2DispatchArgsUav;
-        public uint Pad0;
+        public uint FeedbackUav;
+        public uint FeedbackGroupWordOffset;
+        public uint FeedbackGroupWordCount;
     }
 }

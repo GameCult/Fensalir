@@ -688,7 +688,12 @@ public sealed class Cut4bFluidIntegrationTests
     {
         var model = ModelRoot.CreateModel();
         var mat = model.CreateMaterial("MatteFloor");
-        mat.WithPBRMetallicRoughness(new Vector4(0.85f, 0.85f, 0.85f, 1.0f), null, null, metallicFactor: 0.0f, roughnessFactor: 0.85f);
+        mat.InitializePBRMetallicRoughness();
+        var baseColor = mat.FindChannel("BaseColor")!.Value;
+        baseColor.Color = new Vector4(0.85f, 0.85f, 0.85f, 1.0f);
+        var mr = mat.FindChannel("MetallicRoughness")!.Value;
+        mr.Parameters[0].Value = 0.0f;
+        mr.Parameters[1].Value = 0.85f;
 
         var positions = new[]
         {

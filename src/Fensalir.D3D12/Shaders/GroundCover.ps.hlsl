@@ -62,6 +62,16 @@ struct FrameLightingDataGpu
     uint PadSkyVis1;
     float3 IblTint;
     float PadSkyVis;
+    uint   ZoneTintSrv;
+    float  ZoneLodLow;
+    float  ZoneLodHigh;
+    float  ZoneSkyBoost;
+    float2 ZoneWorldMinXZ;
+    float2 ZoneWorldInvSizeXZ;
+    float  ZoneIntensity;
+    float  ZonePad0;
+    float  ZonePad1;
+    float  ZonePad2;
 };
 
 struct ShadowDataGpu

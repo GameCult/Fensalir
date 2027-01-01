@@ -85,6 +85,16 @@ struct FrameLightingDataGpu
     uint PadSkyVis1;
     float3 IblTint;
     float PadSkyVis;
+    uint   ZoneTintSrv;
+    float  ZoneLodLow;
+    float  ZoneLodHigh;
+    float  ZoneSkyBoost;
+    float2 ZoneWorldMinXZ;
+    float2 ZoneWorldInvSizeXZ;
+    float  ZoneIntensity;
+    float  ZonePad0;
+    float  ZonePad1;
+    float  ZonePad2;
 };
 
 struct PunctualLightGpu
@@ -642,6 +652,21 @@ float3 Fensalir_EvaluatePbrLightingWithMaterial(
                 fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * specAo;
             color += fallbackIbl * (fl.IblTint * skyVis * iblIntensity);
         }
+    }
+
+    if (fl.ZoneTintSrv != INVALID_BINDLESS && fl.ZoneIntensity > 0.0f && any(fl.ZoneWorldInvSizeXZ != 0.0f))
+    {
+        float2 zoneUv = saturate((worldPos.xz - fl.ZoneWorldMinXZ) * fl.ZoneWorldInvSizeXZ);
+        Texture2D<float4> zoneTex = ResourceDescriptorHeap[fl.ZoneTintSrv];
+        float3 zLow = zoneTex.SampleLevel(clampSmp, zoneUv, fl.ZoneLodLow).rgb;
+        float3 zHigh = zoneTex.SampleLevel(clampSmp, zoneUv, fl.ZoneLodHigh).rgb * fl.ZoneSkyBoost;
+        float upT = sqrt(saturate((n.y + 1.0f) * 0.5f));
+        float3 zoneLight = lerp(zLow, zHigh, upT) * fl.ZoneIntensity;
+        float specAoZone = ComputeSpecularOcclusion(nDotV, ao, roughness);
+        float3 fresnelView = FresnelSchlick(nDotV, f0);
+        color += zoneLight * (
+            baseColorRgb * (1.0f - metallic * 0.65f) * ao +
+            fresnelView * (1.1f - roughness * 0.7f) * specAoZone);
     }
 
     color += emissive * 1.6f;

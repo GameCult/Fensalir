@@ -50,6 +50,50 @@ public struct FrameLightingDataGpu
     public uint PadSkyVis1;
     public Vector3 IblTint;
     public float PadSkyVis;
+    // Cut A2b: Aetheria ZoneLightmap two-mip hemisphere tint hook (offsets 112..159).
+    public uint ZoneTintSrv;
+    public float ZoneLodLow;
+    public float ZoneLodHigh;
+    public float ZoneSkyBoost;
+    public Vector2 ZoneWorldMinXZ;
+    public Vector2 ZoneWorldInvSizeXZ;
+    public float ZoneIntensity;
+    public float ZonePad0;
+    public float ZonePad1;
+    public float ZonePad2;
+
+    public FrameLightingDataGpu()
+    {
+        ZoneTintSrv = BindlessSrv.InvalidIndex;
+        ZoneSkyBoost = 1.0f;
+    }
+}
+
+public readonly record struct ZoneLightmapParams(
+    BindlessSrv? ZoneTintSrv,
+    Vector2 WorldMinXZ,
+    Vector2 WorldSizeXZ,
+    float LodLow = 2.0f,
+    float LodHigh = 7.0f,
+    float SkyBoost = 2.0f,
+    float Intensity = 0.5f)
+{
+    public static ZoneLightmapParams FromAetheria(
+        BindlessSrv? tintSrv,
+        Vector2 gridCenterXZ,
+        float gridWorldSize,
+        float lodLow = 2.0f,
+        float lodHigh = 7.0f,
+        float skyBoost = 2.0f,
+        float intensity = 0.5f)
+        => new(
+            tintSrv,
+            gridCenterXZ + new Vector2(gridWorldSize * 0.5f),
+            new Vector2(-gridWorldSize, -gridWorldSize),
+            lodLow,
+            lodHigh,
+            skyBoost,
+            intensity);
 }
 
 /// <summary>
@@ -785,11 +829,41 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? heightOccSrv = null,
         Vector2 skyVisWorldMinXZ = default,
         Vector2 skyVisWorldSizeXZ = default,
-        Vector3? iblTint = null)
+        Vector3? iblTint = null,
+        ZoneLightmapParams? zoneLightmap = null)
     {
         var invSizeXZ = (skyVisWorldSizeXZ.X > 1e-5f && skyVisWorldSizeXZ.Y > 1e-5f)
             ? new Vector2(1.0f / skyVisWorldSizeXZ.X, 1.0f / skyVisWorldSizeXZ.Y)
             : Vector2.Zero;
+
+        var zoneTintSrv = BindlessSrv.InvalidIndex;
+        var zoneLodLow = 0f;
+        var zoneLodHigh = 0f;
+        var zoneSkyBoost = 1f;
+        var zoneWorldMinXZ = Vector2.Zero;
+        var zoneWorldInvSizeXZ = Vector2.Zero;
+        var zoneIntensity = 0f;
+
+        if (zoneLightmap is { ZoneTintSrv: { IsValid: true } zSrv } zl &&
+            float.IsFinite(zl.Intensity) &&
+            zl.Intensity > 0f)
+        {
+            zoneTintSrv = zSrv.Index;
+            zoneLodLow = (float.IsFinite(zl.LodLow) && zl.LodLow >= 0f) ? zl.LodLow : 0f;
+            zoneLodHigh = (float.IsFinite(zl.LodHigh) && zl.LodHigh >= 0f) ? zl.LodHigh : 0f;
+            zoneSkyBoost = (float.IsFinite(zl.SkyBoost) && zl.SkyBoost >= 0f) ? zl.SkyBoost : 1f;
+            zoneWorldMinXZ = new Vector2(
+                float.IsFinite(zl.WorldMinXZ.X) ? zl.WorldMinXZ.X : 0f,
+                float.IsFinite(zl.WorldMinXZ.Y) ? zl.WorldMinXZ.Y : 0f);
+            var invX = (float.IsFinite(zl.WorldSizeXZ.X) && MathF.Abs(zl.WorldSizeXZ.X) > 1e-5f)
+                ? 1f / zl.WorldSizeXZ.X
+                : 0f;
+            var invY = (float.IsFinite(zl.WorldSizeXZ.Y) && MathF.Abs(zl.WorldSizeXZ.Y) > 1e-5f)
+                ? 1f / zl.WorldSizeXZ.Y
+                : 0f;
+            zoneWorldInvSizeXZ = new Vector2(invX, invY);
+            zoneIntensity = zl.Intensity;
+        }
 
         var fl = new FrameLightingDataGpu
         {
@@ -812,6 +886,13 @@ public sealed unsafe class PbrMeshPass : IDisposable
             SkyVisWorldMinXZ = skyVisWorldMinXZ,
             SkyVisWorldInvSizeXZ = invSizeXZ,
             IblTint = iblTint ?? Vector3.One,
+            ZoneTintSrv = zoneTintSrv,
+            ZoneLodLow = zoneLodLow,
+            ZoneLodHigh = zoneLodHigh,
+            ZoneSkyBoost = zoneSkyBoost,
+            ZoneWorldMinXZ = zoneWorldMinXZ,
+            ZoneWorldInvSizeXZ = zoneWorldInvSizeXZ,
+            ZoneIntensity = zoneIntensity,
         };
         var flBuf = frameLightingBuffers[frameSlotIndex]!;
         var flMapped = (byte*)flBuf.Map<byte>(0);
@@ -1149,7 +1230,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         uint activeVerse = uint.MaxValue,
         BindlessSrv? verseIdSrv = null,
         BindlessSrv? portalBufferSrv = null,
-        bool clearTargets = true)
+        bool clearTargets = true,
+        ZoneLightmapParams? zoneLightmap = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -1196,7 +1278,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
             heightOccSrv,
             skyVisWorldMinXZ,
             skyVisWorldSizeXZ,
-            iblTint);
+            iblTint,
+            zoneLightmap);
 
         var baseInstanceOffset = instanceWriteOffsets[frameSlotIndex];
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
@@ -1435,7 +1518,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? tileLightIndicesSrv = null,
         uint tileCountX = 0u,
         uint lightCount = 0u,
-        bool clearTargets = true)
+        bool clearTargets = true,
+        ZoneLightmapParams? zoneLightmap = null)
     {
         ArgumentNullException.ThrowIfNull(indirectPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -1464,7 +1548,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
             tileLightHeaderSrv,
             tileLightIndicesSrv,
             tileCountX,
-            lightCount);
+            lightCount,
+            zoneLightmap: zoneLightmap);
 
         hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
         velocityTarget!.Transition(commandList, ResourceStates.RenderTarget);

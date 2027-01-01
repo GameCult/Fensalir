@@ -1113,18 +1113,21 @@ public static class SponzaShowcaseRunner
                             directProfiler.EndScope(cmd, "ReSTIR+Denoise");
                         }
 
-                        if (volEnabled)
-                        {
-                            directProfiler.BeginScope(cmd, "VolResolve");
-                            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
-                            directProfiler.EndScope(cmd, "VolResolve");
-                        }
-
-                        directProfiler.BeginScope(cmd, "TAA+Post");
+                        directProfiler.BeginScope(cmd, "TAA");
                         taaPass.Record(
                             cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
                             pbrPass.DepthTarget, pbrPass.DepthSrv, pbrPass.VelocityTarget, pbrPass.VelocitySrv,
                             frameIndex);
+                        directProfiler.EndScope(cmd, "TAA");
+
+                        if (volEnabled)
+                        {
+                            directProfiler.BeginScope(cmd, "VolResolve");
+                            volumetricPass.RecordResolve(
+                                cmd, slot.Index, camSrv, pbrPass,
+                                taaPass.OutputHdr, taaPass.OutputSrv);
+                            directProfiler.EndScope(cmd, "VolResolve");
+                        }
 
                         gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
                         contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
@@ -1137,8 +1140,16 @@ public static class SponzaShowcaseRunner
                             cmd.ResourceBarrierTransition(backBuffer, ResourceStates.Present, ResourceStates.RenderTarget);
                         }
 
+                        directProfiler.BeginScope(cmd, "Post");
                         var rtv = device.GetCurrentRtv();
-                        postPass.Record(cmd, taaPass.OutputHdr, taaPass.OutputSrv, rtv, exposure: preset.Exposure, bloomIntensity: preset.BloomIntensity);
+                        if (volEnabled)
+                        {
+                            postPass.Record(cmd, pbrPass.HdrColor, pbrPass.HdrColorSrv, rtv, exposure: preset.Exposure, bloomIntensity: preset.BloomIntensity);
+                        }
+                        else
+                        {
+                            postPass.Record(cmd, taaPass.OutputHdr, taaPass.OutputSrv, rtv, exposure: preset.Exposure, bloomIntensity: preset.BloomIntensity);
+                        }
 
                         if (thingPass is not null)
                         {
@@ -1150,7 +1161,7 @@ public static class SponzaShowcaseRunner
                                 dstRtv: rtv,
                                 scale: 1.0f);
                         }
-                        directProfiler.EndScope(cmd, "TAA+Post");
+                        directProfiler.EndScope(cmd, "Post");
                         directProfiler.Resolve(cmd, slot.Index);
                         slotHasTiming[slot.Index] = true;
 

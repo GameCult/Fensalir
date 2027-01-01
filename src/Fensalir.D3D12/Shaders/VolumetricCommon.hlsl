@@ -766,7 +766,8 @@ bool TrySampleAtlasBrick(
     }
 
     Texture3D<uint> indirection = ResourceDescriptorHeap[indSrv];
-    uint3 brickCoord = uint3(floor(rel));
+    float3 brickCoordF = floor(rel);
+    uint3 brickCoord = uint3(brickCoordF);
     uint brickIdx = indirection.Load(int4(brickCoord, 0));
     if (brickIdx == INVALID_VOL_SRV)
     {
@@ -778,7 +779,9 @@ bool TrySampleAtlasBrick(
         Texture3D<float4> densityAtlas = ResourceDescriptorHeap[params.BrickDensitySrv];
         Texture3D<float4> colorAtlas = ResourceDescriptorHeap[params.BrickColorSrv];
 
-        float3 brickLocal = frac(rel);
+        // Derive brickLocal from the exact same brickCoordF as indirection.Load so IEEE-754
+        // rounding at cell faces (e.g. rel.y = 8.0 - eps) can never mismatch floor/frac and wrap 0 <-> 1.
+        float3 brickLocal = saturate(rel - brickCoordF);
         uint3 atlasOrigin = uint3(
             (brickIdx & 7u) * 8u,
             ((brickIdx >> 3) & 7u) * 8u,
@@ -935,6 +938,14 @@ bool SampleMultiresBrickAtlas(
     }
 
     SamplerState clampSamp = SamplerDescriptorHeap[params.ClampSamplerIdx];
+    bool poolSaturated = false;
+    if (params.BrickAllocSrv != INVALID_VOL_SRV)
+    {
+        ByteAddressBuffer allocBuf = ResourceDescriptorHeap[params.BrickAllocSrv];
+        poolSaturated = allocBuf.Load(0u) >= BRICK_MAX_COUNT;
+    }
+
+    float3 gridDim = float3(BRICK_GRID_X, BRICK_GRID_Y, BRICK_GRID_Z);
 
     [loop]
     for (uint c = 0u; c < 3u; c++)
@@ -966,6 +977,17 @@ bool SampleMultiresBrickAtlas(
                 }
             }
             return true;
+        }
+
+        // Match IsBrickOccupied: when the brick pool is not saturated, do not fall through
+        // from an empty fine cascade cell into a giant coarser L1/L2 brick.
+        if (!poolSaturated && c < 2u && indSrv != INVALID_VOL_SRV)
+        {
+            float3 relC = (worldPos - orig) / max(bs, 1e-4f);
+            if (all(relC >= 0.0f) && all(relC < gridDim))
+            {
+                return false;
+            }
         }
     }
 
@@ -1084,7 +1106,7 @@ void SampleBrickmapMediumFromProbe(
         // Fast conservative empty-space skip inside allocated bricks before any Tri3D ALU.
         float distApprox = dProbe.a * emitterRadius;
         float baseR = max(emitterRadius, 0.12f);
-        float skipPad = (heightFrac > 0.24f) ? (baseR * 1.42f + 0.22f) : (baseR + 0.22f);
+        float skipPad = baseR * 1.42f + 0.22f;
         if (distApprox > skipPad)
         {
             return;
@@ -1193,25 +1215,27 @@ void SampleBrickmapMediumFromProbe(
             if (flameMask > 0.005f)
             {
                 // Diffusion-flame sheet structure (Nguyen, Fedkiw & Jensen 2002):
-                // Outer mantle & upper curling tongues burn saturated translucent fiery orange;
-                // fold-carved fuel-bed troughs drop into glowing orange-gold while crests blaze electric canary-yellow.
-                float maxHeat = lerp(1.0f, 0.48f, pow(max(heightFrac, 0.0f), 0.78f));
-                float coreDist = smoothstep(0.865f, 0.280f, warpedDist);
-                float innerMantle = smoothstep(0.868f, 0.540f, warpedDist);
+                // Outer mantle & upper curling tongues burn saturated translucent fiery orange-gold;
+                // fold-carved fuel-bed troughs drop into glowing orange-red while crests blaze electric canary-yellow.
+                // Clamp high yellow heat cleanly away from dim upper/grazing pixels so yellow over stone never reads olive-green.
+                float maxHeat = lerp(1.0f, 0.56f, pow(max(heightFrac, 0.0f), 0.72f));
+                float coreDist = smoothstep(0.865f, 0.255f, warpedDist);
+                float innerMantle = smoothstep(0.868f, 0.530f, warpedDist);
                 float foldRaw = dProbe.a - dSample.a;
-                float foldMod = smoothstep(-0.12f, 0.20f, foldRaw);
-                float bedCrest = lerp(0.26f, 1.0f, smoothstep(-0.06f, 0.14f, foldRaw));
-                float bedHeat = lerp(0.32f, 0.0f, smoothstep(0.08f, 0.48f, heightFrac)) * bedCrest;
-                float edgeClamp = lerp(0.26f, 1.0f, smoothstep(0.10f, 0.56f, flameMask)) * lerp(0.16f, 1.0f, innerMantle);
-                float rawHeat = saturate((coreDist * 0.82f + bedHeat) * lerp(0.46f, 1.22f, foldMod) * edgeClamp);
+                float foldMod = smoothstep(-0.09f, 0.17f, foldRaw);
+                float bedCrest = lerp(0.08f, 1.0f, smoothstep(-0.03f, 0.17f, foldRaw));
+                float bedHeat = lerp(0.18f, 0.0f, smoothstep(0.05f, 0.44f, heightFrac)) * bedCrest;
+                float edgeClamp = lerp(0.24f, 1.0f, smoothstep(0.15f, 0.75f, flameMask)) * lerp(0.16f, 1.0f, innerMantle);
+                float upperHeatGate = lerp(0.56f, 1.0f, smoothstep(0.68f, 0.25f, heightFrac));
+                float rawHeat = saturate((coreDist * 0.84f + bedHeat) * lerp(0.22f, 1.35f, foldMod) * edgeClamp * upperHeatGate);
                 float heat = min(rawHeat, maxHeat);
 
                 // 5-stop ACES 2.0 ramp calibrated to fire_ref.jpg's saturated fiery-orange -> gold -> canary-yellow.
-                float3 emberCol      = float3(1.18f, 0.042f, 0.000f);
-                float3 orangeCol     = float3(1.82f, 0.245f, 0.000f);
-                float3 goldCol       = float3(2.22f, 0.870f, 0.000f);
-                float3 yellowCol     = float3(2.72f, 2.200f, 0.000f);
-                float3 coreCol       = float3(3.45f, 3.180f, 0.015f);
+                float3 emberCol      = float3(1.26f, 0.052f, 0.000f);
+                float3 orangeCol     = float3(2.15f, 0.380f, 0.000f);
+                float3 goldCol       = float3(2.60f, 1.150f, 0.000f);
+                float3 yellowCol     = float3(3.10f, 2.420f, 0.000f);
+                float3 coreCol       = float3(3.95f, 3.450f, 0.025f);
                 float3 flameRgb;
                 if (heat < 0.23f)
                     flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.23f, heat));
@@ -1222,10 +1246,10 @@ void SampleBrickmapMediumFromProbe(
                 else
                     flameRgb = lerp(yellowCol, coreCol, smoothstep(0.69f, 0.94f, heat));
 
-                // Translucent luminous plasma optical depth (12.5-14.5 m^-1):
+                // Translucent luminous plasma optical depth (11.8-13.8 m^-1):
                 // lets 2-3 overlapping curled plasma sheets sum luminously into incandescent ridges
                 // while outer tongues stay saturated translucent fiery orange (zero opaque red wax).
-                float sigmaExt = lerp(14.5f, 12.5f, heightFrac);
+                float sigmaExt = lerp(13.8f, 11.8f, heightFrac);
                 optExt = flameMask * sigmaExt;
                 float sheetIntensity = lerp(0.88f, 1.09f, saturate(coreDist * 0.50f + foldMod * 0.50f));
                 float emissionScale = sigmaExt * clamp(dSample.r, 0.92f, 1.08f) * sheetIntensity;
@@ -1260,14 +1284,14 @@ void SampleBrickmapMediumFromProbe(
                         float warpedDistS1 = clamp(dS1.a + taperBiasS1, 0.0f, 1.5f);
                         if (warpedDistS1 > 0.78f && warpedDistS1 < 1.24f)
                         {
-                            float smokeBand = smoothstep(0.78f, 0.92f, warpedDistS1) * smoothstep(1.24f, 0.98f, warpedDistS1);
+                            float smokeBand = smoothstep(0.78f, 0.96f, warpedDistS1) * smoothstep(1.24f, 0.98f, warpedDistS1);
                             float smokeHeight = smoothstep(0.28f, 0.48f, heightFracS1) * smoothstep(1.0f, 0.76f, heightFracS1);
                             float smokeMask = smokeBand * smokeHeight * (1.0f - flameMask);
                             if (smokeMask > 0.005f)
                             {
                                 float awayFade = saturate((warpedDistS1 - 0.78f) / 0.42f);
-                                float3 smokeCol = lerp(float3(1.55f, 0.65f, 0.07f), float3(0.55f, 0.30f, 0.11f), awayFade);
-                                sExt = smokeMask * 2.50f;
+                                float3 smokeCol = lerp(float3(1.18f, 0.48f, 0.06f), float3(0.50f, 0.27f, 0.10f), awayFade);
+                                sExt = smokeMask * 2.40f;
                                 smokeEm = smokeCol * sExt;
                             }
                         }

@@ -750,21 +750,28 @@ public sealed unsafe class VolumetricPass : IDisposable
 
     /// <summary>
     /// Full-res composite (1-tap in <see cref="VolumetricMarchScale.Full"/>, 3x3 depth-aware bilateral upsample in
-    /// <see cref="VolumetricMarchScale.Half"/>) writing <see cref="PbrMeshPass.HdrColor"/> in-place.
+    /// <see cref="VolumetricMarchScale.Half"/>). When <paramref name="srcHdrResource"/> and <paramref name="srcHdrSrv"/>
+    /// are supplied, reads the opaque HDR color from <paramref name="srcHdrSrv"/> (e.g. post-TAA output) and writes the
+    /// composited result into <see cref="PbrMeshPass.HdrColor"/> without contaminating TAA history. Otherwise updates
+    /// <see cref="PbrMeshPass.HdrColor"/> in-place.
     /// Leaves <see cref="PbrMeshPass.HdrColor"/> in <see cref="ResourceStates.NonPixelShaderResource"/>
-    /// ready for <see cref="TaaPass.Record"/>, and restores all cross-queue resources to <see cref="ResourceStates.Common"/>.
+    /// (or <c>NonPixelShaderResource | PixelShaderResource</c> when reading from an external source)
+    /// ready for <see cref="TaaPass.Record"/> or <see cref="PostPass.Record"/>, and restores all cross-queue resources to <see cref="ResourceStates.Common"/>.
     /// </summary>
     public void RecordResolve(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
         BindlessSrv frameCameraSrv,
-        PbrMeshPass pbrPass)
+        PbrMeshPass pbrPass,
+        D3D12TrackedResource? srcHdrResource = null,
+        BindlessSrv? srcHdrSrv = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
+        var useExternalSrc = srcHdrResource is not null && srcHdrSrv is { IsValid: true };
         var resolvedSlot = resolvedSlotPerFrame[frameSlotIndex];
         var fullResBricks = MarchScale != VolumetricMarchScale.Full && emitterCountPerFrame[frameSlotIndex] > 0;
         marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -781,6 +788,10 @@ public sealed unsafe class VolumetricPass : IDisposable
             brickColorAtlas!.Transition(commandList, ResourceStates.NonPixelShaderResource);
             brickAllocCounter!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         }
+        if (useExternalSrc)
+        {
+            srcHdrResource!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        }
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
         if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
         {
@@ -795,18 +806,24 @@ public sealed unsafe class VolumetricPass : IDisposable
         commandList.SetComputeRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(resolvePso!);
 
-        var rc = new FourUints
+        var rc = new FiveUints
         {
             A = paramsSrvs[frameSlotIndex].Index,
             B = frameCameraSrv.Index,
             C = pbrPass.HdrColorUav.Index,
             D = pbrPass.DepthSrv.Index,
+            E = useExternalSrc ? srcHdrSrv!.Value.Index : BindlessSrv.Invalid.Index,
         };
-        commandList.SetComputeRoot32BitConstants(0, 4, &rc, 0);
+        commandList.SetComputeRoot32BitConstants(0, 5, &rc, 0);
         commandList.Dispatch((pbrPass.Width + 7u) / 8u, (pbrPass.Height + 7u) / 8u, 1);
 
-        // Leave HdrColor ready for TaaPass and restore all cross-queue resources to Common.
-        pbrPass.HdrColor.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        // Leave HdrColor ready for TaaPass (in-place mode) or PostPass (external-source post-TAA mode)
+        // and restore all cross-queue resources to Common.
+        pbrPass.HdrColor.Transition(
+            commandList,
+            useExternalSrc
+                ? (ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource)
+                : ResourceStates.NonPixelShaderResource);
         if (fullResBricks)
         {
             brickAllocCounter!.Transition(commandList, ResourceStates.Common);
@@ -1022,5 +1039,15 @@ public sealed unsafe class VolumetricPass : IDisposable
         public uint B;
         public uint C;
         public uint D;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FiveUints
+    {
+        public uint A;
+        public uint B;
+        public uint C;
+        public uint D;
+        public uint E;
     }
 }

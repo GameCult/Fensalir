@@ -14,6 +14,7 @@ struct ResolveRootConstants
     uint FrameCameraSrv;
     uint HdrUav;
     uint DepthSrv;
+    uint SrcHdrSrv;
 };
 
 ConstantBuffer<ResolveRootConstants> gRoot : register(b0);
@@ -257,7 +258,18 @@ void MarchFullResBricks(
         }
 
         // Single unified atlas probe + medium evaluation + shading path (keeps DXIL compact for GBV & icache).
-        float defaultDs = (hitCascade == 0u) ? 0.055f : ((hitCascade == 1u) ? l1Step : l2Step);
+        float defaultDs = (hitCascade == 0u) ? 0.044f : ((hitCascade == 1u) ? l1Step : l2Step);
+        if (hitCascade == 0u && !hasPrev)
+        {
+            // Keep all L0 skip/entry points on a single camera-centered harmonic radial lattice (k * 0.066m)
+            // so skipping across horizontal brick faces never scrambles step phase between adjacent rows.
+            dCur = ceil(dCur * (1.0f / 0.066f)) * 0.066f;
+            if (dCur >= dBrickExit)
+            {
+                break;
+            }
+            pos = cam.CameraPos + rayDir * dCur;
+        }
         float4 dProbe;
         float4 cProbe;
         uint probeCascade;
@@ -277,27 +289,27 @@ void MarchFullResBricks(
             {
                 float emitterRadius = max(dProbe.b, 0.25f);
                 float hProbe = saturate(cProbe.r);
-                float skipPad = (hProbe > 0.24f) ? (emitterRadius * 1.42f + 0.22f) : (emitterRadius + 0.22f);
+                float skipPad = emitterRadius * 1.42f + 0.22f;
                 if (dProbe.a * emitterRadius > skipPad)
                 {
-                    // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).
+                    // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU, harmonic 3x step).
                     hasPrev = false;
                     hasPrevWarped = false;
-                    dCur = min(dCur + 0.075f, dBrickExit);
+                    dCur = min(dCur + 0.066f, dBrickExit);
                     continue;
                 }
 
-                // Adaptive height-aware step: coarse empty-space skip outside max warp reach (zero clipping),
-                // fast smoke-only stepping in upper-left plume halo, crisp 0.022m active step inside flame shell.
+                // Adaptive height-aware harmonic stepping (exact multiples of 0.022m):
+                // 0.066m outside warp reach, 0.022m active step inside flame shell (zero row-phase aliasing).
                 bool untouched = max(T_brick.x, max(T_brick.y, T_brick.z)) > 0.999f;
                 float distM = dProbe.a * emitterRadius;
                 float warpReach = emitterRadius + lerp(0.14f, 0.24f, hProbe);
                 isCoarseSkip = (distM > warpReach && untouched && hProbe <= 0.24f);
-                ds = isCoarseSkip ? 0.055f : (untouched ? ((distM > warpReach) ? 0.065f : 0.030f) : 0.022f);
+                ds = isCoarseSkip ? 0.066f : (untouched ? ((distM > warpReach) ? 0.066f : 0.022f) : 0.022f);
             }
             else
             {
-                ds = 0.024f;
+                ds = 0.022f;
             }
         }
 
@@ -444,7 +456,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
         T_eff = brickT * T_fog;
     }
 
-    float4 hdr = hdrTex[dtid.xy];
+    float4 hdr;
+    if (gRoot.SrcHdrSrv != INVALID_VOL_SRV)
+    {
+        Texture2D<float4> srcHdrTex = ResourceDescriptorHeap[gRoot.SrcHdrSrv];
+        hdr = srcHdrTex.Load(int3(dtid.xy, 0));
+    }
+    else
+    {
+        hdr = hdrTex[dtid.xy];
+    }
     hdr.rgb = hdr.rgb * T_eff + L_eff;
     hdrTex[dtid.xy] = hdr;
 }

@@ -3,6 +3,8 @@
 // fold_shade, double-sided SV_IsFrontFace normal flip, backlit SSS, 4-split PSSM + IBL,
 // and exact cloth-wave motion vectors in SV_Target1.
 
+#include "BrdfCommon.hlsl"
+
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
@@ -253,22 +255,42 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
         iblIntensity = sd.IblIntensity;
     }
 
-    float3 viewDir = normalize(input.WorldPos - cam.CameraPos);
-    float nDotL = saturate(dot(n, sunDir));
-    float wrapNdotL = saturate(dot(n, sunDir) * 0.45f + 0.55f);
-    float3 directSun = sunColor * sunEnergy * albedo * (nDotL * 0.65f + wrapNdotL * 0.35f) * shadow;
+    float3 viewDir = normalize(input.WorldPos - cam.CameraPos); // away from camera (for backlit SSS)
+    float3 v = -viewDir;                                        // toward camera (for Charlie BSDF)
+    float nDotV = max(dot(n, v), 1e-4f);
+    float3 f0 = float3(0.04f, 0.04f, 0.04f);
+    BrdfClothParams cloth;
+    cloth.SheenColor = float3(0.50f, 0.48f, 0.46f);
+    cloth.SheenRoughness = 0.45f;
+    cloth.WrapSubsurface = 0.35f;
+
+    float3 sunRadiance = sunColor * sunEnergy;
+    float3 directSun = Brdf_EvalDirectCloth(n, v, sunDir, sunRadiance, albedo, 0.0f, roughness, f0, cloth) * shadow;
 
     float backDot = pow(saturate(dot(viewDir, sunDir)), 2.5f);
-    float3 sss = backlight * sunColor * sunEnergy * (backDot * 0.65f + 0.10f) * shadow;
+    float3 sss = backlight * sunRadiance * (backDot * 0.65f + 0.10f) * shadow;
 
-    float3 skyIbl = float3(0.10f, 0.13f, 0.18f) * iblIntensity;
+    float3 skyIbl = float3(0.10f, 0.13f, 0.18f);
     if (fl.IrradianceSrv != INVALID_BINDLESS)
     {
         TextureCube<float4> irrTex = ResourceDescriptorHeap[fl.IrradianceSrv];
-        skyIbl = irrTex.SampleLevel(clampSamp, n, 0.0f).rgb * iblIntensity;
+        skyIbl = irrTex.SampleLevel(clampSamp, n, 0.0f).rgb;
     }
 
-    float3 radiance = directSun + sss + albedo * skyIbl;
+    float3 prefilteredSheen = skyIbl;
+    if (fl.PmremSrv != INVALID_BINDLESS)
+    {
+        TextureCube<float4> pmremTex = ResourceDescriptorHeap[fl.PmremSrv];
+        float3 r = reflect(-v, n);
+        float maxMip = max(float(fl.PmremMipCount) - 1.0f, 0.0f);
+        prefilteredSheen = pmremTex.SampleLevel(clampSamp, r, cloth.SheenRoughness * maxMip).rgb;
+    }
+
+    float3 clothIbl = Brdf_EvalIblCloth(
+        skyIbl, skyIbl, prefilteredSheen, float2(1.0f, 0.0f),
+        albedo, 0.0f, roughness, f0, nDotV, 1.0f, 1.0f, cloth) * (fl.IblTint * iblIntensity);
+
+    float3 radiance = directSun + sss + clothIbl;
 
     float2 currNdc = input.CurrClip.xy / max(1e-5f, input.CurrClip.w);
     float2 prevNdc = input.PrevClip.xy / max(1e-5f, input.PrevClip.w);

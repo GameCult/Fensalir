@@ -56,11 +56,13 @@ float3 ReconstructViewNormal(Texture2D<float> depthTex, int2 px, float3 centerPo
     float3 dy = (abs(pD.z - centerPos.z) < abs(centerPos.z - pU.z)) ? (pD - centerPos) : (centerPos - pU);
 
     // In screen coords, +x is right and +y is down; cross(dy, dx) faces camera (+Z in RH view space).
+    // At close range (e.g. 2-3 m at 720p+), |dx| and |dy| are ~0.002 m so |cross(dy, dx)|^2 ~ 1e-11.
+    // Keep the degeneracy guard far below close-range pixel differentials to avoid snapping normals to (0,0,1).
     float3 n = cross(dy, dx);
     float len2 = dot(n, n);
-    if (len2 < 1e-10f)
+    if (len2 < 1e-20f)
     {
-        return float3(0.0f, 0.0f, 1.0f);
+        return normalize(-centerPos);
     }
     return n * rsqrt(len2);
 }

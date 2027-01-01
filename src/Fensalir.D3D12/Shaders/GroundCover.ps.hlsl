@@ -3,6 +3,8 @@
 // backlit chlorophyll SSS, 4-split PSSM shadows, and wind-swaying motion vectors in SV_Target1.
 // Inline fog duplication is omitted (unified VolumetricPass + AtmospherePass owns all fog).
 
+#include "BrdfCommon.hlsl"
+
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
@@ -360,6 +362,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
     float lambert = max(dot(n, sunDir), 0.0f);
     float diffTerm = isRock ? (lambert * 0.65f + 0.35f * wrapNdotL) : wrapNdotL;
     float3 directSun = sunColor * sunEnergy * (diffTerm * max(0.18f, terrainSunTerm) * shadow);
+    directSun += Brdf_EvalFrostGlint(input.WorldPos, n, -viewDir, sunDir, sunColor * sunEnergy, isRock ? 0.88f : 0.68f, 1.0f, 1.0f) * shadow;
 
     // Backlit chlorophyll subsurface translucency (ZERO on scree rocks)
     float3 subsurface = float3(0.0f, 0.0f, 0.0f);

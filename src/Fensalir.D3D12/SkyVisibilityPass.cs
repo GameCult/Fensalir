@@ -361,7 +361,8 @@ public sealed class SkyVisibilityPass : IDisposable
         DecodedGltfAsset asset,
         uint resolution,
         out Vector2 worldMinXZ,
-        out Vector2 worldSizeXZ)
+        out Vector2 worldSizeXZ,
+        Func<uint, bool>? excludeMaterial = null)
     {
         ArgumentNullException.ThrowIfNull(asset);
         if (resolution < 8 || !BitOperations.IsPow2(resolution))
@@ -372,6 +373,11 @@ public sealed class SkyVisibilityPass : IDisposable
         var worldVerts = new List<Vector3>();
         foreach (var sub in asset.SubMeshes)
         {
+            if (excludeMaterial is not null && excludeMaterial(sub.MaterialIndex))
+            {
+                continue;
+            }
+
             var xf = sub.LocalTransform;
             var first = (int)sub.FirstIndex;
             var count = (int)sub.IndexCount;
@@ -492,16 +498,27 @@ public sealed class SkyVisibilityPass : IDisposable
             var area = (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
             if (MathF.Abs(area) < 1e-6f)
             {
-                // Thin/vertical wall triangle: stamp its bounding line cells so walls still occlude horizons.
-                for (var z = tMinZ; z <= tMaxZ; z++)
+                // Thin/vertical wall triangle: rasterize its longest projected XZ edge (not the full AABB).
+                var dAB = (bx - ax) * (bx - ax) + (bz - az) * (bz - az);
+                var dBC = (cx - bx) * (cx - bx) + (cz - bz) * (cz - bz);
+                var dCA = (ax - cx) * (ax - cx) + (az - cz) * (az - cz);
+                float x0, z0, x1, z1;
+                if (dAB >= dBC && dAB >= dCA) { x0 = ax; z0 = az; x1 = bx; z1 = bz; }
+                else if (dBC >= dCA) { x0 = bx; z0 = bz; x1 = cx; z1 = cz; }
+                else { x0 = cx; z0 = cz; x1 = ax; z1 = az; }
+
+                var dx = x1 - x0;
+                var dz = z1 - z0;
+                var steps = Math.Max(1, (int)MathF.Ceiling(MathF.Max(MathF.Abs(dx), MathF.Abs(dz)) * 2.0f));
+                for (var s = 0; s <= steps; s++)
                 {
-                    var row = z * resI;
-                    for (var x = tMinX; x <= tMaxX; x++)
+                    var t = s / (float)steps;
+                    var gx = Math.Clamp((int)MathF.Floor(x0 + dx * t), 0, resI - 1);
+                    var gz = Math.Clamp((int)MathF.Floor(z0 + dz * t), 0, resI - 1);
+                    var cell = gz * resI + gx;
+                    if (triMaxY > grid[cell])
                     {
-                        if (triMaxY > grid[row + x])
-                        {
-                            grid[row + x] = triMaxY;
-                        }
+                        grid[cell] = triMaxY;
                     }
                 }
                 continue;

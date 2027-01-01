@@ -3,7 +3,8 @@
 // Root constants: 4 DWORDs { ParamsSrv, FrameCameraSrv, LightBufSrv, HdrUav }
 // Uses Bitterli 2022 defensive Pairwise MIS for exact unbiased reuse with zero 1/M darkening.
 
-static const float PI = 3.14159265359f;
+#include "BrdfCommon.hlsl"
+
 static const uint INVALID_BINDLESS = 0xFFFFFFFFu;
 static const uint INITIAL_CANDIDATES = 8u;
 static const uint SPATIAL_NEIGHBORS = 4u;
@@ -158,26 +159,6 @@ float Luminance(float3 rgb)
 // ============================================================================
 // Exact GGX + Lambert BRDF Evaluation & Target PDF
 // ============================================================================
-
-float DistributionGgx(float nDotH, float roughness)
-{
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
-    return a2 / max(PI * denom * denom, 1e-6f);
-}
-
-float GeometrySchlickGgx(float nDotV, float roughness)
-{
-    float r = roughness + 1.0f;
-    float k = (r * r) / 8.0f;
-    return nDotV / max(nDotV * (1.0f - k) + k, 1e-6f);
-}
-
-float3 FresnelSchlick(float cosTheta, float3 f0)
-{
-    return f0 + (1.0f - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
-}
 
 float3 EvalBrdfLight(
     float3 worldPos,

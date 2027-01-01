@@ -17,6 +17,13 @@ public struct PbrVertex
     public Vector2 Uv;
 }
 
+[Flags]
+public enum PbrMaterialFlags : uint
+{
+    None = 0u,
+    Cloth = 1u << 0,
+}
+
 [StructLayout(LayoutKind.Sequential)]
 public struct PbrMaterialGpu
 {
@@ -31,10 +38,26 @@ public struct PbrMaterialGpu
     public uint DoubleSided;
     public uint AlphaMode;
     public float AlphaCutoff;
-    public uint Pad0;
-    public uint Pad1;
-    public uint Pad2;
+    public uint MaterialFlags;
+    public uint SheenColorRoughnessPacked;
+    public float ClothWrapSubsurface;
+
+    public static uint PackClothSheen(Vector3 linearRgb, float roughness) =>
+        (uint)Math.Clamp((int)MathF.Round(linearRgb.X * 255f), 0, 255)
+        | ((uint)Math.Clamp((int)MathF.Round(linearRgb.Y * 255f), 0, 255) << 8)
+        | ((uint)Math.Clamp((int)MathF.Round(linearRgb.Z * 255f), 0, 255) << 16)
+        | ((uint)Math.Clamp((int)MathF.Round(Math.Clamp(roughness, 0.07f, 1f) * 255f), 0, 255) << 24);
 }
+
+public readonly record struct GltfMaterialInfo(
+    uint MaterialIndex,
+    string Name,
+    uint AlphaMode,
+    bool DoubleSided,
+    float RoughnessMean,
+    float MetallicHighFraction);
+
+public delegate void GltfMaterialConfigurator(in GltfMaterialInfo info, ref PbrMaterialGpu gpu);
 
 [StructLayout(LayoutKind.Sequential)]
 public struct PbrInstanceGpu
@@ -199,7 +222,9 @@ public sealed unsafe class GltfMeshLoader
     /// CPU-only glTF 2.0 decode + RGBA8 mip-pyramid generation.
     /// Zero D3D12 calls; safe to invoke on a background worker thread.
     /// </summary>
-    public static DecodedGltfAsset DecodeFromFile(string glbPath)
+    public static DecodedGltfAsset DecodeFromFile(
+        string glbPath,
+        GltfMaterialConfigurator? configureMaterial = null)
     {
         if (!File.Exists(glbPath))
         {
@@ -329,9 +354,41 @@ public sealed unsafe class GltfMeshLoader
                         gpu.EmissiveSrv = GetOrDecodeImage(emissiveChannel.Value.Texture.PrimaryImage, isSrgb: true, isNormalMap: false);
                     }
                 }
+
+                // Parse glTF KHR_materials_sheen extension if present.
+                var sheenColorChannel = mat.FindChannel("SheenColor");
+                var sheenRoughChannel = mat.FindChannel("SheenRoughness");
+                if (sheenColorChannel is not null || sheenRoughChannel is not null)
+                {
+                    var sc = sheenColorChannel?.Color ?? Vector4.Zero;
+                    var sr = sheenRoughChannel?.GetFactor("RoughnessFactor") ?? 0.5f;
+                    if (sc.X > 0f || sc.Y > 0f || sc.Z > 0f)
+                    {
+                        gpu.MaterialFlags |= (uint)PbrMaterialFlags.Cloth;
+                        gpu.SheenColorRoughnessPacked = PbrMaterialGpu.PackClothSheen(new Vector3(sc.X, sc.Y, sc.Z), sr);
+                        gpu.ClothWrapSubsurface = 0.0f;
+                    }
+                }
             }
 
             var index = (uint)materialGpus.Count;
+            if (configureMaterial is not null)
+            {
+                ComputeMaterialStats(
+                    gpu,
+                    textures,
+                    out var roughMean,
+                    out var metallicHighFrac);
+                var info = new GltfMaterialInfo(
+                    index,
+                    mat?.Name ?? string.Empty,
+                    gpu.AlphaMode,
+                    gpu.DoubleSided != 0u,
+                    roughMean,
+                    metallicHighFrac);
+                configureMaterial(in info, ref gpu);
+            }
+
             materialGpus.Add(gpu);
             materialFlagsMap[index] = (gpu.DoubleSided != 0u, gpu.AlphaMode);
             if (mat is not null)
@@ -782,6 +839,53 @@ public sealed unsafe class GltfMeshLoader
         }
 
         return chain;
+    }
+
+    private static void ComputeMaterialStats(
+        in PbrMaterialGpu gpu,
+        IReadOnlyList<DecodedGltfTexture> textures,
+        out float roughnessMean,
+        out float metallicHighFraction)
+    {
+        var rf = gpu.RoughnessFactor;
+        var mf = gpu.EmissiveFactorAndMetallic.W;
+        if (gpu.MetallicRoughnessSrv == InvalidBindless || gpu.MetallicRoughnessSrv >= (uint)textures.Count)
+        {
+            roughnessMean = rf;
+            metallicHighFraction = mf > 0.5f ? 1.0f : 0.0f;
+            return;
+        }
+
+        var mr = textures[(int)gpu.MetallicRoughnessSrv];
+        var mip = mr.Mips[0];
+        var w = mip.Width;
+        var h = mip.Height;
+        var data = mip.Data;
+        var stepX = Math.Max(1, w / 64);
+        var stepY = Math.Max(1, h / 64);
+
+        double roughSum = 0.0;
+        var metHigh = 0;
+        var count = 0;
+        for (var y = 0; y < h; y += stepY)
+        {
+            var rowOff = y * w * 4;
+            for (var x = 0; x < w; x += stepX)
+            {
+                var off = rowOff + x * 4;
+                var r = (data[off + 1] / 255.0f) * rf;
+                var m = (data[off + 2] / 255.0f) * mf;
+                roughSum += r;
+                if (m > 0.5f)
+                {
+                    metHigh++;
+                }
+                count++;
+            }
+        }
+
+        roughnessMean = count > 0 ? (float)(roughSum / count) : rf;
+        metallicHighFraction = count > 0 ? (float)metHigh / count : (mf > 0.5f ? 1.0f : 0.0f);
     }
 
     private static readonly float[] SrgbToLinearLut = BuildSrgbToLinearLut();

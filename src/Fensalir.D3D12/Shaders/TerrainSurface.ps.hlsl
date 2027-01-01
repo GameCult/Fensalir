@@ -3,7 +3,8 @@
 // slope-based rock/turf/sand/snow splat & biplanar side walls, 4-split PSSM + IBL +
 // GTAO + ContactShadow, outputting to Fensalir v2 4-RT G-Buffer MRT.
 
-static const float PI = 3.14159265359f;
+#include "BrdfCommon.hlsl"
+
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
@@ -200,27 +201,6 @@ float SamplePssmShadow(ShadowDataGpu sd, float3 worldPos, float3 worldNormal, fl
     return lit / float(PCF_TAPS);
 }
 
-float DistributionGgx(float nDotH, float roughness)
-{
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
-    return a2 / max(PI * denom * denom, 1e-6f);
-}
-
-float GeometrySchlickGgx(float nDotV, float roughness)
-{
-    float r = roughness + 1.0f;
-    float k = (r * r) / 8.0f;
-    return nDotV / max(nDotV * (1.0f - k) + k, 1e-6f);
-}
-
-float3 FresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
-{
-    float invR = 1.0f - roughness;
-    return f0 + (max(float3(invR, invR, invR), f0) - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
-}
-
 PsOut main(PsIn input)
 {
     StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
@@ -403,6 +383,7 @@ PsOut main(PsIn input)
             float3 spec = (d * g * f) / max(4.0f * nDotV * nDotL, 1e-4f);
             float3 kD = (1.0f - f) * (1.0f - metal);
             direct = (kD * alb / PI + spec) * lightCol * nDotL * shadow * contactShadow;
+            direct += Brdf_EvalFrostGlint(wp, worldNormal, viewDir, lightDir, lightCol, rough, 1.0f, 1.0f) * shadow * contactShadow;
         }
         iblIntensity = sd.IblIntensity;
     }

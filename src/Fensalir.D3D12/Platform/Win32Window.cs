@@ -1,5 +1,6 @@
-using System.Runtime.InteropServices;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
 using Fensalir.Contracts.Input;
 
 namespace Fensalir.D3D12.Platform;
@@ -14,11 +15,17 @@ public sealed class Win32Window : IDisposable
     private const uint WM_KILLFOCUS = 0x0008;
     private const uint WM_CLOSE = 0x0010;
     private const uint WM_ACTIVATEAPP = 0x001C;
+    private const uint WM_SETCURSOR = 0x0020;
     private const uint WM_INPUT = 0x00FF;
     private const uint WM_KEYDOWN = 0x0100;
     private const uint WM_KEYUP = 0x0101;
     private const uint WM_CHAR = 0x0102;
+    private const uint WM_SYSKEYDOWN = 0x0104;
+    private const uint WM_SYSKEYUP = 0x0105;
     private const uint WM_SYSCHAR = 0x0106;
+    private const uint WM_IME_STARTCOMPOSITION = 0x010D;
+    private const uint WM_IME_ENDCOMPOSITION = 0x010E;
+    private const uint WM_IME_COMPOSITION = 0x010F;
     private const uint WM_MOUSEMOVE = 0x0200;
     private const uint WM_LBUTTONDOWN = 0x0201;
     private const uint WM_LBUTTONUP = 0x0202;
@@ -27,8 +34,21 @@ public sealed class Win32Window : IDisposable
     private const uint WM_MBUTTONDOWN = 0x0207;
     private const uint WM_MBUTTONUP = 0x0208;
     private const uint WM_MOUSEWHEEL = 0x020A;
+    private const uint WM_XBUTTONDOWN = 0x020B;
+    private const uint WM_XBUTTONUP = 0x020C;
+    private const uint WM_MOUSEHWHEEL = 0x020E;
+    private const uint WM_CAPTURECHANGED = 0x0215;
     private const uint WM_ENTERSIZEMOVE = 0x0231;
     private const uint WM_EXITSIZEMOVE = 0x0232;
+    private const uint WM_MOUSELEAVE = 0x02A3;
+    private const int HTCLIENT = 1;
+    private const uint TME_LEAVE = 0x00000002;
+    private const uint GCS_COMPSTR = 0x0008;
+    private const uint GCS_CURSORPOS = 0x0080;
+    private const uint GCS_RESULTSTR = 0x0800;
+    private const uint CFS_EXCLUDE = 0x0080;
+    private const uint CF_UNICODETEXT = 13;
+    private const uint GMEM_MOVEABLE = 0x0002;
     private const int WA_INACTIVE = 0;
     private const int SIZE_MINIMIZED = 1;
     private const uint RID_INPUT = 0x10000003;
@@ -61,6 +81,15 @@ public sealed class Win32Window : IDisposable
     private const int ICON_SIZE_LARGE = 32;
     private const int ICON_SIZE_SMALL = 16;
     private const int IDC_ARROW = 32512;
+    private const int IDC_IBEAM = 32513;
+    private const int IDC_CROSS = 32515;
+    private const int IDC_SIZENWSE = 32642;
+    private const int IDC_SIZENESW = 32643;
+    private const int IDC_SIZEWE = 32644;
+    private const int IDC_SIZENS = 32645;
+    private const int IDC_SIZEALL = 32646;
+    private const int IDC_NO = 32648;
+    private const int IDC_HAND = 32649;
     private const int TRANSPARENT = 1;
     private const int FW_THIN = 100;
     private const int FW_REGULAR = 400;
@@ -75,37 +104,14 @@ public sealed class Win32Window : IDisposable
     private const uint DT_VCENTER = 0x00000004;
     private const uint DT_SINGLELINE = 0x00000020;
     private const int LOGPIXELSY = 90;
-    private const int VK_W = 0x57;
-    private const int VK_A = 0x41;
-    private const int VK_S = 0x53;
-    private const int VK_D = 0x44;
-    private const int VK_0 = 0x30;
-    private const int VK_1 = 0x31;
-    private const int VK_2 = 0x32;
-    private const int VK_3 = 0x33;
-    private const int VK_4 = 0x34;
-    private const int VK_5 = 0x35;
-    private const int VK_6 = 0x36;
-    private const int VK_7 = 0x37;
-    private const int VK_8 = 0x38;
-    private const int VK_9 = 0x39;
-    private const int VK_F1 = 0x70;
-    private const int VK_F2 = 0x71;
-    private const int VK_BACK = 0x08;
-    private const int VK_DELETE = 0x2E;
     private const int VK_RETURN = 0x0D;
-    private const int VK_LEFT = 0x25;
-    private const int VK_RIGHT = 0x27;
-    private const int VK_HOME = 0x24;
-    private const int VK_END = 0x23;
-    private const int VK_SHIFT = 0x10;
-    private const int VK_ESCAPE = 0x1B;
-    private const int VK_SPACE = 0x20;
     private const int WHEEL_DELTA = 120;
 
     private readonly WndProc windowProcedure;
     private readonly string className;
     private readonly InputState input;
+    private readonly XInputGamepadPoller gamepadPoller = new();
+    private readonly IntPtr[] cursorHandles = new IntPtr[12];
     private readonly IntPtr largeIcon;
     private readonly IntPtr smallIcon;
     private readonly IntPtr splashBitmap;
@@ -121,6 +127,14 @@ public sealed class Win32Window : IDisposable
     private bool isInSizeMove;
     private bool rawMouseRegistered;
     private bool cursorHidden;
+    private bool trackingMouseLeave;
+    private int captureCount;
+    private char? pendingHighSurrogate;
+    private CursorShape cursorShape = CursorShape.Default;
+    private float imeCaretX;
+    private float imeCaretY;
+    private float imeCaretW;
+    private float imeCaretH;
     private RECT lastClipRect;
     private bool hasClipRect;
     private bool disposed;
@@ -175,6 +189,129 @@ public sealed class Win32Window : IDisposable
     {
         pointerLockRequested = requested;
         SyncPointerLockState();
+    }
+
+    public void SetCursorShape(CursorShape shape)
+    {
+        cursorShape = shape;
+        if (!disposed && Handle != IntPtr.Zero && !isPointerLocked && input.CursorInside)
+        {
+            SetCursor(ResolveCursorHandle(shape));
+        }
+    }
+
+    public void SetImeCaretRect(float x, float y, float w, float h)
+    {
+        imeCaretX = x;
+        imeCaretY = y;
+        imeCaretW = w;
+        imeCaretH = h;
+        if (!disposed && Handle != IntPtr.Zero)
+        {
+            ApplyImeCaretRect();
+        }
+    }
+
+    public string? GetClipboardText()
+    {
+        if (disposed || Handle == IntPtr.Zero || !IsClipboardFormatAvailable(CF_UNICODETEXT))
+        {
+            return null;
+        }
+
+        if (!OpenClipboard(Handle))
+        {
+            return null;
+        }
+
+        try
+        {
+            var handle = GetClipboardData(CF_UNICODETEXT);
+            if (handle == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var locked = GlobalLock(handle);
+            if (locked == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                return Marshal.PtrToStringUni(locked);
+            }
+            finally
+            {
+                GlobalUnlock(handle);
+            }
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
+    public unsafe bool SetClipboardText(string text)
+    {
+        if (text is null || disposed || Handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (!OpenClipboard(Handle))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!EmptyClipboard())
+            {
+                return false;
+            }
+
+            var byteCount = checked((nuint)((text.Length + 1) * sizeof(char)));
+            var hGlobal = GlobalAlloc(GMEM_MOVEABLE, byteCount);
+            if (hGlobal == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            var locked = GlobalLock(hGlobal);
+            if (locked == IntPtr.Zero)
+            {
+                GlobalFree(hGlobal);
+                return false;
+            }
+
+            try
+            {
+                fixed (char* src = text)
+                {
+                    Buffer.MemoryCopy(src, (void*)locked, byteCount, (nuint)(text.Length * sizeof(char)));
+                }
+
+                ((char*)locked)[text.Length] = '\0';
+            }
+            finally
+            {
+                GlobalUnlock(hGlobal);
+            }
+
+            if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
+            {
+                GlobalFree(hGlobal);
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            CloseClipboard();
+        }
     }
 
     internal readonly record struct PolledWindowFocusUpdate(
@@ -289,43 +426,107 @@ public sealed class Win32Window : IDisposable
                         createdWindow?.HandleRawInput(lParam);
                         break;
                     case WM_MOUSEMOVE:
-                        input.SetMousePosition(new Vector2(GetSignedLowWord(lParam), GetSignedHighWord(lParam)));
+                        if (createdWindow != null)
+                        {
+                            createdWindow.HandleMouseMove(lParam);
+                        }
+                        else
+                        {
+                            input.SetMousePosition(new Vector2(GetSignedLowWord(lParam), GetSignedHighWord(lParam)));
+                        }
+                        return IntPtr.Zero;
+                    case WM_MOUSELEAVE:
+                        createdWindow?.HandleMouseLeave();
                         return IntPtr.Zero;
                     case WM_MOUSEWHEEL:
-                        input.AddWheelDelta(GetSignedHighWord(wParam) / (float)WHEEL_DELTA);
+                        input.AddWheelDelta(
+                            new Vector2(0.0f, GetSignedHighWord(wParam) / (float)WHEEL_DELTA),
+                            isLines: true);
+                        return IntPtr.Zero;
+                    case WM_MOUSEHWHEEL:
+                        input.AddWheelDelta(
+                            new Vector2(GetSignedHighWord(wParam) / (float)WHEEL_DELTA, 0.0f),
+                            isLines: true);
                         return IntPtr.Zero;
                     case WM_LBUTTONDOWN:
-                        input.SetMouseButton(MouseButton.Left, true);
-                        SetCapture(handle);
+                        createdWindow?.HandleMouseButton(MouseButton.Left, true);
                         return IntPtr.Zero;
                     case WM_LBUTTONUP:
-                        input.SetMouseButton(MouseButton.Left, false);
-                        ReleaseCapture();
+                        createdWindow?.HandleMouseButton(MouseButton.Left, false);
                         return IntPtr.Zero;
                     case WM_MBUTTONDOWN:
-                        input.SetMouseButton(MouseButton.Middle, true);
-                        SetCapture(handle);
+                        createdWindow?.HandleMouseButton(MouseButton.Middle, true);
                         return IntPtr.Zero;
                     case WM_MBUTTONUP:
-                        input.SetMouseButton(MouseButton.Middle, false);
-                        ReleaseCapture();
+                        createdWindow?.HandleMouseButton(MouseButton.Middle, false);
                         return IntPtr.Zero;
                     case WM_RBUTTONDOWN:
-                        input.SetMouseButton(MouseButton.Right, true);
-                        SetCapture(handle);
+                        createdWindow?.HandleMouseButton(MouseButton.Right, true);
                         return IntPtr.Zero;
                     case WM_RBUTTONUP:
-                        input.SetMouseButton(MouseButton.Right, false);
-                        ReleaseCapture();
+                        createdWindow?.HandleMouseButton(MouseButton.Right, false);
                         return IntPtr.Zero;
+                    case WM_XBUTTONDOWN:
+                        if (Win32InputMap.ExtractXButton(wParam) is MouseButton xDownButton)
+                        {
+                            createdWindow?.HandleMouseButton(xDownButton, true);
+                        }
+                        return new IntPtr(1);
+                    case WM_XBUTTONUP:
+                        if (Win32InputMap.ExtractXButton(wParam) is MouseButton xUpButton)
+                        {
+                            createdWindow?.HandleMouseButton(xUpButton, false);
+                        }
+                        return new IntPtr(1);
+                    case WM_CAPTURECHANGED:
+                        createdWindow?.OnCaptureChanged();
+                        break;
+                    case WM_SETCURSOR:
+                        if (createdWindow != null && createdWindow.HandleSetCursor(lParam))
+                        {
+                            return new IntPtr(1);
+                        }
+                        break;
                     case WM_KEYDOWN:
-                        SetKey(input, wParam, true);
+                        if (Win32InputMap.TryMapVirtualKey(wParam.ToInt32(), lParam.ToInt64(), out var keyDown))
+                        {
+                            var isRepeat = (lParam.ToInt64() & (1L << 30)) != 0;
+                            input.SetKey(keyDown, true, isRepeat);
+                        }
                         return IntPtr.Zero;
                     case WM_KEYUP:
-                        SetKey(input, wParam, false);
+                        if (Win32InputMap.TryMapVirtualKey(wParam.ToInt32(), lParam.ToInt64(), out var keyUp))
+                        {
+                            input.SetKey(keyUp, false);
+                        }
                         return IntPtr.Zero;
+                    case WM_SYSKEYDOWN:
+                        if (Win32InputMap.TryMapVirtualKey(wParam.ToInt32(), lParam.ToInt64(), out var sysKeyDown))
+                        {
+                            var isRepeat = (lParam.ToInt64() & (1L << 30)) != 0;
+                            input.SetKey(sysKeyDown, true, isRepeat);
+                        }
+                        break;
+                    case WM_SYSKEYUP:
+                        if (Win32InputMap.TryMapVirtualKey(wParam.ToInt32(), lParam.ToInt64(), out var sysKeyUp))
+                        {
+                            input.SetKey(sysKeyUp, false);
+                        }
+                        break;
                     case WM_CHAR:
-                        AddTextInput(input, (UIntPtr)wParam);
+                        if (createdWindow != null)
+                        {
+                            createdWindow.HandleChar(wParam);
+                        }
+                        else
+                        {
+                            char? none = null;
+                            if (Win32InputMap.TryCombineSurrogate(ref none, unchecked((uint)wParam.ToInt64()), out var text)
+                                && Win32InputMap.IsAllowedText(text))
+                            {
+                                input.AddTextString(text);
+                            }
+                        }
                         return IntPtr.Zero;
                     case WM_SYSCHAR:
                         if (wParam.ToInt32() == VK_RETURN)
@@ -333,6 +534,15 @@ public sealed class Win32Window : IDisposable
                             return IntPtr.Zero;
                         }
                         break;
+                    case WM_IME_STARTCOMPOSITION:
+                        createdWindow?.HandleImeStartComposition();
+                        return IntPtr.Zero;
+                    case WM_IME_COMPOSITION:
+                        createdWindow?.HandleImeComposition(lParam);
+                        return IntPtr.Zero;
+                    case WM_IME_ENDCOMPOSITION:
+                        createdWindow?.HandleImeEndComposition();
+                        return IntPtr.Zero;
                 }
 
                 return DefWindowProc(handle, message, wParam, lParam);
@@ -606,6 +816,8 @@ public sealed class Win32Window : IDisposable
             DispatchMessage(ref message);
         }
 
+        gamepadPoller.Poll(input);
+
         if (GetClientRect(Handle, out var rect))
         {
             ClientWidth = Math.Max(1, rect.right - rect.left);
@@ -628,6 +840,12 @@ public sealed class Win32Window : IDisposable
             isMinimized = focusUpdate.IsMinimized;
             if (focusUpdate.ShouldSyncInputFocus)
             {
+                if (!focusUpdate.IsFocused)
+                {
+                    pendingHighSurrogate = null;
+                    ResetMouseCapture();
+                }
+
                 input.SetFocused(focusUpdate.IsFocused);
             }
 
@@ -656,7 +874,9 @@ public sealed class Win32Window : IDisposable
         }
 
         disposed = true;
+        ResetMouseCapture();
         ReleasePointerLock();
+        gamepadPoller.Dispose();
 
         if (Handle != IntPtr.Zero)
         {
@@ -1110,6 +1330,62 @@ public sealed class Win32Window : IDisposable
     private static extern bool ReleaseCapture();
 
     [DllImport("user32.dll")]
+    private static extern IntPtr SetCursor(IntPtr hCursor);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("imm32.dll")]
+    private static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+    [DllImport("imm32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
+
+    [DllImport("imm32.dll", EntryPoint = "ImmGetCompositionStringW", CharSet = CharSet.Unicode)]
+    private static extern int ImmGetCompositionStringW(IntPtr hIMC, uint dwIndex, byte[]? lpBuf, uint dwBufLen);
+
+    [DllImport("imm32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImmSetCompositionWindow(IntPtr hIMC, ref COMPOSITIONFORM lpCompForm);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
@@ -1166,6 +1442,12 @@ public sealed class Win32Window : IDisposable
     private void OnFocusChanged(bool focused)
     {
         isFocused = focused && !isMinimized;
+        if (!isFocused)
+        {
+            pendingHighSurrogate = null;
+            ResetMouseCapture();
+        }
+
         input.SetFocused(isFocused);
         SyncPointerLockState();
     }
@@ -1175,6 +1457,8 @@ public sealed class Win32Window : IDisposable
         if (activeState == WA_INACTIVE)
         {
             isFocused = false;
+            pendingHighSurrogate = null;
+            ResetMouseCapture();
             input.SetFocused(false);
         }
         else
@@ -1393,98 +1677,256 @@ public sealed class Win32Window : IDisposable
     private static bool RectsEqual(RECT a, RECT b) =>
         a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 
-    private static void SetKey(InputState input, IntPtr virtualKey, bool isDown)
+    private void HandleMouseMove(IntPtr lParam)
     {
-        switch (virtualKey.ToInt32())
+        if (!trackingMouseLeave && Handle != IntPtr.Zero)
         {
-            case VK_W:
-                input.SetKey(KeyCode.W, isDown);
-                break;
-            case VK_A:
-                input.SetKey(KeyCode.A, isDown);
-                break;
-            case VK_S:
-                input.SetKey(KeyCode.S, isDown);
-                break;
-            case VK_D:
-                input.SetKey(KeyCode.D, isDown);
-                break;
-            case VK_0:
-                input.SetKey(KeyCode.Digit0, isDown);
-                break;
-            case VK_1:
-                input.SetKey(KeyCode.Digit1, isDown);
-                break;
-            case VK_2:
-                input.SetKey(KeyCode.Digit2, isDown);
-                break;
-            case VK_3:
-                input.SetKey(KeyCode.Digit3, isDown);
-                break;
-            case VK_4:
-                input.SetKey(KeyCode.Digit4, isDown);
-                break;
-            case VK_5:
-                input.SetKey(KeyCode.Digit5, isDown);
-                break;
-            case VK_6:
-                input.SetKey(KeyCode.Digit6, isDown);
-                break;
-            case VK_7:
-                input.SetKey(KeyCode.Digit7, isDown);
-                break;
-            case VK_8:
-                input.SetKey(KeyCode.Digit8, isDown);
-                break;
-            case VK_9:
-                input.SetKey(KeyCode.Digit9, isDown);
-                break;
-            case VK_F1:
-                input.SetKey(KeyCode.RenderDebugCycle, isDown);
-                break;
-            case VK_F2:
-                input.SetKey(KeyCode.DebugUiToggle, isDown);
-                break;
-            case VK_BACK:
-                input.SetKey(KeyCode.Backspace, isDown);
-                break;
-            case VK_DELETE:
-                input.SetKey(KeyCode.Delete, isDown);
-                break;
-            case VK_RETURN:
-                input.SetKey(KeyCode.Enter, isDown);
-                break;
-            case VK_LEFT:
-                input.SetKey(KeyCode.LeftArrow, isDown);
-                break;
-            case VK_RIGHT:
-                input.SetKey(KeyCode.RightArrow, isDown);
-                break;
-            case VK_HOME:
-                input.SetKey(KeyCode.Home, isDown);
-                break;
-            case VK_END:
-                input.SetKey(KeyCode.End, isDown);
-                break;
-            case VK_SHIFT:
-                input.SetKey(KeyCode.Shift, isDown);
-                break;
-            case VK_ESCAPE:
-                input.SetKey(KeyCode.Escape, isDown);
-                break;
-            case VK_SPACE:
-                input.SetKey(KeyCode.Space, isDown);
-                break;
+            var tme = new TRACKMOUSEEVENT
+            {
+                cbSize = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(),
+                dwFlags = TME_LEAVE,
+                hwndTrack = Handle,
+                dwHoverTime = 0,
+            };
+            if (TrackMouseEvent(ref tme))
+            {
+                trackingMouseLeave = true;
+            }
+        }
+
+        input.SetCursorInside(true);
+        input.SetMousePosition(new Vector2(GetSignedLowWord(lParam), GetSignedHighWord(lParam)));
+    }
+
+    private void HandleMouseLeave()
+    {
+        trackingMouseLeave = false;
+        input.SetCursorInside(false);
+    }
+
+    private void HandleMouseButton(MouseButton button, bool isDown)
+    {
+        if (isDown)
+        {
+            if (!input.IsMouseDown(button))
+            {
+                AcquireMouseCapture();
+            }
+
+            input.SetMouseButton(button, true);
+        }
+        else
+        {
+            if (input.IsMouseDown(button))
+            {
+                ReleaseMouseCapture();
+            }
+
+            input.SetMouseButton(button, false);
         }
     }
 
-    private static void AddTextInput(InputState input, UIntPtr wParam)
+    private void AcquireMouseCapture()
     {
-        var value = (char)wParam.ToUInt32();
-        if (!char.IsControl(value) || value is '\r' or '\n' or '\b')
+        if (captureCount == 0 && Handle != IntPtr.Zero)
         {
-            input.AddTextInput(value);
+            SetCapture(Handle);
         }
+
+        captureCount++;
+    }
+
+    private void ReleaseMouseCapture()
+    {
+        if (captureCount <= 0)
+        {
+            captureCount = 0;
+            return;
+        }
+
+        captureCount--;
+        if (captureCount == 0)
+        {
+            ReleaseCapture();
+        }
+    }
+
+    private void ResetMouseCapture()
+    {
+        if (captureCount > 0)
+        {
+            captureCount = 0;
+            ReleaseCapture();
+        }
+    }
+
+    private void OnCaptureChanged()
+    {
+        captureCount = 0;
+    }
+
+    private bool HandleSetCursor(IntPtr lParam)
+    {
+        var hitTest = unchecked((short)((long)lParam & 0xFFFF));
+        if (hitTest != HTCLIENT || isPointerLocked)
+        {
+            return false;
+        }
+
+        var cursor = ResolveCursorHandle(cursorShape);
+        if (cursor == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        SetCursor(cursor);
+        return true;
+    }
+
+    private IntPtr ResolveCursorHandle(CursorShape shape)
+    {
+        var index = (int)shape;
+        if ((uint)index >= (uint)cursorHandles.Length)
+        {
+            index = 0;
+        }
+
+        if (cursorHandles[index] == IntPtr.Zero)
+        {
+            var idc = (CursorShape)index switch
+            {
+                CursorShape.Pointer => IDC_HAND,
+                CursorShape.Text => IDC_IBEAM,
+                CursorShape.EwResize => IDC_SIZEWE,
+                CursorShape.NsResize => IDC_SIZENS,
+                CursorShape.Grab => IDC_HAND,
+                CursorShape.Grabbing => IDC_SIZEALL,
+                CursorShape.Move => IDC_SIZEALL,
+                CursorShape.NotAllowed => IDC_NO,
+                CursorShape.Crosshair => IDC_CROSS,
+                CursorShape.NeswResize => IDC_SIZENESW,
+                CursorShape.NwseResize => IDC_SIZENWSE,
+                _ => IDC_ARROW,
+            };
+            cursorHandles[index] = LoadCursor(IntPtr.Zero, idc);
+        }
+
+        return cursorHandles[index];
+    }
+
+    private void HandleChar(IntPtr wParam)
+    {
+        var utf16Unit = unchecked((uint)wParam.ToInt64());
+        if (Win32InputMap.TryCombineSurrogate(ref pendingHighSurrogate, utf16Unit, out var text)
+            && Win32InputMap.IsAllowedText(text))
+        {
+            input.AddTextString(text);
+        }
+    }
+
+    private void HandleImeStartComposition()
+    {
+        ApplyImeCaretRect();
+        input.SetImeComposition(string.Empty, 0, 0, active: true);
+    }
+
+    private void HandleImeComposition(IntPtr lParam)
+    {
+        var flags = lParam.ToInt64();
+        var himc = ImmGetContext(Handle);
+        if (himc == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            if ((flags & GCS_RESULTSTR) != 0)
+            {
+                var result = ReadImeCompositionString(himc, GCS_RESULTSTR);
+                if (!string.IsNullOrEmpty(result))
+                {
+                    input.AddTextString(result);
+                }
+
+                if ((flags & GCS_COMPSTR) == 0 && input.Ime.Active)
+                {
+                    input.SetImeComposition(string.Empty, null, null, active: false);
+                }
+            }
+
+            if ((flags & GCS_COMPSTR) != 0)
+            {
+                var comp = ReadImeCompositionString(himc, GCS_COMPSTR);
+                var rawCursor = ImmGetCompositionStringW(himc, GCS_CURSORPOS, null, 0);
+                int? cursorPos = rawCursor >= 0 ? Math.Clamp(rawCursor, 0, comp.Length) : null;
+                input.SetImeComposition(comp, cursorPos, cursorPos, active: true);
+            }
+        }
+        finally
+        {
+            ImmReleaseContext(Handle, himc);
+        }
+    }
+
+    private void HandleImeEndComposition()
+    {
+        if (input.Ime.Active)
+        {
+            input.SetImeComposition(string.Empty, null, null, active: false);
+        }
+    }
+
+    private void ApplyImeCaretRect()
+    {
+        var himc = ImmGetContext(Handle);
+        if (himc == IntPtr.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            var left = (int)MathF.Round(imeCaretX);
+            var top = (int)MathF.Round(imeCaretY);
+            var width = Math.Max(1, (int)MathF.Round(imeCaretW));
+            var height = Math.Max(1, (int)MathF.Round(imeCaretH));
+            var form = new COMPOSITIONFORM
+            {
+                dwStyle = CFS_EXCLUDE,
+                ptCurrentPos = new POINT { x = left, y = top + height },
+                rcArea = new RECT
+                {
+                    left = left,
+                    top = top,
+                    right = left + width,
+                    bottom = top + height,
+                },
+            };
+            ImmSetCompositionWindow(himc, ref form);
+        }
+        finally
+        {
+            ImmReleaseContext(Handle, himc);
+        }
+    }
+
+    private static string ReadImeCompositionString(IntPtr himc, uint index)
+    {
+        var byteLength = ImmGetCompositionStringW(himc, index, null, 0);
+        if (byteLength <= 0)
+        {
+            return string.Empty;
+        }
+
+        var buffer = new byte[byteLength];
+        var readBytes = ImmGetCompositionStringW(himc, index, buffer, (uint)byteLength);
+        if (readBytes <= 0)
+        {
+            return string.Empty;
+        }
+
+        return Encoding.Unicode.GetString(buffer, 0, readBytes);
     }
 
     private static short GetSignedLowWord(IntPtr value) => unchecked((short)((long)value & 0xFFFF));
@@ -1537,6 +1979,23 @@ public sealed class Win32Window : IDisposable
         public int top;
         public int right;
         public int bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TRACKMOUSEEVENT
+    {
+        public uint cbSize;
+        public uint dwFlags;
+        public IntPtr hwndTrack;
+        public uint dwHoverTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct COMPOSITIONFORM
+    {
+        public uint dwStyle;
+        public POINT ptCurrentPos;
+        public RECT rcArea;
     }
 
     [StructLayout(LayoutKind.Sequential)]

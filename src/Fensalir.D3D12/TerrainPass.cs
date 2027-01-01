@@ -26,6 +26,7 @@ public sealed unsafe class TerrainPass : IDisposable
     public const uint DefaultLeadrSize = 256;
     public const uint DefaultPatchQuads = 64;
     public const uint MaxBrushes = 256;
+    public const int DefaultMaxSurfaceSlicesPerFrame = 128;
 
     public const Format DeltaHeightFormat = Format.R16G16B16A16_Float;
     public const Format DeltaAlbedoFormat = Format.R8G8B8A8_UNorm;
@@ -71,8 +72,10 @@ public sealed unsafe class TerrainPass : IDisposable
     private readonly BindlessSrv[] leadrParamsSrvs;
     private readonly ID3D12Resource?[] surfaceParamsBuffers;
     private readonly BindlessSrv[] surfaceParamsSrvs;
+    private readonly int[] surfaceSliceCursors;
 
     private readonly int frameCount;
+    private readonly int maxSurfaceSlicesPerFrame;
     private bool disposed;
 
     public uint DeltaTexSize { get; }
@@ -87,6 +90,7 @@ public sealed unsafe class TerrainPass : IDisposable
     public BindlessSrv LeadrM1Srv => leadrM1Srv;
     public BindlessSrv LeadrM2Srv => leadrM2Srv;
     public uint PatchQuads => patchQuads;
+    public int MaxSurfaceSlicesPerFrame => maxSurfaceSlicesPerFrame;
 
     public TerrainPass(
         FensalirDevice fensalirDevice,
@@ -94,7 +98,8 @@ public sealed unsafe class TerrainPass : IDisposable
         uint deltaTexSize = DefaultDeltaTexSize,
         uint leadrSize = DefaultLeadrSize,
         uint patchQuads = DefaultPatchQuads,
-        int frameCount = FrameRing.DefaultFrameCount)
+        int frameCount = FrameRing.DefaultFrameCount,
+        int maxSurfaceSlicesPerFrame = DefaultMaxSurfaceSlicesPerFrame)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
@@ -102,12 +107,17 @@ public sealed unsafe class TerrainPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
         }
+        if (maxSurfaceSlicesPerFrame < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSurfaceSlicesPerFrame), maxSurfaceSlicesPerFrame, "maxSurfaceSlicesPerFrame must be >= 1.");
+        }
 
         DeltaTexSize = Math.Max(16u, deltaTexSize);
         LeadrSize = Math.Max(16u, leadrSize);
         LeadrMipCount = ComputeMipCount(LeadrSize);
         this.patchQuads = Math.Max(4u, patchQuads);
         this.frameCount = frameCount;
+        this.maxSurfaceSlicesPerFrame = maxSurfaceSlicesPerFrame;
 
         leadrM1MipUavs = new BindlessUav[LeadrMipCount];
         leadrM2MipUavs = new BindlessUav[LeadrMipCount];
@@ -121,7 +131,8 @@ public sealed unsafe class TerrainPass : IDisposable
         leadrParamsBuffers = new ID3D12Resource?[frameCount * LeadrMipCount];
         leadrParamsSrvs = new BindlessSrv[frameCount * LeadrMipCount];
         surfaceParamsBuffers = new ID3D12Resource?[frameCount];
-        surfaceParamsSrvs = new BindlessSrv[frameCount];
+        surfaceParamsSrvs = new BindlessSrv[frameCount * maxSurfaceSlicesPerFrame];
+        surfaceSliceCursors = new int[frameCount];
         Array.Fill(tileBakeParamsSrvs, BindlessSrv.Invalid);
         Array.Fill(brushSrvs, BindlessSrv.Invalid);
         Array.Fill(leadrParamsSrvs, BindlessSrv.Invalid);
@@ -314,14 +325,35 @@ public sealed unsafe class TerrainPass : IDisposable
             }
 
             // Per-frame upload parameter buffers
+            var surfaceStride = (ulong)Unsafe.SizeOf<TerrainSurfaceParamsGpu>();
             for (var i = 0; i < frameCount; i++)
             {
                 (tileBakeParamsBuffers[i], tileBakeParamsSrvs[i]) = CreateUploadStructBuffer<TerrainTileBakeParamsGpu>(
                     device, 1, $"Fensalir.TerrainTileBakeParams[{i}]");
                 (brushBuffers[i], brushSrvs[i]) = CreateUploadStructBuffer<TerrainBrushGpu>(
                     device, MaxBrushes, $"Fensalir.TerrainBrushes[{i}]");
-                (surfaceParamsBuffers[i], surfaceParamsSrvs[i]) = CreateUploadStructBuffer<TerrainSurfaceParamsGpu>(
-                    device, 1, $"Fensalir.TerrainSurfaceParams[{i}]");
+
+                var surfaceBuf = device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(surfaceStride * (ulong)maxSurfaceSlicesPerFrame),
+                    ResourceStates.GenericRead);
+                surfaceBuf.Name = $"Fensalir.TerrainSurfaceParams[{i}]";
+                surfaceParamsBuffers[i] = surfaceBuf;
+                for (var s = 0; s < maxSurfaceSlicesPerFrame; s++)
+                {
+                    surfaceParamsSrvs[i * maxSurfaceSlicesPerFrame + s] = bindless.AllocateSrv(surfaceBuf, new ShaderResourceViewDescription
+                    {
+                        Format = Format.Unknown,
+                        ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                        Shader4ComponentMapping = ShaderComponentMapping.Default,
+                        Buffer = new BufferShaderResourceView
+                        {
+                            FirstElement = (uint)s,
+                            NumElements = 1,
+                            StructureByteStride = (uint)surfaceStride,
+                        },
+                    });
+                }
 
                 for (uint mip = 0; mip < LeadrMipCount; mip++)
                 {
@@ -467,11 +499,46 @@ public sealed unsafe class TerrainPass : IDisposable
         leadrM2Tex.Transition(commandList, ResourceStates.AllShaderResource);
     }
 
+    /// <summary>
+    /// Resets the per-frame surface parameter slice cursor for <paramref name="frameSlotIndex"/>.
+    /// Call once per frame slot before recording batched depth prepass and surface tile draws.
+    /// </summary>
+    public void BeginFrame(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        surfaceSliceCursors[frameSlotIndex] = 0;
+    }
+
     public void RecordDepthPrepass(
         ID3D12GraphicsCommandList commandList,
         int frameSlotIndex,
         PbrMeshPass pbrPass,
         in TerrainSurfaceParamsGpu surfaceParams,
+        bool clearDepth = false,
+        int tileSlice = 0)
+    {
+        ArgumentNullException.ThrowIfNull(commandList);
+        ArgumentNullException.ThrowIfNull(pbrPass);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(tileSlice);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(tileSlice, maxSurfaceSlicesPerFrame);
+
+        WriteUploadAt(surfaceParamsBuffers[frameSlotIndex]!, tileSlice, surfaceParams);
+        EmitDepthPrepassDraws(commandList, frameSlotIndex, pbrPass, clearDepth, tileSlice, 1);
+    }
+
+    /// <summary>
+    /// Records a depth prepass for a batch of terrain tiles into contiguous surface parameter slices
+    /// starting at the frame's current slice cursor (does not reset the cursor).
+    /// When <paramref name="tiles"/> is empty, still clears depth if <paramref name="clearDepth"/> is true, then returns.
+    /// </summary>
+    public void RecordDepthPrepassTiles(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        ReadOnlySpan<TerrainSurfaceParamsGpu> tiles,
         bool clearDepth = false)
     {
         ArgumentNullException.ThrowIfNull(commandList);
@@ -479,26 +546,18 @@ public sealed unsafe class TerrainPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        WriteUpload(surfaceParamsBuffers[frameSlotIndex]!, surfaceParams);
-        EnsureShaderReadable(commandList);
-
-        pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthWrite);
-        commandList.OMSetRenderTargets([], pbrPass.DepthDsv);
-        if (clearDepth)
+        if (tiles.IsEmpty)
         {
-            commandList.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0);
+            if (clearDepth)
+            {
+                EmitDepthPrepassDraws(commandList, frameSlotIndex, pbrPass, clearDepth: true, startSlice: 0, sliceCount: 0);
+            }
+            return;
         }
-        commandList.RSSetViewport(new Viewport(0, 0, pbrPass.Width, pbrPass.Height, 0f, 1f));
-        commandList.RSSetScissorRect(new RectI(0, 0, (int)pbrPass.Width, (int)pbrPass.Height));
-        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
-        bindless.Bind(commandList);
-        commandList.SetGraphicsRootSignature(bindless.RootSignature);
-        commandList.SetPipelineState(depthPrepassPso!);
-
-        var rc = BuildSurfaceRootConstants(frameSlotIndex, pbrPass);
-        commandList.SetGraphicsRoot32BitConstants(0, 8, &rc, 0);
-        commandList.DrawInstanced(patchIndexCount, 1, 0, 0);
+        var baseSlice = ReserveSurfaceSlices(frameSlotIndex, tiles.Length);
+        WriteUploadSpanAt(surfaceParamsBuffers[frameSlotIndex]!, baseSlice, tiles);
+        EmitDepthPrepassDraws(commandList, frameSlotIndex, pbrPass, clearDepth, baseSlice, tiles.Length);
     }
 
     public void Record(
@@ -507,6 +566,31 @@ public sealed unsafe class TerrainPass : IDisposable
         PbrMeshPass pbrPass,
         in TerrainSurfaceParamsGpu surfaceParams,
         bool useDepthPrepassReadOnly = false,
+        bool clearRenderTargets = false,
+        int tileSlice = 0)
+    {
+        ArgumentNullException.ThrowIfNull(commandList);
+        ArgumentNullException.ThrowIfNull(pbrPass);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(tileSlice);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(tileSlice, maxSurfaceSlicesPerFrame);
+
+        WriteUploadAt(surfaceParamsBuffers[frameSlotIndex]!, tileSlice, surfaceParams);
+        EmitSurfaceDraws(commandList, frameSlotIndex, pbrPass, useDepthPrepassReadOnly, clearRenderTargets, tileSlice, 1);
+    }
+
+    /// <summary>
+    /// Records shaded terrain surface draws for a batch of tiles into contiguous surface parameter slices
+    /// starting at the frame's current slice cursor (does not reset the cursor, preserving slices used by earlier passes such as depth prepass).
+    /// When <paramref name="tiles"/> is empty, still clears targets if <paramref name="clearRenderTargets"/> is true, then returns.
+    /// </summary>
+    public void RecordTiles(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        ReadOnlySpan<TerrainSurfaceParamsGpu> tiles,
+        bool useDepthPrepassReadOnly = false,
         bool clearRenderTargets = false)
     {
         ArgumentNullException.ThrowIfNull(commandList);
@@ -514,9 +598,79 @@ public sealed unsafe class TerrainPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        WriteUpload(surfaceParamsBuffers[frameSlotIndex]!, surfaceParams);
-        EnsureShaderReadable(commandList);
+        if (tiles.IsEmpty)
+        {
+            if (clearRenderTargets)
+            {
+                EmitSurfaceDraws(commandList, frameSlotIndex, pbrPass, useDepthPrepassReadOnly, clearRenderTargets: true, startSlice: 0, sliceCount: 0);
+            }
+            return;
+        }
 
+        var baseSlice = ReserveSurfaceSlices(frameSlotIndex, tiles.Length);
+        WriteUploadSpanAt(surfaceParamsBuffers[frameSlotIndex]!, baseSlice, tiles);
+        EmitSurfaceDraws(commandList, frameSlotIndex, pbrPass, useDepthPrepassReadOnly, clearRenderTargets, baseSlice, tiles.Length);
+    }
+
+    private int ReserveSurfaceSlices(int frameSlotIndex, int count)
+    {
+        var baseSlice = surfaceSliceCursors[frameSlotIndex];
+        if (count > maxSurfaceSlicesPerFrame - baseSlice)
+        {
+            throw new InvalidOperationException(
+                $"TerrainPass surface parameter slice capacity exceeded on frame slot {frameSlotIndex}: " +
+                $"requested {count} slices at cursor {baseSlice}, maxSurfaceSlicesPerFrame={maxSurfaceSlicesPerFrame}. " +
+                $"Call BeginFrame(frameSlotIndex) once per frame slot or construct TerrainPass with a larger maxSurfaceSlicesPerFrame.");
+        }
+        surfaceSliceCursors[frameSlotIndex] = baseSlice + count;
+        return baseSlice;
+    }
+
+    private void EmitDepthPrepassDraws(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        bool clearDepth,
+        int startSlice,
+        int sliceCount)
+    {
+        pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthWrite);
+        commandList.OMSetRenderTargets([], pbrPass.DepthDsv);
+        if (clearDepth)
+        {
+            commandList.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0);
+        }
+        if (sliceCount <= 0)
+        {
+            return;
+        }
+
+        EnsureShaderReadable(commandList);
+        commandList.RSSetViewport(new Viewport(0, 0, pbrPass.Width, pbrPass.Height, 0f, 1f));
+        commandList.RSSetScissorRect(new RectI(0, 0, (int)pbrPass.Width, (int)pbrPass.Height));
+        commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+
+        bindless.Bind(commandList);
+        commandList.SetGraphicsRootSignature(bindless.RootSignature);
+        commandList.SetPipelineState(depthPrepassPso!);
+
+        for (var i = 0; i < sliceCount; i++)
+        {
+            var rc = BuildSurfaceRootConstants(frameSlotIndex, startSlice + i, pbrPass);
+            commandList.SetGraphicsRoot32BitConstants(0, 8, &rc, 0);
+            commandList.DrawInstanced(patchIndexCount, 1, 0, 0);
+        }
+    }
+
+    private void EmitSurfaceDraws(
+        ID3D12GraphicsCommandList commandList,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        bool useDepthPrepassReadOnly,
+        bool clearRenderTargets,
+        int startSlice,
+        int sliceCount)
+    {
         pbrPass.HdrColor.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.VelocityTarget.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.NormalRoughnessTarget.Transition(commandList, ResourceStates.RenderTarget);
@@ -544,7 +698,12 @@ public sealed unsafe class TerrainPass : IDisposable
                 commandList.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0);
             }
         }
+        if (sliceCount <= 0)
+        {
+            return;
+        }
 
+        EnsureShaderReadable(commandList);
         commandList.RSSetViewport(new Viewport(0, 0, pbrPass.Width, pbrPass.Height, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)pbrPass.Width, (int)pbrPass.Height));
         commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
@@ -553,9 +712,12 @@ public sealed unsafe class TerrainPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(useDepthPrepassReadOnly ? surfacePrepassShadedPso! : surfacePso!);
 
-        var rc = BuildSurfaceRootConstants(frameSlotIndex, pbrPass);
-        commandList.SetGraphicsRoot32BitConstants(0, 8, &rc, 0);
-        commandList.DrawInstanced(patchIndexCount, 1, 0, 0);
+        for (var i = 0; i < sliceCount; i++)
+        {
+            var rc = BuildSurfaceRootConstants(frameSlotIndex, startSlice + i, pbrPass);
+            commandList.SetGraphicsRoot32BitConstants(0, 8, &rc, 0);
+            commandList.DrawInstanced(patchIndexCount, 1, 0, 0);
+        }
     }
 
     private void EnsureShaderReadable(ID3D12GraphicsCommandList commandList)
@@ -566,11 +728,11 @@ public sealed unsafe class TerrainPass : IDisposable
         leadrM2Tex!.Transition(commandList, ResourceStates.AllShaderResource);
     }
 
-    private SurfaceRootConstants BuildSurfaceRootConstants(int frameSlotIndex, PbrMeshPass pbrPass) => new()
+    private SurfaceRootConstants BuildSurfaceRootConstants(int frameSlotIndex, int tileSlice, PbrMeshPass pbrPass) => new()
     {
         FrameCameraSrv = pbrPass.GetFrameCameraSrv(frameSlotIndex).Index,
         FrameLightingSrv = pbrPass.GetFrameLightingSrv(frameSlotIndex).Index,
-        TerrainParamsSrv = surfaceParamsSrvs[frameSlotIndex].Index,
+        TerrainParamsSrv = surfaceParamsSrvs[frameSlotIndex * maxSurfaceSlicesPerFrame + tileSlice].Index,
         VertexBufferSrv = patchVertexSrv.Index,
         IndexBufferSrv = patchIndexSrv.Index,
         AnisoWrapSampler = anisoWrapSampler.Index,
@@ -667,6 +829,32 @@ public sealed unsafe class TerrainPass : IDisposable
         return (buf, srv);
     }
 
+    private static void WriteUploadAt<T>(ID3D12Resource buffer, int sliceIndex, in T value) where T : unmanaged
+    {
+        var mapped = (byte*)buffer.Map<byte>(0);
+        try
+        {
+            ((T*)mapped)[sliceIndex] = value;
+        }
+        finally
+        {
+            buffer.Unmap(0, null);
+        }
+    }
+
+    private static void WriteUploadSpanAt<T>(ID3D12Resource buffer, int startSlice, ReadOnlySpan<T> values) where T : unmanaged
+    {
+        var mapped = (byte*)buffer.Map<byte>(0);
+        try
+        {
+            values.CopyTo(new Span<T>((T*)mapped + startSlice, values.Length));
+        }
+        finally
+        {
+            buffer.Unmap(0, null);
+        }
+    }
+
     private static void WriteUpload<T>(ID3D12Resource buffer, in T value) where T : unmanaged
     {
         var mapped = buffer.Map<T>(0, 1);
@@ -736,10 +924,13 @@ public sealed unsafe class TerrainPass : IDisposable
             leadrParamsBuffers[i]?.Dispose();
             leadrParamsBuffers[i] = null;
         }
-        for (var i = 0; i < surfaceParamsBuffers.Length; i++)
+        for (var i = 0; i < surfaceParamsSrvs.Length; i++)
         {
             ReleaseSrv(surfaceParamsSrvs[i]);
             surfaceParamsSrvs[i] = BindlessSrv.Invalid;
+        }
+        for (var i = 0; i < surfaceParamsBuffers.Length; i++)
+        {
             surfaceParamsBuffers[i]?.Dispose();
             surfaceParamsBuffers[i] = null;
         }

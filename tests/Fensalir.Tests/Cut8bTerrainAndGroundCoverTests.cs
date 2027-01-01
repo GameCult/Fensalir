@@ -11,6 +11,17 @@ using Xunit;
 
 namespace Fensalir.Tests;
 
+[Trait("Category", "Cpu")]
+public sealed class TerrainMultiSliceCpuTests
+{
+    [Fact]
+    public void TerrainSurfaceParamsGpu_SizeIs160Bytes()
+    {
+        Assert.Equal(160, Marshal.SizeOf<TerrainSurfaceParamsGpu>());
+        Assert.Equal(160, Unsafe.SizeOf<TerrainSurfaceParamsGpu>());
+    }
+}
+
 [Collection("D3D12Gpu")]
 public sealed class Cut8bTerrainAndGroundCoverTests
 {
@@ -557,6 +568,154 @@ public sealed class Cut8bTerrainAndGroundCoverTests
         AssertHudTextPresent(bgra, (int)ProofWidth, (int)ProofHeight);
     }
 
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void TerrainPass_MultiTileSlices_DoNotClobberInSingleCommandList()
+    {
+        const uint w = 256;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var terrainPass = new TerrainPass(device, bindless, frameCount: frameRing.FrameCount, maxSurfaceSlicesPerFrame: 4);
+
+        var camPos = new Vector3(0f, 30f, 0.01f);
+        var target = new Vector3(0f, 0f, 0f);
+        var view = Matrix4x4.CreateLookAt(camPos, target, -Vector3.UnitZ);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), (float)w / h, 0.25f, 200f);
+        var viewProj = view * proj;
+
+        var emptyLighting = new FrameLightingDataGpu
+        {
+            IrradianceSrv = BindlessSrv.Invalid.Index,
+            PmremSrv = BindlessSrv.Invalid.Index,
+            BrdfLutSrv = BindlessSrv.Invalid.Index,
+            ShadowDataSrv = BindlessSrv.Invalid.Index,
+            AoSrv = BindlessSrv.Invalid.Index,
+            ContactShadowSrv = BindlessSrv.Invalid.Index,
+            LightBufferSrv = BindlessSrv.Invalid.Index,
+            TileLightHeaderSrv = BindlessSrv.Invalid.Index,
+            TileLightIndicesSrv = BindlessSrv.Invalid.Index,
+            ViewportWidth = w,
+            ViewportHeight = h,
+        };
+
+        TerrainSurfaceParamsGpu MakeFlatTile(float originX, float heightM, bool isSion) => new()
+        {
+            TileOriginSizeInner = new Vector4(originX, -10f, 20f, TerrainPass.DefaultInnerSpan),
+            LeafOriginSizeQuads = new Vector4(originX, -10f, 20f, terrainPass.PatchQuads),
+            NeighborQuads = new Vector4(terrainPass.PatchQuads),
+            MorphTexGutter = new Vector4(0f, 0f, TerrainPass.DefaultDeltaTexSize, TerrainPass.DefaultGutterCenter),
+            DemInfo = new Vector4(0f, 0f, 2f, 40f),
+            BoundsAndFlags = new Vector4(heightM, heightM, 0f, 0f),
+            IsSion = isSion ? 1u : 0u,
+            BaseDemSrv = BindlessSrv.Invalid.Index,
+            DeltaHeightSrv = BindlessSrv.Invalid.Index,
+            DeltaAlbedoSrv = BindlessSrv.Invalid.Index,
+            LeadrM1Srv = BindlessSrv.Invalid.Index,
+            LeadrM2Srv = BindlessSrv.Invalid.Index,
+            ShadowDataSrv = BindlessSrv.Invalid.Index,
+            HasBaseDem = 0u,
+            TimeAndSun = new Vector4(0f, 0f, 6f, 1.0f),
+            BaseTintAndSnowY = new Vector4(0.08f, 0.11f, 0.05f, 100f),
+        };
+
+        var tileLeftSion = MakeFlatTile(-20f, 2f, isSion: true);
+        var tileRightSand = MakeFlatTile(0f, 8f, isSion: false);
+
+        var albFp = GetPlacedFootprint(PbrMeshPass.AlbedoMetallicFormat, w, h, out var albBytes);
+        using var albRbBatched = CreateReadback(device.Device, albBytes);
+        using var albRbExplicit = CreateReadback(device.Device, albBytes);
+
+        // 1. Batched BeginFrame + RecordDepthPrepassTiles + RecordTiles(useDepthPrepassReadOnly: true) in ONE command list
+        int firstSlotIndex;
+        {
+            var slot = frameRing.BeginFrame();
+            firstSlotIndex = slot.Index;
+            pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            pbrPass.UpdateFrameLighting(slot.Index, emptyLighting);
+
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            terrainPass.BeginFrame(slot.Index);
+            var tiles = new[] { tileLeftSion, tileRightSand };
+
+            // Empty spans should be no-ops when clear* is false and consume 0 slices
+            terrainPass.RecordDepthPrepassTiles(cmd, slot.Index, pbrPass, ReadOnlySpan<TerrainSurfaceParamsGpu>.Empty, clearDepth: false);
+            terrainPass.RecordTiles(cmd, slot.Index, pbrPass, ReadOnlySpan<TerrainSurfaceParamsGpu>.Empty, clearRenderTargets: false);
+
+            terrainPass.RecordDepthPrepassTiles(cmd, slot.Index, pbrPass, tiles, clearDepth: true);
+            terrainPass.RecordTiles(cmd, slot.Index, pbrPass, tiles, useDepthPrepassReadOnly: true, clearRenderTargets: true);
+            CopyTex2DSub(cmd, pbrPass.AlbedoMetallicTarget, 0, albRbBatched, albFp);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        device.WaitForIdle();
+        AssertLeftSionRightSand(albRbBatched, albFp, w, h, "batched RecordDepthPrepassTiles + RecordTiles");
+
+        // 2. Slice exhaustion throws InvalidOperationException, BeginFrame resets cursor, and explicit tileSlice 0/1 works in ONE command list
+        {
+            var slot = frameRing.BeginFrame();
+            pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            pbrPass.UpdateFrameLighting(slot.Index, emptyLighting);
+            pbrPass.UpdateFrameCamera(firstSlotIndex, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
+            pbrPass.UpdateFrameLighting(firstSlotIndex, emptyLighting);
+
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            // firstSlotIndex has 4/4 slices consumed from pass 1
+            Assert.Throws<InvalidOperationException>(() =>
+                terrainPass.RecordTiles(cmd, firstSlotIndex, pbrPass, new[] { tileLeftSion }));
+            Assert.Throws<InvalidOperationException>(() =>
+                terrainPass.RecordDepthPrepassTiles(cmd, firstSlotIndex, pbrPass, new[] { tileLeftSion }));
+
+            // BeginFrame resets cursor so batched recording succeeds again on firstSlotIndex
+            terrainPass.BeginFrame(firstSlotIndex);
+            terrainPass.RecordDepthPrepassTiles(cmd, firstSlotIndex, pbrPass, new[] { tileLeftSion, tileRightSand }, clearDepth: true);
+
+            // Explicit tileSlice 0 and 1 in ONE command list on slot.Index
+            terrainPass.Record(cmd, slot.Index, pbrPass, tileLeftSion, useDepthPrepassReadOnly: false, clearRenderTargets: true, tileSlice: 0);
+            terrainPass.Record(cmd, slot.Index, pbrPass, tileRightSand, useDepthPrepassReadOnly: false, clearRenderTargets: false, tileSlice: 1);
+            CopyTex2DSub(cmd, pbrPass.AlbedoMetallicTarget, 0, albRbExplicit, albFp);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        device.WaitForIdle();
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+        AssertLeftSionRightSand(albRbExplicit, albFp, w, h, "explicit tileSlice 0/1");
+    }
+
+    private static void AssertLeftSionRightSand(
+        ID3D12Resource readback,
+        PlacedSubresourceFootPrint fp,
+        uint width,
+        uint height,
+        string label)
+    {
+        var pixels = ReadRgba8Unorm(readback, fp, width, height);
+        for (var y = 60; y <= 68; y++)
+        {
+            for (var x = 84; x <= 92; x++)
+            {
+                var p = pixels[y * (int)width + x];
+                Assert.True(p.Y > p.X + 0.01f && p.Y > 0.05f,
+                    $"[{label}] Expected green Sion turf (G > R) at left pixel ({x},{y}), got {p}");
+            }
+            for (var x = 174; x <= 182; x++)
+            {
+                var p = pixels[y * (int)width + x];
+                Assert.True(p.X > p.Y + 0.10f && p.X > 0.30f,
+                    $"[{label}] Expected desert sand (R > G) at right pixel ({x},{y}), got {p}");
+            }
+        }
+    }
+
     private static void UploadDemOnCmd(
         ID3D12GraphicsCommandList cmd,
         D3D12TrackedResource demTex,
@@ -707,6 +866,32 @@ public sealed class Cut8bTerrainAndGroundCoverTests
                     Assert.True(float.IsFinite(r) && float.IsFinite(g) && float.IsFinite(b) && float.IsFinite(a),
                         $"Non-finite HDR pixel at ({x},{y})");
                     result[y * width + x] = new Vector4(r, g, b, a);
+                }
+            }
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
+        return result;
+    }
+
+    private static Vector4[] ReadRgba8Unorm(ID3D12Resource readback, PlacedSubresourceFootPrint fp, uint width, uint height)
+    {
+        var result = new Vector4[width * height];
+        var span = readback.Map<byte>(0, (int)(fp.Footprint.RowPitch * height));
+        try
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var row = span.Slice(y * (int)fp.Footprint.RowPitch, (int)(width * 4));
+                for (var x = 0; x < width; x++)
+                {
+                    result[y * (int)width + x] = new Vector4(
+                        row[x * 4 + 0] / 255f,
+                        row[x * 4 + 1] / 255f,
+                        row[x * 4 + 2] / 255f,
+                        row[x * 4 + 3] / 255f);
                 }
             }
         }

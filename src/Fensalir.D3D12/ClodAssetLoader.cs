@@ -745,13 +745,13 @@ public static class ClodAssetLoader
         }
 
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return OpenInternal(fs, path, retainAllBytes: false);
+        return OpenInternal(fs, path, retainAllBytes: false, isFileBacked: true);
     }
 
     public static ClodAsset Open(Stream stream, string sourceName = "<stream>", bool retainBytesForPaging = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return OpenInternal(stream, sourceName, retainAllBytes: retainBytesForPaging);
+        return OpenInternal(stream, sourceName, retainAllBytes: retainBytesForPaging, isFileBacked: false);
     }
 
     public static float ProjectSphereErrorPx(
@@ -814,7 +814,7 @@ public static class ClodAssetLoader
         return crc ^ 0xFFFFFFFFu;
     }
 
-    private static ClodAsset OpenInternal(Stream stream, string sourceName, bool retainAllBytes)
+    private static ClodAsset OpenInternal(Stream stream, string sourceName, bool retainAllBytes, bool isFileBacked)
     {
         if (!stream.CanRead)
         {
@@ -1097,7 +1097,7 @@ public static class ClodAssetLoader
                 clusters,
                 tileBounds,
                 pinnedPages,
-                retainAllBytes ? null : sourceName,
+                (isFileBacked && !retainAllBytes) ? sourceName : null,
                 retained,
                 groupsTopDown,
                 clusterParentGroupIdx,

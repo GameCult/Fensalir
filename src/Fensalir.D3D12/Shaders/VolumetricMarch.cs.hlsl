@@ -390,7 +390,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // 3D DDA empty-space-skipping brickmap interleaved in exact depth order with coarse height fog.
             if (max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
-                float l0Step = clamp(params.CascadeOriginSize0.w * 0.052f, 0.024f, 0.032f);
+                float l0Step = clamp(params.CascadeOriginSize0.w * 0.056f, 0.026f, 0.032f);
                 float l1Step = clamp(params.CascadeOriginSize1.w * 0.16f, 0.15f, 0.25f);
                 float l2Step = clamp(params.CascadeOriginSize2.w * 0.14f, 0.75f, 1.25f);
 
@@ -464,7 +464,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     float dMid = dCur + jitter * stepLen;
                     AccumulateNearStep(cam.CameraPos + rayDir * dMid, dMid * cosFwd, rayDir, stepLen, dMid * pixelAngle,
                         true, false, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.035f)
                     {
                         break;
                     }

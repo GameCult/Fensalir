@@ -919,6 +919,7 @@ public static class SponzaShowcaseRunner
                     if (modeChanged)
                     {
                         atmospherePass.SetPreset(preset.Atmosphere);
+                        volumetricPass.ResetHistory();
                         taaPass.ResetHistory();
                         restirPass.ResetHistory();
                         restirDenoiser.ResetHistory();
@@ -962,6 +963,7 @@ public static class SponzaShowcaseRunner
                             {
                                 hasPrevViewProj = false;
                                 prevJitterNdc = Vector2.Zero;
+                                volumetricPass.ResetHistory();
                                 taaPass.ResetHistory();
                                 restirPass.ResetHistory();
                                 restirDenoiser.ResetHistory();
@@ -1293,55 +1295,56 @@ public static class SponzaShowcaseRunner
                 up,
                 -right * cosY + depth * sinY);
 
-            // 1. Wide roaring fuel-bed & tall S-curving main flame ribbon (sweeps right-of-center -> left tip).
+            // 1. Sharply necked-in tall sinuous curling main flame ribbon (wide bed at bottom -> narrow curling upper tip).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
                 basePos + Local(-0.02f, 0.00f, 0.02f),
-                basePos + Local(-0.10f, 1.00f, -0.02f),
-                baseRadius: 0.21f,
+                basePos + Local(-0.10f, 0.96f, -0.02f),
+                baseRadius: 0.145f,
                 tipRadius: 0.036f,
-                tempK: 2680f,
-                density: 1.18f,
-                emissiveBoost: 7.6f));
+                tempK: 2700f,
+                density: 1.22f,
+                emissiveBoost: 7.8f));
 
-            // 2. Right-hand curling flare kicking outward from the roaring basin.
+            // 2. Low wide left churning fuel-bed tongue filling the basin rim.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.09f, 0.00f, -0.02f),
-                basePos + Local(0.24f, 0.40f, 0.02f),
-                baseRadius: 0.15f,
-                tipRadius: 0.048f,
-                tempK: 2560f,
-                density: 1.12f,
-                emissiveBoost: 7.1f));
-
-            // 3. Right-hand curling hook rising from inside the basin to a sharp outward-leaning point.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.14f, 0.00f, 0.03f),
-                basePos + Local(0.26f, 0.72f, 0.04f),
-                baseRadius: 0.11f,
-                tipRadius: 0.030f,
-                tempK: 2500f,
-                density: 1.10f,
-                emissiveBoost: 6.9f));
-
-            // 4. Left lower fuel-bed churning crown packed tightly around the basin base.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.13f, -0.01f, -0.05f),
-                basePos + Local(-0.22f, 0.46f, -0.02f),
-                baseRadius: 0.17f,
-                tipRadius: 0.040f,
-                tempK: 2620f,
-                density: 1.14f,
-                emissiveBoost: 7.4f));
-
-            // 5. Center-rear roaring furnace bridge unifying all tongues into one luminous hearth.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.01f, -0.02f, 0.09f),
-                basePos + Local(0.00f, 0.60f, 0.05f),
+                basePos + Local(-0.18f, -0.02f, -0.03f),
+                basePos + Local(-0.31f, 0.22f, 0.00f),
                 baseRadius: 0.19f,
-                tipRadius: 0.044f,
-                tempK: 2640f,
-                density: 1.15f,
-                emissiveBoost: 7.4f));
+                tipRadius: 0.054f,
+                tempK: 2720f,
+                density: 1.24f,
+                emissiveBoost: 8.0f));
+
+            // 3. Low wide center-front roaring combustion bed.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.00f, -0.02f, -0.06f),
+                basePos + Local(0.03f, 0.26f, -0.03f),
+                baseRadius: 0.20f,
+                tipRadius: 0.060f,
+                tempK: 2750f,
+                density: 1.26f,
+                emissiveBoost: 8.2f));
+
+            // 4. Low wide right churning fuel-bed tongue anchoring the separated right flame.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.17f, -0.02f, 0.02f),
+                basePos + Local(0.30f, 0.24f, 0.02f),
+                baseRadius: 0.18f,
+                tipRadius: 0.050f,
+                tempK: 2680f,
+                density: 1.22f,
+                emissiveBoost: 7.8f));
+
+            // 5. Distinct outward-curling right-hand flame horn anchored inside the stone rim (<= 1.064m)
+            //    and separated by a REAL dark air cleft from the main stem.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.15f, 0.02f, 0.02f),
+                basePos + Local(0.32f, 0.72f, 0.04f),
+                baseRadius: 0.098f,
+                tipRadius: 0.026f,
+                tempK: 2540f,
+                density: 1.18f,
+                emissiveBoost: 7.2f));
         }
 
         foreach (var center in distantCourtyardBowls)

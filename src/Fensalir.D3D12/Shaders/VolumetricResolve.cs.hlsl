@@ -45,7 +45,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    Texture2D<float4> marchTex = ResourceDescriptorHeap[params.MarchResultSrv];
+    Texture2D<float4> marchTex = ResourceDescriptorHeap[params.ResolvedMarchSrv];
     RWTexture2D<float4> hdrTex = ResourceDescriptorHeap[gRoot.HdrUav];
 
     float4 m;

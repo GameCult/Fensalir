@@ -615,7 +615,12 @@ public struct VolumetricFrameParamsGpu
     public Vector4 ActiveBoundsMax;
 
     public uint BrickAllocSrv;
-    public uint PadAlloc0;
-    public uint PadAlloc1;
-    public uint PadAlloc2;
+    public uint MarchHistorySrv;
+    public uint MarchHistoryUav;
+    public uint PrevMarchDepthSrv;
+
+    public uint HasMarchHistory;
+    public uint ResolvedMarchSrv;
+    public uint PadVol0;
+    public uint PadVol1;
 }

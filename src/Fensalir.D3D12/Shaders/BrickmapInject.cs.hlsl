@@ -120,6 +120,8 @@ void EvaluateSmoothEmitterAt(
             continue;
         }
 
+        float heightT = (e.TypeAndFlags == 6u) ? saturate((worldPos.y - e.PosA.y) / 0.92f) : t;
+
         if (distNorm < nearestDistNorm)
         {
             nearestDistNorm = distNorm;
@@ -128,7 +130,7 @@ void EvaluateSmoothEmitterAt(
             nearestRadius = radius;
             nearestAlbedo = saturate(e.Tint);
             nearestBoost = e.EmissiveBoost;
-            nearestSegT = t;
+            nearestSegT = heightT;
             nearestType = e.TypeAndFlags;
         }
 
@@ -152,7 +154,7 @@ void EvaluateSmoothEmitterAt(
         weightedRadius += radius * w;
         weightedBoost += e.EmissiveBoost * w;
         weightedFlame += (e.TypeAndFlags == 6u ? w : 0.0f);
-        weightedSegT += t * w;
+        weightedSegT += heightT * w;
         weightedColor += e.Tint * w;
     }
 

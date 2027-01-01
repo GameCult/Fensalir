@@ -39,6 +39,7 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly ID3D12PipelineState? allocateBricksPso;
     private readonly ID3D12PipelineState? fillAllocatedBricksPso;
     private readonly ID3D12PipelineState? marchPso;
+    private readonly ID3D12PipelineState? temporalPso;
     private readonly ID3D12PipelineState? resolvePso;
     private readonly ID3D12CommandSignature? dispatchIndirectSig;
 
@@ -91,14 +92,22 @@ public sealed unsafe class VolumetricPass : IDisposable
     private BindlessUav brickIndirectArgsUav = BindlessUav.Invalid;
     private readonly ID3D12Resource? zeroIndirectArgsUpload;
 
-    // Lightweight screen-proportional per-pixel raymarch output + linear viewZ depth
+    // Lightweight screen-proportional per-pixel raymarch output + double-buffered temporal AA history & linear viewZ depth
     private D3D12TrackedResource? marchResultTex;
     private BindlessSrv marchResultSrv = BindlessSrv.Invalid;
     private BindlessUav marchResultUav = BindlessUav.Invalid;
 
-    private D3D12TrackedResource? marchDepthTex;
-    private BindlessSrv marchDepthSrv = BindlessSrv.Invalid;
-    private BindlessUav marchDepthUav = BindlessUav.Invalid;
+    private readonly D3D12TrackedResource?[] marchHistoryTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] marchHistorySrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] marchHistoryUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly D3D12TrackedResource?[] marchDepthTex = new D3D12TrackedResource?[2];
+    private readonly BindlessSrv[] marchDepthSrvs = [BindlessSrv.Invalid, BindlessSrv.Invalid];
+    private readonly BindlessUav[] marchDepthUavs = [BindlessUav.Invalid, BindlessUav.Invalid];
+
+    private readonly int[] resolvedSlotPerFrame;
+    private int historyWriteIndex;
+    private bool hasMarchHistory;
 
     // Per-frame upload buffers
     private readonly ID3D12Resource?[] paramsBuffers;
@@ -138,6 +147,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         paramsSrvs = new BindlessSrv[frameCount];
         emitterBuffers = new ID3D12Resource?[frameCount];
         emitterSrvs = new BindlessSrv[frameCount];
+        resolvedSlotPerFrame = new int[frameCount];
         Array.Fill(paramsSrvs, BindlessSrv.Invalid);
         Array.Fill(emitterSrvs, BindlessSrv.Invalid);
         Array.Fill(indirectionSrvs, BindlessSrv.Invalid);
@@ -166,6 +176,7 @@ public sealed unsafe class VolumetricPass : IDisposable
             allocateBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "AllocateBricks", "Fensalir.BrickAllocatePso");
             fillAllocatedBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "FillAllocatedBricks", "Fensalir.BrickFillPso");
             marchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricMarch.cs.hlsl"), "main", "Fensalir.VolumetricMarchPso");
+            temporalPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricTemporal.cs.hlsl"), "main", "Fensalir.VolumetricTemporalPso");
             resolvePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricResolve.cs.hlsl"), "main", "Fensalir.VolumetricResolvePso");
 
             var indirectArgDesc = new IndirectArgumentDescription { Type = IndirectArgumentType.Dispatch };
@@ -319,11 +330,16 @@ public sealed unsafe class VolumetricPass : IDisposable
             zeroIndPtr[2] = 1u;
             zeroIndirectArgsUpload.Unmap(0);
 
-            // Screen-proportional per-pixel raymarch output + linear viewZ depth (Common)
+            // Screen-proportional per-pixel raymarch output + double-buffered temporal AA history & linear viewZ depth (Common)
             (marchResultTex, marchResultSrv, marchResultUav) = CreateTex2D(
                 device, Format.R16G16B16A16_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricMarchResult");
-            (marchDepthTex, marchDepthSrv, marchDepthUav) = CreateTex2D(
-                device, Format.R32_Float, MarchWidth, MarchHeight, "Fensalir.VolumetricMarchDepth");
+            for (var h = 0; h < 2; h++)
+            {
+                (marchHistoryTex[h], marchHistorySrvs[h], marchHistoryUavs[h]) = CreateTex2D(
+                    device, Format.R16G16B16A16_Float, MarchWidth, MarchHeight, $"Fensalir.VolumetricMarchHistory[{h}]");
+                (marchDepthTex[h], marchDepthSrvs[h], marchDepthUavs[h]) = CreateTex2D(
+                    device, Format.R32_Float, MarchWidth, MarchHeight, $"Fensalir.VolumetricMarchDepth[{h}]");
+            }
 
             // Per-frame upload buffers
             var paramsStride = (ulong)Unsafe.SizeOf<VolumetricFrameParamsGpu>();
@@ -391,6 +407,9 @@ public sealed unsafe class VolumetricPass : IDisposable
     public BindlessSrv DetailNoiseSrv => detailNoiseSrv;
     public BindlessSrv WeatherMapSrv => weatherMapSrv;
 
+    /// <summary>Invalidates temporal AA history (call after hard camera cuts or lighting mode switches).</summary>
+    public void ResetHistory() => hasMarchHistory = false;
+
     /// <summary>
     /// Runs cloud noise bake (once), weather map update, sparse brickmap clear + emitter injection,
     /// and the unified per-pixel volumetric raymarcher (<c>VolumetricMarch.cs.hlsl</c>).
@@ -455,6 +474,10 @@ public sealed unsafe class VolumetricPass : IDisposable
             activeMax = -Vector3.One;
         }
 
+        var currHistory = historyWriteIndex;
+        var prevHistory = 1 - currHistory;
+        var useHistory = hasMarchHistory;
+
         var frameParams = new VolumetricFrameParamsGpu
         {
             HeightFog = heightFog,
@@ -488,8 +511,8 @@ public sealed unsafe class VolumetricPass : IDisposable
             BlueNoiseSrv = blueNoise.SrvIndex,
             MarchResultUav = marchResultUav.Index,
             MarchResultSrv = marchResultSrv.Index,
-            MarchDepthUav = marchDepthUav.Index,
-            MarchDepthSrv = marchDepthSrv.Index,
+            MarchDepthUav = marchDepthUavs[currHistory].Index,
+            MarchDepthSrv = marchDepthSrvs[currHistory].Index,
             DepthSrv = depthSrv.Index,
             LightCount = lightCount,
             ViewportWidth = ViewportWidth,
@@ -506,6 +529,11 @@ public sealed unsafe class VolumetricPass : IDisposable
             ActiveBoundsMin = new Vector4(activeMin, 0f),
             ActiveBoundsMax = new Vector4(activeMax, 0f),
             BrickAllocSrv = brickAllocSrv.Index,
+            MarchHistorySrv = marchHistorySrvs[prevHistory].Index,
+            MarchHistoryUav = marchHistoryUavs[currHistory].Index,
+            PrevMarchDepthSrv = marchDepthSrvs[prevHistory].Index,
+            HasMarchHistory = useHistory ? 1u : 0u,
+            ResolvedMarchSrv = marchHistorySrvs[currHistory].Index,
         };
 
         void* pMapped = null;
@@ -653,7 +681,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         atmospherePass.MultiScatteringTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
         atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
         marchResultTex!.Transition(commandList, ResourceStates.UnorderedAccess);
-        marchDepthTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+        marchDepthTex[currHistory]!.Transition(commandList, ResourceStates.UnorderedAccess);
 
         commandList.SetPipelineState(marchPso!);
         var rcMarch = new FourUints
@@ -666,8 +694,33 @@ public sealed unsafe class VolumetricPass : IDisposable
         commandList.SetComputeRoot32BitConstants(0, 4, &rcMarch, 0);
         commandList.Dispatch((MarchWidth + 7u) / 8u, (MarchHeight + 7u) / 8u, 1);
 
+        // 5. Half-res volumetric temporal AA (reproject prev history + 3x3 neighborhood clamp -> curr history)
+        marchResultTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchDepthTex[currHistory]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchHistoryTex[prevHistory]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchDepthTex[prevHistory]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchHistoryTex[currHistory]!.Transition(commandList, ResourceStates.UnorderedAccess);
+
+        commandList.SetPipelineState(temporalPso!);
+        var rcTemporal = new FourUints
+        {
+            A = paramsSrvIdx,
+            B = frameCameraSrv.Index,
+            C = 0u,
+            D = 0u,
+        };
+        commandList.SetComputeRoot32BitConstants(0, 4, &rcTemporal, 0);
+        commandList.Dispatch((MarchWidth + 7u) / 8u, (MarchHeight + 7u) / 8u, 1);
+
+        resolvedSlotPerFrame[frameSlotIndex] = currHistory;
+        historyWriteIndex = prevHistory;
+        hasMarchHistory = true;
+
         // Restore all cross-queue resources to Common.
-        marchDepthTex.Transition(commandList, ResourceStates.Common);
+        marchHistoryTex[currHistory]!.Transition(commandList, ResourceStates.Common);
+        marchDepthTex[prevHistory]!.Transition(commandList, ResourceStates.Common);
+        marchHistoryTex[prevHistory]!.Transition(commandList, ResourceStates.Common);
+        marchDepthTex[currHistory]!.Transition(commandList, ResourceStates.Common);
         marchResultTex.Transition(commandList, ResourceStates.Common);
         atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.Common);
         atmospherePass.MultiScatteringTex.Transition(commandList, ResourceStates.Common);
@@ -707,8 +760,9 @@ public sealed unsafe class VolumetricPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        marchResultTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        marchDepthTex!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        var resolvedSlot = resolvedSlotPerFrame[frameSlotIndex];
+        marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        marchDepthTex[resolvedSlot]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
         if (pbrPass.HdrColor.State == ResourceStates.UnorderedAccess)
         {
@@ -735,8 +789,8 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         // Leave HdrColor ready for TaaPass and restore all cross-queue resources to Common.
         pbrPass.HdrColor.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        marchDepthTex.Transition(commandList, ResourceStates.Common);
-        marchResultTex.Transition(commandList, ResourceStates.Common);
+        marchDepthTex[resolvedSlot]!.Transition(commandList, ResourceStates.Common);
+        marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.Common);
     }
 
     private ID3D12PipelineState CreateComputePso(
@@ -832,10 +886,18 @@ public sealed unsafe class VolumetricPass : IDisposable
             paramsBuffers[i] = null;
         }
 
-        if (marchDepthUav.IsValid) { bindless.Free(marchDepthUav); marchDepthUav = BindlessUav.Invalid; }
-        if (marchDepthSrv.IsValid) { bindless.Free(marchDepthSrv); marchDepthSrv = BindlessSrv.Invalid; }
-        marchDepthTex?.Dispose();
-        marchDepthTex = null;
+        for (var h = 0; h < 2; h++)
+        {
+            if (marchDepthUavs[h].IsValid) { bindless.Free(marchDepthUavs[h]); marchDepthUavs[h] = BindlessUav.Invalid; }
+            if (marchDepthSrvs[h].IsValid) { bindless.Free(marchDepthSrvs[h]); marchDepthSrvs[h] = BindlessSrv.Invalid; }
+            marchDepthTex[h]?.Dispose();
+            marchDepthTex[h] = null;
+
+            if (marchHistoryUavs[h].IsValid) { bindless.Free(marchHistoryUavs[h]); marchHistoryUavs[h] = BindlessUav.Invalid; }
+            if (marchHistorySrvs[h].IsValid) { bindless.Free(marchHistorySrvs[h]); marchHistorySrvs[h] = BindlessSrv.Invalid; }
+            marchHistoryTex[h]?.Dispose();
+            marchHistoryTex[h] = null;
+        }
 
         if (marchResultUav.IsValid) { bindless.Free(marchResultUav); marchResultUav = BindlessUav.Invalid; }
         if (marchResultSrv.IsValid) { bindless.Free(marchResultSrv); marchResultSrv = BindlessSrv.Invalid; }
@@ -905,6 +967,7 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         dispatchIndirectSig?.Dispose();
         resolvePso?.Dispose();
+        temporalPso?.Dispose();
         marchPso?.Dispose();
         fillAllocatedBricksPso?.Dispose();
         allocateBricksPso?.Dispose();

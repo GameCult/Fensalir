@@ -601,7 +601,7 @@ public sealed class Cut3cRigidDebrisTests
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? activeSpawns.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
-            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (25 + f) * dt, in noDem, groundY: -100f, gravity: 0f);
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (25 + f) * dt, in noDem, groundY: -3.0f, gravity: 0f);
 
             if (f == 5)
             {

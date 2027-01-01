@@ -11,7 +11,7 @@ using Xunit;
 namespace Fensalir.Tests;
 
 [Collection("D3D12Gpu")]
-public sealed unsafe class CutA2bZoneLightmapTests
+public sealed class CutA2bZoneLightmapTests
 {
     private const uint Width = 128;
     private const uint Height = 128;
@@ -335,7 +335,7 @@ public sealed unsafe class CutA2bZoneLightmapTests
             ResourceDescription.Buffer(uploadCursor),
             ResourceStates.GenericRead);
 
-        var mapped = (byte*)uploadBuf.Map<byte>(0);
+        var mapped = uploadBuf.Map<byte>(0, (int)uploadCursor);
         try
         {
             for (var mip = 0; mip < mipCount; mip++)
@@ -343,7 +343,7 @@ public sealed unsafe class CutA2bZoneLightmapTests
                 var dim = mipSizes[mip];
                 var fp = footprints[mip];
                 var pitch = (int)fp.Footprint.RowPitch;
-                var dstBase = mapped + fp.Offset;
+                var dstBase = (int)fp.Offset;
 
                 byte r = 0, g = 0, b = 0;
                 if (mip <= 2)
@@ -357,14 +357,14 @@ public sealed unsafe class CutA2bZoneLightmapTests
 
                 for (var y = 0; y < dim; y++)
                 {
-                    var row = dstBase + y * pitch;
+                    var rowStart = dstBase + y * pitch;
                     for (var x = 0; x < dim; x++)
                     {
-                        var px = row + x * 4;
-                        px[0] = r;
-                        px[1] = g;
-                        px[2] = b;
-                        px[3] = 255;
+                        var px = rowStart + x * 4;
+                        mapped[px + 0] = r;
+                        mapped[px + 1] = g;
+                        mapped[px + 2] = b;
+                        mapped[px + 3] = 255;
                     }
                 }
             }

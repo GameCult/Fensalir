@@ -99,11 +99,15 @@ public sealed class ClientRuntimeLoader : IDisposable
         previous?.Unload();
     }
 
+    public bool WantsPointerLock => current?.Client.WantsPointerLock ?? false;
+
     public void Update(float deltaSeconds, InputState input)
     {
         TryReloadFromPointer();
         Client.Update(deltaSeconds, input);
     }
+
+    public void EncodeFrame(IFrameEncoder encoder) => Client.EncodeFrame(encoder);
 
     private void TryReloadFromPointer()
     {

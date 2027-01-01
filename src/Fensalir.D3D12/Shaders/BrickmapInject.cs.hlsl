@@ -49,14 +49,15 @@ float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)
     return length(p - clamped);
 }
 
-bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
+bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax, float voxelSize)
 {
     float radiusMul = (e.TypeAndFlags == 6u) ? 1.65f : 1.5f;
     float radiusPad = (e.TypeAndFlags == 6u) ? 0.34f : 0.20f;
+    float minR = (e.TypeAndFlags == 6u) ? voxelSize : 0.0f;
     float3 center = (boxMin + boxMax) * 0.5f;
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);
-    float r0 = lerp(e.RadiusA, e.RadiusB, tCenter);
+    float r0 = max(lerp(e.RadiusA, e.RadiusB, tCenter), minR);
     if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * radiusMul + radiusPad)
     {
         return true;
@@ -66,7 +67,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax)
     float3 boxPt = clamp(p0, boxMin, boxMax);
     float tBox = ClosestPointOnSegmentT(boxPt, e.PosA, e.PosB);
     float3 p1 = lerp(e.PosA, e.PosB, tBox);
-    float r1 = lerp(e.RadiusA, e.RadiusB, tBox);
+    float r1 = max(lerp(e.RadiusA, e.RadiusB, tBox), minR);
     return DistanceToAabb(p1, boxMin, boxMax) <= r1 * radiusMul + radiusPad;
 }
 
@@ -74,6 +75,7 @@ void EvaluateSmoothEmitterAt(
     float3 worldPos,
     StructuredBuffer<VolumetricEmitter> emitters,
     uint emitterCount,
+    float voxelSize,
     out float4 dOut,
     out float4 cOut)
 {
@@ -99,14 +101,17 @@ void EvaluateSmoothEmitterAt(
     float nearestSegT = 0.0f;
     uint nearestType = 0u;
 
+    float minSupportR = voxelSize * 0.95f;
     for (uint i = 0u; i < emitterCount; i++)
     {
         VolumetricEmitter e = emitters[i];
         float t = ClosestPointOnSegmentT(worldPos, e.PosA, e.PosB);
         float3 segPt = lerp(e.PosA, e.PosB, t);
         float radius = max(lerp(e.RadiusA, e.RadiusB, t), 0.05f);
+        // Nyquist voxel-support floor for wood flames so distant L1/L2 capsules never vanish between voxels.
+        float effRadius = (e.TypeAndFlags == 6u) ? max(radius, minSupportR) : radius;
         float dist = length(worldPos - segPt);
-        float distNorm = dist / radius;
+        float distNorm = dist / effRadius;
 
         float coreDensity = max(e.Density, 0.0f);
         if (e.TypeAndFlags == 2u) // RetroPlume taper along capsule
@@ -127,7 +132,7 @@ void EvaluateSmoothEmitterAt(
             nearestDistNorm = distNorm;
             nearestDensity = coreDensity;
             nearestTempK = e.TempK;
-            nearestRadius = radius;
+            nearestRadius = effRadius;
             nearestAlbedo = saturate(e.Tint);
             nearestBoost = e.EmissiveBoost;
             nearestSegT = heightT;
@@ -151,7 +156,7 @@ void EvaluateSmoothEmitterAt(
         wSum += w;
         weightedDensity += coreDensity * w;
         weightedTemp += e.TempK * w;
-        weightedRadius += radius * w;
+        weightedRadius += effRadius * w;
         weightedBoost += e.EmissiveBoost * w;
         weightedFlame += (e.TypeAndFlags == 6u ? w : 0.0f);
         weightedSegT += heightT * w;
@@ -246,7 +251,7 @@ void AllocateBricks(uint3 dtid : SV_DispatchThreadID)
     bool hasOverlap = false;
     for (uint i = 0u; i < gRoot.EmitterCount; i++)
     {
-        if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax))
+        if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax, apronWorld))
         {
             hasOverlap = true;
             break;
@@ -264,7 +269,7 @@ void AllocateBricks(uint3 dtid : SV_DispatchThreadID)
         float3 cellCenter = cascadeOrigin + (float3(dtid) + 0.5f) * brickSize;
         float4 coarseD;
         float4 coarseC;
-        EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, coarseD, coarseC);
+        EvaluateSmoothEmitterAt(cellCenter, emitters, gRoot.EmitterCount, brickSize, coarseD, coarseC);
         // Clamp coarse distance slightly so emitters overlapping a cell edge stay visible.
         if (coarseD.a > 1.25f)
         {
@@ -340,7 +345,8 @@ void FillAllocatedBricks(
 
     float4 dOut;
     float4 cOut;
-    EvaluateSmoothEmitterAt(worldPos, emitters, gRoot.EmitterCount, dOut, cOut);
+    float voxelSize = brickSize / 6.0f;
+    EvaluateSmoothEmitterAt(worldPos, emitters, gRoot.EmitterCount, voxelSize, dOut, cOut);
 
     uint3 atlasOrigin = uint3(
         (brickIdx & 7u) * 8u,

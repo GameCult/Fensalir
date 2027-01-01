@@ -334,6 +334,20 @@ void MarchFullResBricks(
                 ds = 0.022f;
             }
         }
+        else if (hitCascade == 1u && cProbe.a > 0.65f)
+        {
+            // Keep distant L1 wood flames crisp (~6-10 steps across the flame instead of skipping via l1Step=0.24m).
+            float emitterRadius = max(dProbe.b, 0.25f);
+            float skipPad = emitterRadius * 1.42f + 0.22f;
+            if (dProbe.a * emitterRadius > skipPad)
+            {
+                hasPrev = false;
+                hasPrevWarped = false;
+                dCur = min(dCur + 0.15f, dBrickExit);
+                continue;
+            }
+            ds = 0.066f;
+        }
 
         if (hitCascade != prevCascade)
         {
@@ -355,7 +369,7 @@ void MarchFullResBricks(
         float3 bS, bT, bE;
         float bG;
         SampleBrickmapMediumFromProbe(
-            pos, dProbe, cProbe, rayDir, params, dCur * pixelAngle,
+            pos, dProbe, cProbe, probeCascade, rayDir, params, dCur * pixelAngle,
             hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
             bS, bT, bE, bG);
         MediumSample curSample = EvaluateBrickSample(pos, dCur * cosFwd, rayDir, bS, bT, bE, bG, params);

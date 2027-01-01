@@ -146,17 +146,17 @@ public static class SponzaShowcaseRunner
 
     private static LightingPreset BuildNoonPreset(float elapsedTime)
     {
-        var sunDir = Vector3.Normalize(new Vector3(0.28f, 0.72f, -0.63f));
+        var sunDir = Vector3.Normalize(new Vector3(0.26f, 0.91f, -0.32f));
         return new LightingPreset(
             Mode: LightingMode.Noon,
             Label: "NOON",
             SunDir: sunDir,
             SunColor: new Vector3(1.0f, 0.96f, 0.88f),
-            SunIntensity: 24.0f,
-            IblIntensity: 4.5f,
-            IblTint: new Vector3(0.78f, 0.88f, 1.05f),
-            Exposure: 0.25f,
-            SkyExposure: 4.0f,
+            SunIntensity: 34.0f,
+            IblIntensity: 22.0f,
+            IblTint: new Vector3(0.94f, 0.96f, 1.02f),
+            Exposure: 0.42f,
+            SkyExposure: 18.0f,
             BloomIntensity: 0.18f,
             Atmosphere: AtmospherePreset.ClearSion(sunDir),
             HeightFog: HeightFogParamsGpu.FromValleyFog(
@@ -258,7 +258,7 @@ public static class SponzaShowcaseRunner
         var isHeadless = options.Headless || motionProofMode;
         var width = motionProofMode ? 1280u : Math.Max(64u, options.Width);
         var height = motionProofMode ? 720u : Math.Max(64u, options.Height);
-        var frameTotal = motionProofMode ? 24u : Math.Max(1u, options.Frames);
+        var frameTotal = motionProofMode ? 40u : Math.Max(1u, options.Frames);
 
         if (motionProofMode)
         {
@@ -916,6 +916,12 @@ public static class SponzaShowcaseRunner
                         ? frameIndex * 0.04f + 2.0f
                         : (paused ? pausedAnimTime : (float)nowSeconds + animTimeOffset);
 
+                    if (motionProofMode && frameIndex == 32 && lightingMode != LightingMode.Noon)
+                    {
+                        lightingMode = LightingMode.Noon;
+                        modeChanged = true;
+                    }
+
                     preset = BuildPreset(lightingMode, elapsedAnimTime);
                     if (modeChanged)
                     {
@@ -957,7 +963,7 @@ public static class SponzaShowcaseRunner
                                 float.Lerp(-3.592f, -3.05f, u));
                             target = basinTarget;
                         }
-                        else
+                        else if (frameIndex <= 23)
                         {
                             // Hard camera cut to courtyard mid-shot (~6m) — reset temporal histories cleanly.
                             if (frameIndex == 16)
@@ -971,6 +977,27 @@ public static class SponzaShowcaseRunner
                             }
                             camPos = new Vector3(-4.0f, 2.05f, -0.65f);
                             target = new Vector3(3.9f, 1.25f, -0.3f);
+                        }
+                        else if (frameIndex <= 31)
+                        {
+                            // Hard camera cut down north colonnade looking at far NE corner basin (~16.8m, L1 cascade).
+                            if (frameIndex == 24)
+                            {
+                                hasPrevViewProj = false;
+                                prevJitterNdc = Vector2.Zero;
+                                volumetricPass.ResetHistory();
+                                taaPass.ResetHistory();
+                                restirPass.ResetHistory();
+                                restirDenoiser.ResetHistory();
+                            }
+                            camPos = new Vector3(-7.80f, 1.85f, -3.592f);
+                            target = cornerBasins[2] + new Vector3(0f, 0.35f, 0f);
+                        }
+                        else
+                        {
+                            // Noon courtyard & sky shot (matches operator screenshot angle with clear sky below HUD).
+                            camPos = new Vector3(-6.50f, 1.85f, -0.18f);
+                            target = new Vector3(10.0f, 8.20f, -0.18f);
                         }
                     }
                     else
@@ -1022,6 +1049,8 @@ public static class SponzaShowcaseRunner
                             11 => "motion_f12.png",
                             15 => "motion_f16.png",
                             23 => "mid_6m.png",
+                            31 => "hallway_18m.png",
+                            39 => "noon_courtyard.png",
                             _ => null,
                         };
                     }

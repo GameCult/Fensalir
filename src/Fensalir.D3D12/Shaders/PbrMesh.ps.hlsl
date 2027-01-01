@@ -538,7 +538,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
         float3 fallbackIbl =
             baseColor.rgb * ambientIrradiance * (1.0f - metallic * 0.65f) * ao +
             fresnelView * ambientIrradiance * (1.1f - roughness * 0.7f) * ComputeSpecularOcclusion(nDotV, ao, roughness);
-        color += fallbackIbl * (fl.IblTint * skyVis);
+        color += fallbackIbl * (fl.IblTint * skyVis * iblIntensity);
     }
 
     color += emissive * 1.6f;

@@ -223,23 +223,29 @@ public sealed class Cut5aCaptureTests
                 var badSize = new byte[frameBytes - 4];
                 Assert.Throws<ArgumentException>(() => recorder.WriteFrame(badSize));
 
-                var wrongDims = new CapturedFrame(
-                    opts.Width + 2,
-                    opts.Height,
-                    CapturePixelFormat.Bgra8,
-                    rowPitch,
-                    frame1Pitched,
-                    new CaptureFrameMeta(1));
-                Assert.Throws<ArgumentException>(() => recorder.WritePitchedFrame(in wrongDims));
+                Assert.Throws<ArgumentException>(() =>
+                {
+                    var wrongDims = new CapturedFrame(
+                        opts.Width + 2,
+                        opts.Height,
+                        CapturePixelFormat.Bgra8,
+                        rowPitch,
+                        frame1Pitched,
+                        new CaptureFrameMeta(1));
+                    recorder.WritePitchedFrame(in wrongDims);
+                });
 
-                var wrongFmt = new CapturedFrame(
-                    opts.Width,
-                    opts.Height,
-                    CapturePixelFormat.Rgba8,
-                    rowPitch,
-                    frame1Pitched,
-                    new CaptureFrameMeta(1));
-                Assert.Throws<ArgumentException>(() => recorder.WritePitchedFrame(in wrongFmt));
+                Assert.Throws<ArgumentException>(() =>
+                {
+                    var wrongFmt = new CapturedFrame(
+                        opts.Width,
+                        opts.Height,
+                        CapturePixelFormat.Rgba8,
+                        rowPitch,
+                        frame1Pitched,
+                        new CaptureFrameMeta(1));
+                    recorder.WritePitchedFrame(in wrongFmt);
+                });
 
                 var frame1 = new CapturedFrame(
                     opts.Width,
@@ -440,7 +446,7 @@ public sealed class Cut5aCaptureTests
                 FrameRing.FrameSlot slot = frameRing.BeginFrame();
                 D3D12TrackedResource src = sources[slot.Index];
                 using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-                ReadbackTicket? unsubmitted = readback.TryRecordCapture(cmd, src.Resource, src.CurrentState, new CaptureFrameMeta(42));
+                ReadbackTicket? unsubmitted = readback.TryRecordCapture(cmd, src.Resource, src.State, new CaptureFrameMeta(42));
                 Assert.NotNull(unsubmitted);
                 Assert.Equal(1, readback.AwaitingSignalCount);
 

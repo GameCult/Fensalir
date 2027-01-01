@@ -365,6 +365,12 @@ public static class AudioDecoder
                     throw new InvalidDataException("WAVE_FORMAT_EXTENSIBLE 'fmt ' chunk is truncated.");
                 }
 
+                var cbSize = BinaryPrimitives.ReadUInt16LittleEndian(fmt.Slice(16, 2));
+                if (cbSize < 22)
+                {
+                    throw new InvalidDataException($"WAVE_FORMAT_EXTENSIBLE cbSize ({cbSize}) must be at least 22.");
+                }
+
                 var subFormat = new Guid(fmt.Slice(24, 16));
                 if (subFormat == SubTypePcm)
                 {
@@ -433,7 +439,7 @@ public static class AudioDecoder
         return value;
     }
 
-    private static AudioClip BuildClipWithChannelFold(float[] interleaved, int sampleRate, int channels)
+    internal static AudioClip BuildClipWithChannelFold(float[] interleaved, int sampleRate, int channels)
     {
         if (channels is 1 or 2)
         {
@@ -442,9 +448,52 @@ public static class AudioDecoder
 
         var frameCount = interleaved.Length / channels;
         var stereo = new float[frameCount * 2];
-        // Clean stereo fold for multichannel (>2ch) streams: even channels contribute to L,
-        // odd channels contribute to R, center channel (index 2 when >=3) splits evenly.
-        var norm = 2.0f / channels;
+        const float centerWeight = 0.70710677f;
+
+        if (channels == 6)
+        {
+            // Standard 5.1 layout: 0=FL, 1=FR, 2=FC, 3=LFE, 4=BL/SL, 5=BR/SR.
+            // Fold LFE equally (0.5/0.5) and normalize by total channel weights so correlated full-scale input stays <= 1.0f.
+            const float lfeWeight = 0.5f;
+            const float invTotalWeight = 1.0f / (1.0f + centerWeight + lfeWeight + centerWeight);
+            for (var f = 0; f < frameCount; f++)
+            {
+                var baseIdx = f * 6;
+                var fl = interleaved[baseIdx];
+                var fr = interleaved[baseIdx + 1];
+                var fc = interleaved[baseIdx + 2] * centerWeight;
+                var lfe = interleaved[baseIdx + 3] * lfeWeight;
+                var bl = interleaved[baseIdx + 4] * centerWeight;
+                var br = interleaved[baseIdx + 5] * centerWeight;
+                stereo[f * 2] = (fl + fc + lfe + bl) * invTotalWeight;
+                stereo[f * 2 + 1] = (fr + fc + lfe + br) * invTotalWeight;
+            }
+
+            return new AudioClip(stereo, sampleRate, 2);
+        }
+
+        // General multichannel (>2ch) stereo fold normalized per side so correlated full-scale input stays <= 1.0f.
+        var leftWeightSum = 0.0f;
+        var rightWeightSum = 0.0f;
+        for (var ch = 0; ch < channels; ch++)
+        {
+            if (ch == 2)
+            {
+                leftWeightSum += centerWeight;
+                rightWeightSum += centerWeight;
+            }
+            else if ((ch & 1) == 0)
+            {
+                leftWeightSum += 1.0f;
+            }
+            else
+            {
+                rightWeightSum += 1.0f;
+            }
+        }
+
+        var invLeft = 1.0f / MathF.Max(1.0f, leftWeightSum);
+        var invRight = 1.0f / MathF.Max(1.0f, rightWeightSum);
         for (var f = 0; f < frameCount; f++)
         {
             var baseIdx = f * channels;
@@ -453,10 +502,10 @@ public static class AudioDecoder
             for (var ch = 0; ch < channels; ch++)
             {
                 var s = interleaved[baseIdx + ch];
-                if (channels >= 3 && ch == 2)
+                if (ch == 2)
                 {
-                    left += s * 0.70710677f;
-                    right += s * 0.70710677f;
+                    left += s * centerWeight;
+                    right += s * centerWeight;
                 }
                 else if ((ch & 1) == 0)
                 {
@@ -468,8 +517,8 @@ public static class AudioDecoder
                 }
             }
 
-            stereo[f * 2] = left * norm;
-            stereo[f * 2 + 1] = right * norm;
+            stereo[f * 2] = left * invLeft;
+            stereo[f * 2 + 1] = right * invRight;
         }
 
         return new AudioClip(stereo, sampleRate, 2);

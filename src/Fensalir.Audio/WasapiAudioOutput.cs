@@ -12,6 +12,8 @@ public sealed class WasapiAudioOutput : IDisposable
     private readonly AudioMixer mixer;
     private readonly Thread? thread;
     private float[] scratch = [];
+    private string? lastError;
+    private int outputSampleRate;
     private volatile bool running;
     private volatile bool started;
 
@@ -32,30 +34,49 @@ public sealed class WasapiAudioOutput : IDisposable
             IsBackground = true,
             Name = "Fensalir WASAPI Audio"
         };
+        started = true;
         thread.Start();
     }
 
-    public string? LastError { get; private set; }
+    public string? LastError
+    {
+        get => Volatile.Read(ref lastError);
+        private set => Volatile.Write(ref lastError, value);
+    }
 
-    public int OutputSampleRate { get; private set; }
+    public int OutputSampleRate
+    {
+        get => Volatile.Read(ref outputSampleRate);
+        private set => Volatile.Write(ref outputSampleRate, value);
+    }
 
     public bool IsRunning => running && started;
 
     public void Dispose()
     {
         running = false;
-        if (thread is not null && started)
+        if (thread is not null)
         {
             thread.Join(TimeSpan.FromSeconds(2.0));
         }
+
+        started = false;
     }
 
     [SupportedOSPlatform("windows")]
     private void AudioThread()
     {
-        started = true;
+        if (!running)
+        {
+            return;
+        }
+
         var comInitialized = false;
+        var audioStarted = false;
+        IMMDeviceEnumerator? deviceEnumerator = null;
+        IMMDevice? device = null;
         IAudioClient? audioClient = null;
+        IAudioRenderClient? renderClient = null;
         try
         {
             var hr = CoInitializeEx(IntPtr.Zero, CoInit.Multithreaded);
@@ -65,11 +86,16 @@ public sealed class WasapiAudioOutput : IDisposable
             }
 
             comInitialized = true;
+            if (!running)
+            {
+                return;
+            }
+
             var enumeratorType = Type.GetTypeFromCLSID(MMDeviceEnumeratorClsid, throwOnError: true)
                 ?? throw new InvalidOperationException("MMDeviceEnumerator COM type is not available.");
-            var deviceEnumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
+            deviceEnumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
                 ?? throw new InvalidOperationException("Failed to create MMDeviceEnumerator."));
-            Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Console, out var device));
+            Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Console, out device));
             var audioClientId = typeof(IAudioClient).GUID;
             Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out var audioClientObject));
             audioClient = (IAudioClient)audioClientObject;
@@ -79,6 +105,11 @@ public sealed class WasapiAudioOutput : IDisposable
                 var format = WasapiFormat.FromPointer(mixFormatPointer);
                 OutputSampleRate = format.SampleRate;
                 mixer.SetSampleRate(format.SampleRate);
+
+                if (!running)
+                {
+                    return;
+                }
 
                 Marshal.ThrowExceptionForHR(audioClient.Initialize(
                     AudioClientShareMode.Shared,
@@ -90,9 +121,16 @@ public sealed class WasapiAudioOutput : IDisposable
                 Marshal.ThrowExceptionForHR(audioClient.GetBufferSize(out var bufferFrameCount));
                 var renderClientId = typeof(IAudioRenderClient).GUID;
                 Marshal.ThrowExceptionForHR(audioClient.GetService(ref renderClientId, out var renderClientObject));
-                var renderClient = (IAudioRenderClient)renderClientObject;
+                renderClient = (IAudioRenderClient)renderClientObject;
                 PrimeSilence(renderClient, bufferFrameCount, format);
+
+                if (!running)
+                {
+                    return;
+                }
+
                 Marshal.ThrowExceptionForHR(audioClient.Start());
+                audioStarted = true;
                 Console.WriteLine($"Fensalir WASAPI audio started: {format.SampleRate} Hz, {format.Channels} channels, {format.BitsPerSample}-bit {format.SampleKind}.");
 
                 while (running)
@@ -115,7 +153,11 @@ public sealed class WasapiAudioOutput : IDisposable
                     Thread.Sleep(4);
                 }
 
-                audioClient.Stop();
+                if (audioStarted)
+                {
+                    audioClient.Stop();
+                    audioStarted = false;
+                }
             }
             finally
             {
@@ -129,11 +171,37 @@ public sealed class WasapiAudioOutput : IDisposable
         }
         finally
         {
-            audioClient?.Stop();
+            if (audioStarted && audioClient is not null)
+            {
+                try
+                {
+                    audioClient.Stop();
+                }
+                catch
+                {
+                    // Ignore stop failures during teardown.
+                }
+
+                audioStarted = false;
+            }
+
+            ReleaseComObject(renderClient);
+            ReleaseComObject(audioClient);
+            ReleaseComObject(device);
+            ReleaseComObject(deviceEnumerator);
+
             if (comInitialized)
             {
                 CoUninitialize();
             }
+        }
+    }
+
+    private static void ReleaseComObject(object? comObject)
+    {
+        if (comObject is not null && OperatingSystem.IsWindows() && Marshal.IsComObject(comObject))
+        {
+            Marshal.ReleaseComObject(comObject);
         }
     }
 
@@ -181,7 +249,7 @@ public sealed class WasapiAudioOutput : IDisposable
         }
     }
 
-    private static unsafe void FillFloat32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static unsafe void FillFloat32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
     {
         var output = (float*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
@@ -190,12 +258,12 @@ public sealed class WasapiAudioOutput : IDisposable
             var right = mixed[frame * 2 + 1];
             for (var channel = 0; channel < channels; channel++)
             {
-                *output++ = SampleForChannel(left, right, channel, channels);
+                *output++ = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
             }
         }
     }
 
-    private static unsafe void FillPcm16(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static unsafe void FillPcm16(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
     {
         var output = (short*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
@@ -204,13 +272,13 @@ public sealed class WasapiAudioOutput : IDisposable
             var right = mixed[frame * 2 + 1];
             for (var channel = 0; channel < channels; channel++)
             {
-                var sample = SampleForChannel(left, right, channel, channels);
-                *output++ = (short)Math.Clamp(MathF.Round(sample * short.MaxValue), short.MinValue, short.MaxValue);
+                var sample = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
+                *output++ = (short)Math.Clamp(Math.Round(sample * 32767.0), short.MinValue, short.MaxValue);
             }
         }
     }
 
-    private static unsafe void FillPcm24(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static unsafe void FillPcm24(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
     {
         var output = (byte*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
@@ -219,7 +287,7 @@ public sealed class WasapiAudioOutput : IDisposable
             var right = mixed[frame * 2 + 1];
             for (var channel = 0; channel < channels; channel++)
             {
-                var sample = SampleForChannel(left, right, channel, channels);
+                var sample = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
                 var v = (int)Math.Clamp(Math.Round(sample * 8388607.0), -8388608.0, 8388607.0);
                 *output++ = (byte)v;
                 *output++ = (byte)(v >> 8);
@@ -228,7 +296,7 @@ public sealed class WasapiAudioOutput : IDisposable
         }
     }
 
-    private static unsafe void FillPcm32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static unsafe void FillPcm32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
     {
         var output = (int*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
@@ -237,11 +305,14 @@ public sealed class WasapiAudioOutput : IDisposable
             var right = mixed[frame * 2 + 1];
             for (var channel = 0; channel < channels; channel++)
             {
-                var sample = SampleForChannel(left, right, channel, channels);
-                *output++ = (int)Math.Clamp(Math.Round(sample * int.MaxValue), int.MinValue, int.MaxValue);
+                var sample = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
+                *output++ = (int)Math.Clamp(Math.Round(sample * (double)int.MaxValue), int.MinValue, int.MaxValue);
             }
         }
     }
+
+    private static float SanitizeOutputSample(float s) =>
+        float.IsFinite(s) ? Math.Clamp(s, -1.0f, 1.0f) : 0.0f;
 
     private static unsafe void FillSilence(IntPtr buffer, int frameCount, WasapiFormat format)
     {
@@ -268,23 +339,54 @@ public sealed class WasapiAudioOutput : IDisposable
     {
         public static unsafe WasapiFormat FromPointer(IntPtr pointer)
         {
-            var tag = Marshal.ReadInt16(pointer, 0);
-            var channels = Marshal.ReadInt16(pointer, 2);
+            if (pointer == IntPtr.Zero)
+            {
+                throw new ArgumentException("WASAPI mix format pointer is null.", nameof(pointer));
+            }
+
+            var tag = (ushort)Marshal.ReadInt16(pointer, 0);
+            var channels = (ushort)Marshal.ReadInt16(pointer, 2);
             var sampleRate = Marshal.ReadInt32(pointer, 4);
-            var blockAlign = Marshal.ReadInt16(pointer, 12);
-            var bitsPerSample = Marshal.ReadInt16(pointer, 14);
+            var blockAlign = (ushort)Marshal.ReadInt16(pointer, 12);
+            var bitsPerSample = (ushort)Marshal.ReadInt16(pointer, 14);
+
+            if (channels == 0)
+            {
+                throw new NotSupportedException("WASAPI mix format has 0 channels.");
+            }
+
+            if (sampleRate <= 0)
+            {
+                throw new NotSupportedException($"WASAPI mix format has invalid sample rate: {sampleRate}.");
+            }
+
+            if (bitsPerSample == 0 || bitsPerSample % 8 != 0)
+            {
+                throw new NotSupportedException($"Unsupported WASAPI bitsPerSample: {bitsPerSample}.");
+            }
+
+            if (blockAlign < channels * (bitsPerSample / 8))
+            {
+                throw new NotSupportedException($"Invalid WASAPI blockAlign {blockAlign} for {channels}ch at {bitsPerSample}-bit.");
+            }
 
             WasapiSampleKind kind;
             switch (tag)
             {
-                case WaveFormatIeeeFloat when bitsPerSample == 32:
+                case (ushort)WaveFormatIeeeFloat when bitsPerSample == 32:
                     kind = WasapiSampleKind.Float32;
                     break;
-                case WaveFormatPcm:
+                case (ushort)WaveFormatPcm:
                     kind = PcmKindForBits(bitsPerSample);
                     break;
-                case WaveFormatExtensible:
+                case unchecked((ushort)WaveFormatExtensible):
                 {
+                    var cbSize = (ushort)Marshal.ReadInt16(pointer, 16);
+                    if (cbSize < 22)
+                    {
+                        throw new NotSupportedException($"WAVE_FORMAT_EXTENSIBLE cbSize ({cbSize}) must be at least 22.");
+                    }
+
                     var subFormat = new Guid(new ReadOnlySpan<byte>((void*)(pointer + 24), 16));
                     if (subFormat == SubTypeIeeeFloat && bitsPerSample == 32)
                     {
@@ -302,7 +404,7 @@ public sealed class WasapiAudioOutput : IDisposable
                     break;
                 }
                 default:
-                    throw new NotSupportedException($"Unsupported WASAPI wave format tag 0x{(ushort)tag:X4} ({bitsPerSample}-bit).");
+                    throw new NotSupportedException($"Unsupported WASAPI wave format tag 0x{tag:X4} ({bitsPerSample}-bit).");
             }
 
             return new WasapiFormat(channels, sampleRate, bitsPerSample, blockAlign, kind);

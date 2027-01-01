@@ -53,6 +53,7 @@ public sealed class AudioMixer
 {
     private const float MinPitch = 0.01f;
     private const float MaxPitch = 8.0f;
+    private const float MaxGain = 16.0f;
 
     private readonly object sync = new();
     private readonly VoiceSlot[] slots;
@@ -123,32 +124,23 @@ public sealed class AudioMixer
 
     public void SetMasterGain(float gain)
     {
-        if (!float.IsFinite(gain))
-        {
-            return;
-        }
-
+        var clamped = SanitizeGain(gain);
         lock (sync)
         {
-            masterGain = Math.Max(0.0f, gain);
-            busGains[(int)AudioBus.Master] = masterGain;
+            masterGain = clamped;
+            busGains[(int)AudioBus.Master] = clamped;
         }
     }
 
     public void SetBusGain(AudioBus bus, float gain)
     {
-        if (!float.IsFinite(gain))
-        {
-            return;
-        }
-
         var index = (int)bus;
         if ((uint)index >= (uint)busGains.Length)
         {
             throw new ArgumentOutOfRangeException(nameof(bus));
         }
 
-        var clamped = Math.Max(0.0f, gain);
+        var clamped = SanitizeGain(gain);
         lock (sync)
         {
             busGains[index] = clamped;
@@ -161,9 +153,12 @@ public sealed class AudioMixer
 
     public void SetListener(AudioListener listener)
     {
+        var sanitized = IsFiniteVector(listener.Position)
+            ? listener
+            : listener with { Position = Vector3.Zero };
         lock (sync)
         {
-            this.listener = listener;
+            this.listener = sanitized;
         }
     }
 
@@ -195,14 +190,14 @@ public sealed class AudioMixer
             slot.PlayOrder = ++playSequence;
             slot.Clip = clip;
             slot.FramePosition = 0.0;
-            slot.Gain = float.IsFinite(opt.Gain) ? Math.Max(0.0f, opt.Gain) : 1.0f;
+            slot.Gain = SanitizeGain(opt.Gain);
             slot.Pitch = float.IsFinite(opt.Pitch) ? Math.Clamp(opt.Pitch, MinPitch, MaxPitch) : 1.0f;
             slot.Pan = float.IsFinite(opt.Pan) ? Math.Clamp(opt.Pan, -1.0f, 1.0f) : 0.0f;
             slot.Loop = opt.Loop;
             slot.LoopStartFrame = loopStart;
             slot.LoopEndFrame = loopEnd;
             slot.Bus = opt.Bus;
-            slot.Spatial = opt.Spatial;
+            slot.Spatial = opt.Spatial is { } sp ? SanitizeSpatial(sp) : null;
             slot.UseExplicitStereoGain = false;
             slot.ExplicitLeftGain = 1.0f;
             slot.ExplicitRightGain = 1.0f;
@@ -232,8 +227,8 @@ public sealed class AudioMixer
             throw new ArgumentOutOfRangeException(nameof(bus));
         }
 
-        var safeL = float.IsFinite(leftGain) ? Math.Max(0.0f, leftGain) : 0.0f;
-        var safeR = float.IsFinite(rightGain) ? Math.Max(0.0f, rightGain) : 0.0f;
+        var safeL = SanitizeGain(leftGain);
+        var safeR = SanitizeGain(rightGain);
 
         lock (sync)
         {
@@ -266,11 +261,7 @@ public sealed class AudioMixer
 
     public bool SetGain(AudioVoiceHandle handle, float gain)
     {
-        if (!float.IsFinite(gain))
-        {
-            return false;
-        }
-
+        var clamped = SanitizeGain(gain);
         lock (sync)
         {
             if (!TryGetActiveSlotLocked(handle, out var slot))
@@ -278,7 +269,7 @@ public sealed class AudioMixer
                 return false;
             }
 
-            slot.Gain = Math.Max(0.0f, gain);
+            slot.Gain = clamped;
             return true;
         }
     }
@@ -316,6 +307,8 @@ public sealed class AudioMixer
                 return false;
             }
 
+            slot.UseExplicitStereoGain = false;
+            slot.Spatial = null;
             slot.Pan = Math.Clamp(pan, -1.0f, 1.0f);
             return true;
         }
@@ -323,7 +316,7 @@ public sealed class AudioMixer
 
     public bool SetPosition(AudioVoiceHandle handle, Vector3 worldPosition)
     {
-        if (!float.IsFinite(worldPosition.X) || !float.IsFinite(worldPosition.Y) || !float.IsFinite(worldPosition.Z))
+        if (!IsFiniteVector(worldPosition))
         {
             return false;
         }
@@ -335,8 +328,9 @@ public sealed class AudioMixer
                 return false;
             }
 
+            slot.UseExplicitStereoGain = false;
             slot.Spatial = slot.Spatial is { } existing
-                ? existing with { WorldPosition = worldPosition }
+                ? SanitizeSpatial(existing with { WorldPosition = worldPosition })
                 : new AudioSpatialParams(worldPosition);
             return true;
         }
@@ -540,8 +534,8 @@ public sealed class AudioMixer
 
         if (slot.UseExplicitStereoGain)
         {
-            leftGain = slot.ExplicitLeftGain * busFactor;
-            rightGain = slot.ExplicitRightGain * busFactor;
+            leftGain = slot.ExplicitLeftGain * slot.Gain * busFactor;
+            rightGain = slot.ExplicitRightGain * slot.Gain * busFactor;
             return;
         }
 
@@ -574,12 +568,14 @@ public sealed class AudioMixer
         out float attenuation,
         out float pan)
     {
-        var delta = spatial.WorldPosition - listener.Position;
+        var safeSpatial = SanitizeSpatial(spatial);
+        var listenerPos = IsFiniteVector(listener.Position) ? listener.Position : Vector3.Zero;
+        var delta = safeSpatial.WorldPosition - listenerPos;
         var dist = delta.Length();
 
-        var minD = MathF.Max(0.001f, spatial.MinDistance);
-        var maxD = MathF.Max(minD + 0.001f, spatial.MaxDistance);
-        var rolloff = MathF.Max(0.0f, spatial.Rolloff);
+        var minD = safeSpatial.MinDistance;
+        var maxD = safeSpatial.MaxDistance;
+        var rolloff = safeSpatial.Rolloff;
 
         if (!float.IsFinite(dist) || dist >= maxD)
         {
@@ -611,6 +607,23 @@ public sealed class AudioMixer
         var right = NormalizeSafe(Vector3.Cross(forward, up), Vector3.UnitX);
         var dir = delta / dist;
         pan = Math.Clamp(Vector3.Dot(dir, right), -1.0f, 1.0f);
+    }
+
+    private static float SanitizeGain(float gain) =>
+        float.IsFinite(gain) ? Math.Clamp(gain, 0.0f, MaxGain) : 0.0f;
+
+    private static bool IsFiniteVector(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private static AudioSpatialParams SanitizeSpatial(AudioSpatialParams spatial)
+    {
+        var pos = IsFiniteVector(spatial.WorldPosition) ? spatial.WorldPosition : Vector3.Zero;
+        var minDist = float.IsFinite(spatial.MinDistance) ? MathF.Max(0.001f, spatial.MinDistance) : 1.0f;
+        var maxDist = float.IsFinite(spatial.MaxDistance)
+            ? MathF.Max(minDist + 0.001f, spatial.MaxDistance)
+            : MathF.Max(minDist + 0.001f, 50.0f);
+        var rolloff = float.IsFinite(spatial.Rolloff) ? MathF.Max(0.0f, spatial.Rolloff) : 1.0f;
+        return new AudioSpatialParams(pos, minDist, maxDist, rolloff);
     }
 
     private static Vector3 NormalizeSafe(Vector3 v, Vector3 fallback)

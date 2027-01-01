@@ -350,6 +350,213 @@ public sealed class FensalirAudioTests
         }
     }
 
+    [Fact]
+    public void SpatialParams_NaN_DoesNotPoisonOtherVoices()
+    {
+        var clip = AudioClip.FromMono(Enumerable.Repeat(0.25f, 256).ToArray(), TestSampleRate);
+        var mixer = new AudioMixer(TestSampleRate, masterLimiter: new SoftLimiter(0.95f, 0.99f));
+
+        mixer.SetListener(new AudioListener(
+            new Vector3(float.NaN, 0f, 0f),
+            new Vector3(float.NaN, 0f, -1f),
+            Vector3.UnitY));
+
+        var hBad = mixer.Play(clip, new AudioPlayOptions(
+            Gain: 0.5f,
+            Spatial: new AudioSpatialParams(
+                new Vector3(float.NaN, float.PositiveInfinity, 0f),
+                MinDistance: float.NaN,
+                MaxDistance: float.PositiveInfinity,
+                Rolloff: float.NaN)));
+
+        Assert.False(mixer.SetPosition(hBad, new Vector3(0f, float.NaN, 0f)));
+
+        var hClean = mixer.PlayOneShotStereoGain(clip, 1.0f, 1.0f);
+        Assert.True(mixer.IsPlaying(hClean));
+
+        var buf = new float[64 * 2];
+        mixer.Mix(buf, 64);
+
+        foreach (var s in buf)
+        {
+            Assert.True(float.IsFinite(s));
+        }
+
+        Assert.True(buf[0] >= 0.24f && buf[1] >= 0.24f);
+    }
+
+    [Fact]
+    public void HugeGains_AreClampedAndNeverPoisonMix()
+    {
+        var clip = AudioClip.FromMono(Enumerable.Repeat(0.5f, 256).ToArray(), TestSampleRate);
+        var mixer = new AudioMixer(TestSampleRate);
+
+        mixer.SetMasterGain(1e38f);
+        mixer.SetBusGain(AudioBus.Sfx, 1e38f);
+        var h1 = mixer.Play(clip, new AudioPlayOptions(Gain: 1e38f));
+        var h2 = mixer.PlayOneShotStereoGain(clip, float.PositiveInfinity, 1e38f);
+
+        var buf = new float[32 * 2];
+        mixer.Mix(buf, 32);
+
+        // Ramp down after SetGain(NaN) and SetMasterGain(NaN) -> must not produce +Inf + -Inf = NaN.
+        mixer.SetGain(h1, float.NaN);
+        mixer.SetMasterGain(float.PositiveInfinity);
+        mixer.Mix(buf, 32);
+        mixer.SetMasterGain(float.NaN);
+        mixer.Mix(buf, 32);
+
+        Assert.True(mixer.IsPlaying(h1));
+        Assert.True(mixer.IsPlaying(h2));
+        foreach (var s in buf)
+        {
+            Assert.True(float.IsFinite(s));
+            Assert.InRange(MathF.Abs(s), 0.0f, 0.99f);
+        }
+    }
+
+    [Fact]
+    public void PlayOneShotStereoGain_ThenSetGainPanPosition_UpdatesOutput()
+    {
+        var clip = AudioClip.FromMono(Enumerable.Repeat(0.5f, 512).ToArray(), TestSampleRate);
+        var mixer = new AudioMixer(TestSampleRate, masterLimiter: new SoftLimiter(0.95f, 0.99f));
+
+        var h = mixer.PlayOneShotStereoGain(clip, 0.8f, 0.4f);
+        var buf = new float[16 * 2];
+        mixer.Mix(buf, 16);
+        Assert.InRange(buf[0], 0.399f, 0.401f);
+        Assert.InRange(buf[1], 0.199f, 0.201f);
+
+        // SetGain scales explicit stereo gains without losing left/right ratio.
+        Assert.True(mixer.SetGain(h, 0.5f));
+        mixer.Mix(buf, 16); // transition ramp
+        mixer.Mix(buf, 16); // steady state
+        Assert.InRange(buf[0], 0.199f, 0.201f);
+        Assert.InRange(buf[1], 0.099f, 0.101f);
+
+        // SetPan clears explicit stereo gain mode and uses standard Gain + Pan.
+        Assert.True(mixer.SetPan(h, -1.0f));
+        mixer.Mix(buf, 16);
+        mixer.Mix(buf, 16);
+        Assert.InRange(buf[0], 0.249f, 0.251f);
+        Assert.InRange(buf[1], -1e-5f, 1e-5f);
+
+        // SetPosition clears explicit stereo gain mode and enables 3D spatialization.
+        var h2 = mixer.PlayOneShotStereoGain(clip, 0.8f, 0.4f);
+        Assert.True(mixer.SetPosition(h2, new Vector3(5f, 0f, 0f)));
+        mixer.Stop(h);
+        mixer.Mix(buf, 16);
+        mixer.Mix(buf, 16);
+        Assert.InRange(buf[0], -1e-5f, 1e-5f);
+        Assert.True(buf[1] > 0.05f);
+    }
+
+    [Fact]
+    public void AudioDecoder_ExtensibleCbSizeTooSmall_Throws_And_MultichannelFoldDoesNotClip()
+    {
+        var badExt = BuildWav(1, 44_100, 32, isFloat: true, extensible: true, includeJunkAndInfo: false, [0.25f]);
+        var fmtOffset = FindChunkPayloadOffset(badExt, "fmt "u8);
+        BinaryPrimitives.WriteUInt16LittleEndian(badExt.AsSpan(fmtOffset + 16, 2), 16); // cbSize < 22
+        Assert.Throws<InvalidDataException>(() => AudioDecoder.DecodeWav(badExt));
+
+        // 5.1 full-scale correlated input must stay <= 1.0f on both stereo channels.
+        var clip51 = AudioDecoder.BuildClipWithChannelFold([1f, 1f, 1f, 1f, 1f, 1f], 48_000, 6);
+        Assert.Equal(2, clip51.Channels);
+        Assert.InRange(clip51.Samples.Span[0], 0.99f, 1.0f);
+        Assert.InRange(clip51.Samples.Span[1], 0.99f, 1.0f);
+
+        // 5.1 isolated LFE (channel 3) folds equally to L and R.
+        var clipLfe = AudioDecoder.BuildClipWithChannelFold([0f, 0f, 0f, 1f, 0f, 0f], 48_000, 6);
+        Assert.True(clipLfe.Samples.Span[0] > 0.1f);
+        Assert.InRange(MathF.Abs(clipLfe.Samples.Span[0] - clipLfe.Samples.Span[1]), 0f, 1e-6f);
+
+        // General 4ch full-scale correlated input stays <= 1.0f.
+        var clip4 = AudioDecoder.BuildClipWithChannelFold([1f, 1f, 1f, 1f], 48_000, 4);
+        Assert.InRange(clip4.Samples.Span[0], 0.99f, 1.0f);
+        Assert.InRange(clip4.Samples.Span[1], 0.99f, 1.0f);
+    }
+
+    [Fact]
+    public void WasapiFormat_And_FillPcm_ConversionSanity()
+    {
+        Assert.Throws<ArgumentException>(() => WasapiAudioOutput.WasapiFormat.FromPointer(IntPtr.Zero));
+
+        var fmtBytes = new byte[40];
+        var fmtSpan = fmtBytes.AsSpan();
+        BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(0, 2), -2);
+        BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(2, 2), 2);
+        BinaryPrimitives.WriteInt32LittleEndian(fmtSpan.Slice(4, 4), 48_000);
+        BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(12, 2), 8);
+        BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(14, 2), 32);
+        BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(16, 2), 4); // cbSize < 22
+        new Guid("00000003-0000-0010-8000-00aa00389b71").TryWriteBytes(fmtSpan.Slice(24, 16));
+
+        var fmtPtr = Marshal.AllocHGlobal(40);
+        try
+        {
+            Marshal.Copy(fmtBytes, 0, fmtPtr, 40);
+            Assert.Throws<NotSupportedException>(() => WasapiAudioOutput.WasapiFormat.FromPointer(fmtPtr));
+
+            BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(16, 2), 22);
+            BinaryPrimitives.WriteInt16LittleEndian(fmtSpan.Slice(2, 2), 0); // 0 channels
+            Marshal.Copy(fmtBytes, 0, fmtPtr, 40);
+            Assert.Throws<NotSupportedException>(() => WasapiAudioOutput.WasapiFormat.FromPointer(fmtPtr));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(fmtPtr);
+        }
+
+        // Fill* conversion sanity for NaN, -2, -1, 0, +1, +2 (3 stereo frames).
+        var input = new[] { float.NaN, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
+        var outPtr = Marshal.AllocHGlobal(6 * 4);
+        try
+        {
+            WasapiAudioOutput.FillFloat32(outPtr, input, 3, 2);
+            var f32 = new float[6];
+            Marshal.Copy(outPtr, f32, 0, 6);
+            Assert.Equal(new[] { 0.0f, -1.0f, -1.0f, 0.0f, 1.0f, 1.0f }, f32);
+
+            WasapiAudioOutput.FillPcm16(outPtr, input, 3, 2);
+            var i16 = new short[6];
+            Marshal.Copy(outPtr, i16, 0, 6);
+            Assert.Equal(new short[] { 0, -32767, -32767, 0, 32767, 32767 }, i16);
+
+            WasapiAudioOutput.FillPcm24(outPtr, input, 3, 2);
+            var b24 = new byte[18];
+            Marshal.Copy(outPtr, b24, 0, 18);
+            Assert.Equal(0, ReadSigned24(b24.AsSpan(0, 3)));
+            Assert.Equal(-8388607, ReadSigned24(b24.AsSpan(3, 3)));
+            Assert.Equal(8388607, ReadSigned24(b24.AsSpan(12, 3)));
+            Assert.Equal(8388607, ReadSigned24(b24.AsSpan(15, 3)));
+
+            WasapiAudioOutput.FillPcm32(outPtr, input, 3, 2);
+            var i32 = new int[6];
+            Marshal.Copy(outPtr, i32, 0, 6);
+            Assert.Equal(0, i32[0]);
+            Assert.Equal(-int.MaxValue, i32[1]);
+            Assert.Equal(-int.MaxValue, i32[2]);
+            Assert.Equal(0, i32[3]);
+            Assert.Equal(int.MaxValue, i32[4]);
+            Assert.Equal(int.MaxValue, i32[5]);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(outPtr);
+        }
+    }
+
+    private static int ReadSigned24(ReadOnlySpan<byte> b)
+    {
+        var v = b[0] | (b[1] << 8) | (b[2] << 16);
+        if ((v & 0x800000) != 0)
+        {
+            v |= unchecked((int)0xFF000000);
+        }
+
+        return v;
+    }
+
     private static void AssertDecodedSine440(AudioClip clip)
     {
         Assert.Equal(44_100, clip.SampleRate);

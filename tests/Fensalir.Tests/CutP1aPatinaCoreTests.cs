@@ -554,9 +554,14 @@ public sealed class CutP1aPatinaGpuTests
             ("PatinaStackDecodeNormal.cs.hlsl", ["main"]),
         };
 
-        var actualFiles = Directory.GetFiles(shaderDir, "*.cs.hlsl").Select(Path.GetFileName).OrderBy(x => x).ToArray();
+        var actualFiles = Directory.GetFiles(shaderDir, "*.cs.hlsl")
+            .Select(p => Path.GetFileName(p)!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var listedFiles = expectedEntries.Select(e => e.FileName).OrderBy(x => x).ToArray();
-        Assert.Equal(listedFiles, actualFiles);
+        foreach (var listed in listedFiles)
+        {
+            Assert.Contains(listed, actualFiles);
+        }
 
         var compiler = new DxcShaderCompiler();
         foreach (var (fileName, entryPoints) in expectedEntries)

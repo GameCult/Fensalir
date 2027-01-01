@@ -311,13 +311,14 @@ public sealed class Cut3cRigidDebrisTests
                 maxLife: 5.0f),
         };
 
+        var noDem = RigidDebrisDemConfig.Disabled;
         using var obbDeflectRb = CreateReadback(device.Device, stateStride);
         for (var f = 0; f < 25; f++)
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? shotSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
-            debrisPass.RecordStep(cmd, slot.Index, batch, staticCollider, dt, (f + 1) * dt, in RigidDebrisDemConfig.Disabled, groundY: -1e5f, gravity: 0f);
+            debrisPass.RecordStep(cmd, slot.Index, batch, staticCollider, dt, (f + 1) * dt, in noDem, groundY: -1e5f, gravity: 0f);
             if (f == 24)
             {
                 debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
@@ -348,7 +349,7 @@ public sealed class Cut3cRigidDebrisTests
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? wakeSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
-            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in RigidDebrisDemConfig.Disabled, groundY: 0f, gravity: -20f);
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in noDem, groundY: 0f, gravity: -20f);
             if (f == 15)
             {
                 debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
@@ -375,7 +376,7 @@ public sealed class Cut3cRigidDebrisTests
                     restitution: 0.4f,
                     friction: 0.5f),
             };
-            debrisPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, mover, dt, (17 + f) * dt, in RigidDebrisDemConfig.Disabled, groundY: 0f, gravity: -20f);
+            debrisPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, mover, dt, (17 + f) * dt, in noDem, groundY: 0f, gravity: -20f);
             if (f == 5)
             {
                 debrisPass.StateBuffer.Transition(cmd, ResourceStates.CopySource);
@@ -408,7 +409,7 @@ public sealed class Cut3cRigidDebrisTests
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            wrapPass.RecordStep(cmd, slot.Index, wrapSpawns, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 0.02f, 0.02f, in RigidDebrisDemConfig.Disabled, groundY: 0f);
+            wrapPass.RecordStep(cmd, slot.Index, wrapSpawns, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 0.02f, 0.02f, in noDem, groundY: 0f);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyBufferRegion(wrapAliveRb, 0, wrapPass.IndirectArgsBuffer.Resource, 0, argsSize);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);
@@ -419,7 +420,7 @@ public sealed class Cut3cRigidDebrisTests
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            wrapPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 1.5f, 1.52f, in RigidDebrisDemConfig.Disabled, groundY: 0f);
+            wrapPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 1.5f, 1.52f, in noDem, groundY: 0f);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyBufferRegion(wrapDeadRb, 0, wrapPass.IndirectArgsBuffer.Resource, 0, argsSize);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);
@@ -492,12 +493,13 @@ public sealed class Cut3cRigidDebrisTests
                 heatGlow: 0f,
                 seed: 10u),
         };
+        var noDem = RigidDebrisDemConfig.Disabled;
         for (var f = 0; f < 10; f++)
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? sleepSpawn.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
-            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in RigidDebrisDemConfig.Disabled, groundY: -3.0f, gravity: -20f);
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (f + 1) * dt, in noDem, groundY: -3.0f, gravity: -20f);
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
@@ -572,7 +574,7 @@ public sealed class Cut3cRigidDebrisTests
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
             var batch = f == 0 ? activeSpawns.AsSpan() : ReadOnlySpan<RigidDebrisSpawnGpu>.Empty;
-            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (11 + f) * dt, in RigidDebrisDemConfig.Disabled, groundY: -100f, gravity: 0f);
+            debrisPass.RecordStep(cmd, slot.Index, batch, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, dt, (11 + f) * dt, in noDem, groundY: -100f, gravity: 0f);
 
             if (f == 5)
             {

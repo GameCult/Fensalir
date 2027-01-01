@@ -11,7 +11,7 @@ struct ShadowRootConstants
     uint SamplerIdx;
     uint FirstIndex;
     uint BaseInstance;
-    uint Pad0;
+    uint ActiveVerse;
 };
 
 ConstantBuffer<ShadowRootConstants> gRoot : register(b0);
@@ -29,7 +29,7 @@ struct PbrInstance
     row_major float4x4 PrevWorld;
     row_major float4x4 NormalMatrix;
     uint MaterialIndex;
-    uint Pad0;
+    uint VerseMask;
     uint Pad1;
     uint Pad2;
 };
@@ -43,13 +43,21 @@ struct VsOut
 
 VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 {
+    StructuredBuffer<PbrInstance> instances = ResourceDescriptorHeap[gRoot.InstanceSrv];
+    PbrInstance inst = instances[gRoot.BaseInstance + instanceId];
+
+    if (gRoot.ActiveVerse != 0xffffffffu && (inst.VerseMask & (1u << (gRoot.ActiveVerse & 31u))) == 0u)
+    {
+        VsOut emptyOut = (VsOut)0;
+        emptyOut.Position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return emptyOut;
+    }
+
     StructuredBuffer<uint> indices = ResourceDescriptorHeap[gRoot.IndexSrv];
     StructuredBuffer<PbrVertex> vertices = ResourceDescriptorHeap[gRoot.VertexSrv];
-    StructuredBuffer<PbrInstance> instances = ResourceDescriptorHeap[gRoot.InstanceSrv];
 
     uint idx = indices[gRoot.FirstIndex + vertexId];
     PbrVertex v = vertices[idx];
-    PbrInstance inst = instances[gRoot.BaseInstance + instanceId];
 
     float4 worldPos = mul(float4(v.Position, 1.0f), inst.World);
 

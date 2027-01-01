@@ -13,7 +13,7 @@ struct ShadowRootConstants
     uint SamplerIdx;
     uint FirstIndex;
     uint BaseInstance;
-    uint Pad0;
+    uint ActiveVerse;
 };
 
 ConstantBuffer<ShadowRootConstants> gRoot : register(b0);

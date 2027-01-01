@@ -1,5 +1,5 @@
 // SM 6.6 Bindless Instanced PBR Mesh Vertex Shader
-// Uses compact 12-DWORD root constants ONLY + ResourceDescriptorHeap vertex pulling.
+// Uses compact 16-DWORD root constants ONLY + ResourceDescriptorHeap vertex pulling.
 // Supports both direct draws (IndirectMode == 0) and ExecuteIndirect heterogeneous draws (IndirectMode == 1).
 
 struct PbrRootConstants
@@ -15,7 +15,11 @@ struct PbrRootConstants
     uint FirstIndex;       // 8 (direct)
     uint BaseInstance;     // 9 (direct or written per-draw by ExecuteIndirect)
     uint IndirectMode;     // 10 (0 = direct, 1 = indirect)
-    uint Pad0;             // 11
+    uint ActiveVerse;      // 11 (0xffffffffu = bypass verse mask filtering)
+    uint VerseIdSrv;       // 12
+    uint PortalBufferSrv;  // 13
+    uint Pad0;             // 14
+    uint Pad1;             // 15
 };
 
 ConstantBuffer<PbrRootConstants> gRoot : register(b0);
@@ -45,7 +49,7 @@ struct PbrInstance
     row_major float4x4 PrevWorld;
     row_major float4x4 NormalMatrix;
     uint MaterialIndex;
-    uint Pad0;
+    uint VerseMask;
     uint Pad1;
     uint Pad2;
 };
@@ -71,7 +75,7 @@ struct IndirectInstanceGpu
     float BoundsRadius;
     uint MeshIndex;
     uint MaterialIndex;
-    uint Pad0;
+    uint VerseMask;
     uint Pad1;
 };
 
@@ -98,6 +102,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     uint materialSrv = gRoot.MaterialSrv;
     uint firstIndex = gRoot.FirstIndex;
     uint materialIndex = 0u;
+    uint verseMask = 0xffffffffu;
     float4x4 world;
     float4x4 prevWorld;
     float4x4 normalMat;
@@ -114,6 +119,7 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
         materialSrv = tpl.MaterialSrv;
         firstIndex = tpl.FirstIndex;
         materialIndex = inst.MaterialIndex;
+        verseMask = inst.VerseMask;
         world = inst.Model;
         prevWorld = inst.PrevModel;
         normalMat = inst.NormalMatrix;
@@ -123,9 +129,17 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
         StructuredBuffer<PbrInstance> instances = ResourceDescriptorHeap[gRoot.InstanceSrv];
         PbrInstance inst = instances[gRoot.BaseInstance + instanceId];
         materialIndex = inst.MaterialIndex;
+        verseMask = inst.VerseMask;
         world = inst.World;
         prevWorld = inst.PrevWorld;
         normalMat = inst.NormalMatrix;
+    }
+
+    if (gRoot.ActiveVerse != 0xffffffffu && (verseMask & (1u << (gRoot.ActiveVerse & 31u))) == 0u)
+    {
+        VsOut emptyOut = (VsOut)0;
+        emptyOut.Position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return emptyOut;
     }
 
     StructuredBuffer<uint> indices = ResourceDescriptorHeap[indexSrv];

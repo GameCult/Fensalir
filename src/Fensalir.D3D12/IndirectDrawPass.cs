@@ -30,7 +30,7 @@ public struct IndirectInstanceGpu
     public float BoundsRadius;
     public uint MeshIndex;
     public uint MaterialIndex;
-    public uint Pad0;
+    public uint VerseMask;
     public uint Pad1;
 }
 

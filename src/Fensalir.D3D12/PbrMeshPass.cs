@@ -104,8 +104,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly BindlessSrv[] frameCameraSrvs;
     private readonly ID3D12Resource?[] frameLightingBuffers;
     private readonly BindlessSrv[] frameLightingSrvs;
+    private readonly int[] instanceWriteOffsets;
+    private readonly int[] passWriteSlices;
     private readonly int frameCount;
     private readonly int instanceCapacity = 4096;
+    private const int MaxPassSlicesPerFrame = 32;
     private bool disposed;
 
     /// <summary>
@@ -149,9 +152,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
         prepassInstanceBuffers = new ID3D12Resource?[frameCount];
         prepassInstanceSrvs = new BindlessSrv[frameCount];
         frameCameraBuffers = new ID3D12Resource?[frameCount];
-        frameCameraSrvs = new BindlessSrv[frameCount];
+        frameCameraSrvs = new BindlessSrv[frameCount * MaxPassSlicesPerFrame];
         frameLightingBuffers = new ID3D12Resource?[frameCount];
-        frameLightingSrvs = new BindlessSrv[frameCount];
+        frameLightingSrvs = new BindlessSrv[frameCount * MaxPassSlicesPerFrame];
+        instanceWriteOffsets = new int[frameCount];
+        passWriteSlices = new int[frameCount];
         Array.Fill(instanceSrvs, BindlessSrv.Invalid);
         Array.Fill(prepassInstanceSrvs, BindlessSrv.Invalid);
         Array.Fill(frameCameraSrvs, BindlessSrv.Invalid);
@@ -320,41 +325,47 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
                 var camBuf = fensalirDevice.Device.CreateCommittedResource(
                     HeapType.Upload,
-                    ResourceDescription.Buffer(camStride),
+                    ResourceDescription.Buffer(camStride * MaxPassSlicesPerFrame),
                     ResourceStates.GenericRead);
                 camBuf.Name = $"Fensalir.PbrFrameCamera[{i}]";
                 frameCameraBuffers[i] = camBuf;
-                frameCameraSrvs[i] = bindless.AllocateSrv(camBuf, new ShaderResourceViewDescription
+                for (var s = 0; s < MaxPassSlicesPerFrame; s++)
                 {
-                    Format = Format.Unknown,
-                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                    Shader4ComponentMapping = ShaderComponentMapping.Default,
-                    Buffer = new BufferShaderResourceView
+                    frameCameraSrvs[i * MaxPassSlicesPerFrame + s] = bindless.AllocateSrv(camBuf, new ShaderResourceViewDescription
                     {
-                        FirstElement = 0,
-                        NumElements = 1,
-                        StructureByteStride = (uint)camStride,
-                    },
-                });
+                        Format = Format.Unknown,
+                        ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                        Shader4ComponentMapping = ShaderComponentMapping.Default,
+                        Buffer = new BufferShaderResourceView
+                        {
+                            FirstElement = (uint)s,
+                            NumElements = 1,
+                            StructureByteStride = (uint)camStride,
+                        },
+                    });
+                }
 
                 var flBuf = fensalirDevice.Device.CreateCommittedResource(
                     HeapType.Upload,
-                    ResourceDescription.Buffer(flStride),
+                    ResourceDescription.Buffer(flStride * MaxPassSlicesPerFrame),
                     ResourceStates.GenericRead);
                 flBuf.Name = $"Fensalir.FrameLightingData[{i}]";
                 frameLightingBuffers[i] = flBuf;
-                frameLightingSrvs[i] = bindless.AllocateSrv(flBuf, new ShaderResourceViewDescription
+                for (var s = 0; s < MaxPassSlicesPerFrame; s++)
                 {
-                    Format = Format.Unknown,
-                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
-                    Shader4ComponentMapping = ShaderComponentMapping.Default,
-                    Buffer = new BufferShaderResourceView
+                    frameLightingSrvs[i * MaxPassSlicesPerFrame + s] = bindless.AllocateSrv(flBuf, new ShaderResourceViewDescription
                     {
-                        FirstElement = 0,
-                        NumElements = 1,
-                        StructureByteStride = (uint)flStride,
-                    },
-                });
+                        Format = Format.Unknown,
+                        ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                        Shader4ComponentMapping = ShaderComponentMapping.Default,
+                        Buffer = new BufferShaderResourceView
+                        {
+                            FirstElement = (uint)s,
+                            NumElements = 1,
+                            StructureByteStride = (uint)flStride,
+                        },
+                    });
+                }
             }
         }
         catch
@@ -383,8 +394,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public CpuDescriptorHandle AlbedoMetallicRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)(rtvIncrementSize * 3u);
     public CpuDescriptorHandle DepthDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle DepthReadOnlyDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize;
-    public BindlessSrv GetFrameCameraSrv(int frameSlotIndex) => frameCameraSrvs[frameSlotIndex];
-    public BindlessSrv GetFrameLightingSrv(int frameSlotIndex) => frameLightingSrvs[frameSlotIndex];
+    public BindlessSrv GetFrameCameraSrv(int frameSlotIndex) => frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame];
+    public BindlessSrv GetFrameLightingSrv(int frameSlotIndex) => frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame];
 
     public BindlessSrv UpdateFrameLighting(int frameSlotIndex, in FrameLightingDataGpu lighting)
     {
@@ -401,10 +412,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
         {
             buf.Unmap(0, null);
         }
-        return frameLightingSrvs[frameSlotIndex];
+        return frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame];
     }
 
-    public readonly record struct DrawItem(GltfGpuMesh Mesh, Matrix4x4 WorldTransform, Matrix4x4? PrevWorldTransform = null)
+    public readonly record struct DrawItem(
+        GltfGpuMesh Mesh,
+        Matrix4x4 WorldTransform,
+        Matrix4x4? PrevWorldTransform = null,
+        uint VerseMask = uint.MaxValue)
     {
         public Matrix4x4 EffectivePrevWorldTransform => PrevWorldTransform ?? WorldTransform;
     }
@@ -416,10 +431,31 @@ public sealed unsafe class PbrMeshPass : IDisposable
         Matrix4x4 viewProjJittered,
         Vector3 cameraPos,
         Vector2 jitterNdc,
+        Vector2 prevJitterNdc) =>
+        UpdateFrameCameraSlice(
+            frameSlotIndex,
+            0,
+            viewProjUnjittered,
+            prevViewProjUnjittered,
+            viewProjJittered,
+            cameraPos,
+            jitterNdc,
+            prevJitterNdc);
+
+    private BindlessSrv UpdateFrameCameraSlice(
+        int frameSlotIndex,
+        int sliceIndex,
+        Matrix4x4 viewProjUnjittered,
+        Matrix4x4 prevViewProjUnjittered,
+        Matrix4x4 viewProjJittered,
+        Vector3 cameraPos,
+        Vector2 jitterNdc,
         Vector2 prevJitterNdc)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(sliceIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(sliceIndex, MaxPassSlicesPerFrame);
 
         var invViewProjUnjittered = Matrix4x4.Invert(viewProjUnjittered, out var inv)
             ? inv
@@ -440,18 +476,19 @@ public sealed unsafe class PbrMeshPass : IDisposable
         var mapped = (byte*)camBuf.Map<byte>(0);
         try
         {
-            *(PbrFrameCameraGpu*)mapped = cam;
+            ((PbrFrameCameraGpu*)mapped)[sliceIndex] = cam;
         }
         finally
         {
             camBuf.Unmap(0, null);
         }
 
-        return frameCameraSrvs[frameSlotIndex];
+        return frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame + sliceIndex];
     }
 
     private BindlessSrv UploadFrameLighting(
         int frameSlotIndex,
+        int sliceIndex,
         IblResources? ibl,
         BindlessSrv? shadowDataSrv,
         BindlessSrv? aoSrv,
@@ -497,13 +534,13 @@ public sealed unsafe class PbrMeshPass : IDisposable
         var flMapped = (byte*)flBuf.Map<byte>(0);
         try
         {
-            *(FrameLightingDataGpu*)flMapped = fl;
+            ((FrameLightingDataGpu*)flMapped)[sliceIndex] = fl;
         }
         finally
         {
             flBuf.Unmap(0, null);
         }
-        return frameLightingSrvs[frameSlotIndex];
+        return frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame + sliceIndex];
     }
 
     /// <summary>
@@ -516,7 +553,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         int frameSlotIndex,
         Matrix4x4 viewProj,
         IReadOnlyList<DrawItem> drawItems,
-        bool transitionForComputeRead = true)
+        bool transitionForComputeRead = true,
+        uint activeVerse = uint.MaxValue)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -546,6 +584,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     PrevWorld = prevWorld,
                     NormalMatrix = Matrix4x4.Identity,
                     MaterialIndex = sub.MaterialIndex,
+                    VerseMask = item.VerseMask,
                 });
 
                 if (sub.DoubleSided || sub.AlphaMode == 1u)
@@ -607,6 +646,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     SamplerIdx = anisoWrapSampler.Index,
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
+                    ActiveVerse = activeVerse,
                 };
                 commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
@@ -628,6 +668,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     SamplerIdx = anisoWrapSampler.Index,
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
+                    ActiveVerse = activeVerse,
                 };
                 commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
@@ -672,8 +713,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         var rc = new PbrRootConstants
         {
-            FrameCameraSrv = frameCameraSrvs[frameSlotIndex].Index,
-            FrameLightingSrv = frameLightingSrvs[frameSlotIndex].Index,
+            FrameCameraSrv = frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame].Index,
+            FrameLightingSrv = frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame].Index,
             VertexSrv = indirectPass.GetTemplateSrv(frameSlotIndex).Index,
             IndexSrv = 0u,
             MaterialSrv = 0u,
@@ -683,8 +724,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
             FirstIndex = 0u,
             BaseInstance = 0u,
             IndirectMode = 1u,
+            ActiveVerse = uint.MaxValue,
+            VerseIdSrv = uint.MaxValue,
+            PortalBufferSrv = uint.MaxValue,
         };
-        commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
+        commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
         commandList.ExecuteIndirect(
             indirectPass.CommandSignature,
             maxCommandCount,
@@ -724,15 +768,34 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? heightOccSrv = null,
         Vector2 skyVisWorldMinXZ = default,
         Vector2 skyVisWorldSizeXZ = default,
-        Vector3? iblTint = null)
+        Vector3? iblTint = null,
+        uint activeVerse = uint.MaxValue,
+        BindlessSrv? verseIdSrv = null,
+        BindlessSrv? portalBufferSrv = null,
+        bool clearTargets = true)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
         var instBuf = instanceBuffers[frameSlotIndex]!;
         var instSrv = instanceSrvs[frameSlotIndex];
 
-        var camSrv = UpdateFrameCamera(
+        if (clearTargets)
+        {
+            instanceWriteOffsets[frameSlotIndex] = 0;
+            passWriteSlices[frameSlotIndex] = 0;
+        }
+
+        var passSlice = passWriteSlices[frameSlotIndex];
+        if (passSlice >= MaxPassSlicesPerFrame)
+        {
+            throw new InvalidOperationException(
+                $"PbrMeshPass per-frame pass count exceeds MaxPassSlicesPerFrame ({MaxPassSlicesPerFrame}).");
+        }
+        passWriteSlices[frameSlotIndex] = passSlice + 1;
+
+        var camSrv = UpdateFrameCameraSlice(
             frameSlotIndex,
+            passSlice,
             viewProj,
             prevViewProj ?? viewProj,
             viewProjJittered ?? viewProj,
@@ -742,6 +805,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         var flSrv = UploadFrameLighting(
             frameSlotIndex,
+            passSlice,
             ibl,
             shadowDataSrv,
             aoSrv,
@@ -757,6 +821,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             skyVisWorldSizeXZ,
             iblTint);
 
+        var baseInstanceOffset = instanceWriteOffsets[frameSlotIndex];
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
         var doubleSidedCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 2);
@@ -771,13 +836,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     ? Matrix4x4.Transpose(inv)
                     : Matrix4x4.Identity;
 
-                var baseInst = (uint)instances.Count;
+                var baseInst = (uint)(baseInstanceOffset + instances.Count);
                 instances.Add(new PbrInstanceGpu
                 {
                     World = world,
                     PrevWorld = prevWorld,
                     NormalMatrix = normalMat,
                     MaterialIndex = sub.MaterialIndex,
+                    VerseMask = item.VerseMask,
                 });
 
                 if (sub.DoubleSided || sub.AlphaMode == 1u)
@@ -791,10 +857,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
             }
         }
 
-        if (instances.Count > instanceCapacity)
+        if (baseInstanceOffset + instances.Count > instanceCapacity)
         {
             throw new InvalidOperationException(
-                $"PbrMeshPass instance count {instances.Count} exceeds capacity {instanceCapacity}.");
+                $"PbrMeshPass instance count {baseInstanceOffset + instances.Count} exceeds capacity {instanceCapacity}.");
         }
 
         if (instances.Count > 0)
@@ -803,12 +869,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
             try
             {
                 var span = CollectionsMarshal.AsSpan(instances);
-                MemoryMarshal.AsBytes(span).CopyTo(new Span<byte>(mapped, span.Length * Unsafe.SizeOf<PbrInstanceGpu>()));
+                var stride = Unsafe.SizeOf<PbrInstanceGpu>();
+                MemoryMarshal.AsBytes(span).CopyTo(new Span<byte>(mapped + baseInstanceOffset * stride, span.Length * stride));
             }
             finally
             {
                 instBuf.Unmap(0, null);
             }
+            instanceWriteOffsets[frameSlotIndex] = baseInstanceOffset + instances.Count;
         }
 
         hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
@@ -830,14 +898,20 @@ public sealed unsafe class PbrMeshPass : IDisposable
         {
             depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
             commandList.OMSetRenderTargets([hdrRtv, velRtv, normRtv, albRtv], dsv);
-            // Reverse-Z clear depth = 0.0f (far plane).
-            commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
+            if (clearTargets)
+            {
+                // Reverse-Z clear depth = 0.0f (far plane).
+                commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 0.0f, 0);
+            }
         }
 
-        commandList.ClearRenderTargetView(hdrRtv, clearColor);
-        commandList.ClearRenderTargetView(velRtv, new Color4(0f, 0f, 0f, 0f));
-        commandList.ClearRenderTargetView(normRtv, new Color4(0f, 0f, 0f, 0f));
-        commandList.ClearRenderTargetView(albRtv, new Color4(0f, 0f, 0f, 0f));
+        if (clearTargets)
+        {
+            commandList.ClearRenderTargetView(hdrRtv, clearColor);
+            commandList.ClearRenderTargetView(velRtv, new Color4(0f, 0f, 0f, 0f));
+            commandList.ClearRenderTargetView(normRtv, new Color4(0f, 0f, 0f, 0f));
+            commandList.ClearRenderTargetView(albRtv, new Color4(0f, 0f, 0f, 0f));
+        }
 
         commandList.RSSetViewport(new Viewport(0, 0, Width, Height, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)Width, (int)Height));
@@ -848,6 +922,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         var activeOpaquePso = usedDepthPrepass ? opaquePrepassShadedPso! : opaquePso!;
         var activeDoubleSidedPso = usedDepthPrepass ? doubleSidedPrepassShadedPso! : doubleSidedPso!;
+        var resolvedVerseIdSrv = verseIdSrv is { IsValid: true } vs ? vs.Index : uint.MaxValue;
+        var resolvedPortalSrv = portalBufferSrv is { IsValid: true } ps ? ps.Index : uint.MaxValue;
 
         if (opaqueCommands.Count > 0)
         {
@@ -867,8 +943,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
                     IndirectMode = 0u,
+                    ActiveVerse = activeVerse,
+                    VerseIdSrv = resolvedVerseIdSrv,
+                    PortalBufferSrv = resolvedPortalSrv,
                 };
-                commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
+                commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
@@ -891,8 +970,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     FirstIndex = sub.FirstIndex,
                     BaseInstance = baseInst,
                     IndirectMode = 0u,
+                    ActiveVerse = activeVerse,
+                    VerseIdSrv = resolvedVerseIdSrv,
+                    PortalBufferSrv = resolvedPortalSrv,
                 };
-                commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
+                commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
@@ -924,8 +1006,21 @@ public sealed unsafe class PbrMeshPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
+        if (clearTargets)
+        {
+            passWriteSlices[frameSlotIndex] = 0;
+        }
+        var passSlice = passWriteSlices[frameSlotIndex];
+        if (passSlice >= MaxPassSlicesPerFrame)
+        {
+            throw new InvalidOperationException(
+                $"PbrMeshPass per-frame pass count exceeds MaxPassSlicesPerFrame ({MaxPassSlicesPerFrame}).");
+        }
+        passWriteSlices[frameSlotIndex] = passSlice + 1;
+
         var flSrv = UploadFrameLighting(
             frameSlotIndex,
+            passSlice,
             ibl,
             shadowDataSrv,
             aoSrv,
@@ -979,7 +1074,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         var rc = new PbrRootConstants
         {
-            FrameCameraSrv = frameCameraSrvs[frameSlotIndex].Index,
+            FrameCameraSrv = frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame].Index,
             FrameLightingSrv = flSrv.Index,
             VertexSrv = indirectPass.GetTemplateSrv(frameSlotIndex).Index,
             IndexSrv = 0u,
@@ -990,8 +1085,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
             FirstIndex = 0u,
             BaseInstance = 0u,
             IndirectMode = 1u,
+            ActiveVerse = uint.MaxValue,
+            VerseIdSrv = uint.MaxValue,
+            PortalBufferSrv = uint.MaxValue,
         };
-        commandList.SetGraphicsRoot32BitConstants(0, 12, &rc, 0);
+        commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
         commandList.ExecuteIndirect(
             indirectPass.CommandSignature,
             maxCommandCount,
@@ -1178,19 +1276,22 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         for (var i = 0; i < frameCount; i++)
         {
-            if (frameLightingSrvs[i].IsValid)
+            for (var s = 0; s < MaxPassSlicesPerFrame; s++)
             {
-                bindless.Free(frameLightingSrvs[i]);
-                frameLightingSrvs[i] = BindlessSrv.Invalid;
+                var idx = i * MaxPassSlicesPerFrame + s;
+                if (frameLightingSrvs[idx].IsValid)
+                {
+                    bindless.Free(frameLightingSrvs[idx]);
+                    frameLightingSrvs[idx] = BindlessSrv.Invalid;
+                }
+                if (frameCameraSrvs[idx].IsValid)
+                {
+                    bindless.Free(frameCameraSrvs[idx]);
+                    frameCameraSrvs[idx] = BindlessSrv.Invalid;
+                }
             }
             frameLightingBuffers[i]?.Dispose();
             frameLightingBuffers[i] = null;
-
-            if (frameCameraSrvs[i].IsValid)
-            {
-                bindless.Free(frameCameraSrvs[i]);
-                frameCameraSrvs[i] = BindlessSrv.Invalid;
-            }
             frameCameraBuffers[i]?.Dispose();
             frameCameraBuffers[i] = null;
 
@@ -1281,7 +1382,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
         public uint FirstIndex;
         public uint BaseInstance;
         public uint IndirectMode;
+        public uint ActiveVerse;
+        public uint VerseIdSrv;
+        public uint PortalBufferSrv;
         public uint Pad0;
+        public uint Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1295,6 +1400,6 @@ public sealed unsafe class PbrMeshPass : IDisposable
         public uint SamplerIdx;
         public uint FirstIndex;
         public uint BaseInstance;
-        public uint Pad0;
+        public uint ActiveVerse;
     }
 }

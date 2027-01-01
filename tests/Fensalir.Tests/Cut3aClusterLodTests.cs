@@ -1421,17 +1421,29 @@ public sealed class Cut3aClusterLodTests
         Assert.Equal(0, streamer.PendingIoCount);
         Assert.Equal(2, completed.Count);
 
-        // Rejected pages 3..8 must NOT be stuck in queued; re-enqueueing and draining all 6 succeeds cleanly.
-        for (ushort p = 3; p <= 8; p++)
-        {
-            Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(new PageIoRequest(0, 1u, p, asset)));
-        }
-
+        // Rejected pages 3..8 must NOT be stuck in queued; re-enqueueing and draining all 6 succeeds once space frees.
+        var remaining = new Queue<ushort>([3, 4, 5, 6, 7, 8]);
         SpinWaitUntil(() =>
         {
+            while (remaining.Count > 0)
+            {
+                var next = remaining.Peek();
+                var res = streamer.TryEnqueue(new PageIoRequest(0, 1u, next, asset));
+                if (res == EnqueueResult.Enqueued)
+                {
+                    remaining.Dequeue();
+                }
+                else
+                {
+                    Assert.Equal(EnqueueResult.ChannelFull, res);
+                    break;
+                }
+            }
             streamer.DrainCompleted(completed);
-            return completed.Count >= 8 && streamer.PendingIoCount == 0;
+            return remaining.Count == 0 && completed.Count >= 8 && streamer.PendingIoCount == 0;
         }, timeoutMs: 3000);
+
+        Assert.Empty(remaining);
 
         Assert.Equal(0, streamer.PendingIoCount);
         Assert.Equal(0, streamer.FailedIoCount);

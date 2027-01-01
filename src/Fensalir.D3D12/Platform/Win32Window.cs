@@ -46,6 +46,7 @@ public sealed class Win32Window : IDisposable
     private const uint GCS_COMPSTR = 0x0008;
     private const uint GCS_CURSORPOS = 0x0080;
     private const uint GCS_RESULTSTR = 0x0800;
+    private const uint CFS_POINT = 0x0002;
     private const uint CFS_EXCLUDE = 0x0080;
     private const uint CF_UNICODETEXT = 13;
     private const uint GMEM_MOVEABLE = 0x0002;
@@ -816,8 +817,6 @@ public sealed class Win32Window : IDisposable
             DispatchMessage(ref message);
         }
 
-        gamepadPoller.Poll(input);
-
         if (GetClientRect(Handle, out var rect))
         {
             ClientWidth = Math.Max(1, rect.right - rect.left);
@@ -863,6 +862,7 @@ public sealed class Win32Window : IDisposable
             SyncPointerLockState();
         }
 
+        gamepadPoller.Poll(input);
         return true;
     }
 
@@ -1385,6 +1385,10 @@ public sealed class Win32Window : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ImmSetCompositionWindow(IntPtr hIMC, ref COMPOSITIONFORM lpCompForm);
 
+    [DllImport("imm32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImmSetCandidateWindow(IntPtr hIMC, ref CANDIDATEFORM lpCandidate);
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
@@ -1717,12 +1721,12 @@ public sealed class Win32Window : IDisposable
         }
         else
         {
-            if (input.IsMouseDown(button))
+            var wasDown = input.IsMouseDown(button);
+            input.SetMouseButton(button, false);
+            if (wasDown)
             {
                 ReleaseMouseCapture();
             }
-
-            input.SetMouseButton(button, false);
         }
     }
 
@@ -1763,6 +1767,11 @@ public sealed class Win32Window : IDisposable
     private void OnCaptureChanged()
     {
         captureCount = 0;
+        input.SetMouseButton(MouseButton.Left, false);
+        input.SetMouseButton(MouseButton.Middle, false);
+        input.SetMouseButton(MouseButton.Right, false);
+        input.SetMouseButton(MouseButton.XButton1, false);
+        input.SetMouseButton(MouseButton.XButton2, false);
     }
 
     private bool HandleSetCursor(IntPtr lParam)
@@ -1832,6 +1841,12 @@ public sealed class Win32Window : IDisposable
 
     private void HandleImeComposition(IntPtr lParam)
     {
+        if (lParam == IntPtr.Zero)
+        {
+            input.SetImeComposition(string.Empty, null, null, active: false);
+            return;
+        }
+
         var flags = lParam.ToInt64();
         var himc = ImmGetContext(Handle);
         if (himc == IntPtr.Zero)
@@ -1891,10 +1906,19 @@ public sealed class Win32Window : IDisposable
             var top = (int)MathF.Round(imeCaretY);
             var width = Math.Max(1, (int)MathF.Round(imeCaretW));
             var height = Math.Max(1, (int)MathF.Round(imeCaretH));
-            var form = new COMPOSITIONFORM
+            var caretPos = new POINT { x = left, y = top + height };
+            var compForm = new COMPOSITIONFORM
             {
+                dwStyle = CFS_POINT,
+                ptCurrentPos = caretPos,
+            };
+            ImmSetCompositionWindow(himc, ref compForm);
+
+            var candidateForm = new CANDIDATEFORM
+            {
+                dwIndex = 0,
                 dwStyle = CFS_EXCLUDE,
-                ptCurrentPos = new POINT { x = left, y = top + height },
+                ptCurrentPos = caretPos,
                 rcArea = new RECT
                 {
                     left = left,
@@ -1903,7 +1927,7 @@ public sealed class Win32Window : IDisposable
                     bottom = top + height,
                 },
             };
-            ImmSetCompositionWindow(himc, ref form);
+            ImmSetCandidateWindow(himc, ref candidateForm);
         }
         finally
         {
@@ -1993,6 +2017,15 @@ public sealed class Win32Window : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct COMPOSITIONFORM
     {
+        public uint dwStyle;
+        public POINT ptCurrentPos;
+        public RECT rcArea;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct CANDIDATEFORM
+    {
+        public uint dwIndex;
         public uint dwStyle;
         public POINT ptCurrentPos;
         public RECT rcArea;

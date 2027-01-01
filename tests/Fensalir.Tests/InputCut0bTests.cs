@@ -375,4 +375,57 @@ public sealed class InputCut0bTests
         Assert.False(input.Ime.Active);
         Assert.Equal(string.Empty, input.Ime.Text);
     }
+
+    [Fact]
+    public void InputState_RepeatWithoutDown_DoesNotTriggerPressed_And_DuplicateMouseDownEmitsOnce()
+    {
+        var input = new InputState();
+
+        input.SetKey(KeyCode.K, true, isRepeat: true);
+        Assert.True(input.IsKeyDown(KeyCode.K));
+        Assert.False(input.IsKeyPressed(KeyCode.K));
+        Assert.Single(input.PendingEvents);
+        Assert.True(input.PendingEvents[0].Repeat);
+
+        input.BeginFrame();
+        input.SetMouseButton(MouseButton.Left, true);
+        input.SetMouseButton(MouseButton.Left, true);
+
+        Assert.True(input.IsMouseDown(MouseButton.Left));
+        Assert.True(input.IsMousePressed(MouseButton.Left));
+        Assert.Single(input.PendingEvents);
+        Assert.Equal(InputEventKind.PointerDown, input.PendingEvents[0].Kind);
+    }
+
+    [Fact]
+    public void XInputGamepadPoller_UnfocusedPollClearsState_And_CandidateFormMatchesWin32Abi()
+    {
+        Assert.Equal(32, Marshal.SizeOf<Win32Window.CANDIDATEFORM>());
+
+        using var poller = new XInputGamepadPoller();
+        var input = new InputState();
+        input.SetFocused(true);
+
+        var rawHeld = new XInputGamepadPoller.XInputGamepad
+        {
+            wButtons = (ushort)GamepadButtons.A,
+            bLeftTrigger = 255,
+            sThumbLX = short.MaxValue,
+        };
+        var activeState = poller.BuildGamepadState(0, connected: true, rawHeld);
+        input.SetGamepad(0, in activeState);
+        Assert.True(input.Gamepads[0].IsConnected);
+        Assert.Equal(GamepadButtons.A, input.Gamepads[0].Buttons);
+
+        // Losing focus and polling clears both InputState gamepad slot and poller's prevButtons
+        input.SetFocused(false);
+        poller.Poll(input);
+        Assert.False(input.Gamepads[0].IsConnected);
+        Assert.Equal(GamepadButtons.None, input.Gamepads[0].Buttons);
+
+        // Refocusing while A is held treats A as freshly pressed (prevButtons was cleared)
+        input.SetFocused(true);
+        var refocusedState = poller.BuildGamepadState(0, connected: true, rawHeld);
+        Assert.Equal(GamepadButtons.A, refocusedState.PressedButtons);
+    }
 }

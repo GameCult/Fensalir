@@ -45,7 +45,18 @@ internal sealed unsafe class XInputGamepadPoller : IDisposable
 
     public void Poll(InputState input)
     {
-        if (disposed || getState == null)
+        if (disposed)
+        {
+            return;
+        }
+
+        if (!input.IsFocused)
+        {
+            ResetState(input);
+            return;
+        }
+
+        if (getState == null)
         {
             return;
         }
@@ -57,6 +68,30 @@ internal sealed unsafe class XInputGamepadPoller : IDisposable
             var connected = result == 0;
             var state = BuildGamepadState((int)slot, connected, rawState.Gamepad);
             input.SetGamepad((int)slot, in state);
+        }
+    }
+
+    internal void ResetState(InputState input)
+    {
+        for (var slot = 0; slot < MaxSlots; slot++)
+        {
+            var previous = prevButtons[slot];
+            prevButtons[slot] = GamepadButtons.None;
+            if (previous != GamepadButtons.None
+                || input.Gamepads[slot].IsConnected
+                || input.Gamepads[slot].Buttons != GamepadButtons.None)
+            {
+                var cleared = new GamepadState(
+                    IsConnected: false,
+                    Buttons: GamepadButtons.None,
+                    PressedButtons: GamepadButtons.None,
+                    ReleasedButtons: previous,
+                    LeftStick: Vector2.Zero,
+                    RightStick: Vector2.Zero,
+                    LeftTrigger: 0.0f,
+                    RightTrigger: 0.0f);
+                input.SetGamepad(slot, in cleared);
+            }
         }
     }
 

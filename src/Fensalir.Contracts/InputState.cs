@@ -182,12 +182,12 @@ public sealed class InputState
     {
         if (isDown)
         {
-            if (!downMouseButtons.Contains(button))
+            if (!downMouseButtons.Add(button))
             {
-                pressedMouseButtons.Add(button);
+                return;
             }
 
-            downMouseButtons.Add(button);
+            pressedMouseButtons.Add(button);
             UpdateMouseButtonMask();
             pendingEvents.Add(new InputEventRecord(
                 InputEventKind.PointerDown,
@@ -213,7 +213,7 @@ public sealed class InputState
     {
         if (isDown)
         {
-            if (!downKeys.Contains(key))
+            if (!isRepeat && !downKeys.Contains(key))
             {
                 pressedKeys.Add(key);
             }

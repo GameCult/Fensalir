@@ -29,6 +29,7 @@ public readonly record struct ThingHostHintsSnapshot(
 
 /// <summary>
 /// Embedded host-rendered region emitted by a Thing 3.0 <c>EmbedNode</c> (<c>THING_BATCH_EMBED</c>).
+/// <see cref="X"/>, <see cref="Y"/>, <see cref="Width"/>, and <see cref="Height"/> are in logical pixels.
 /// </summary>
 public readonly record struct ThingEmbedSlot(
     string SlotKind,

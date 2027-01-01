@@ -61,6 +61,7 @@ public static class FensalirSplashScreen
         var root = new BoxSpec
         {
             Id = "splash-cathedral-root",
+            HitMode = HitMode.Ignore,
             Display = Display.Block,
             Width = w,
             Height = h,
@@ -688,6 +689,7 @@ public static class FensalirSplashScreen
         var root = new BoxSpec
         {
             Id = "splash-fg-root",
+            HitMode = HitMode.Ignore,
             Display = Display.Block,
             Width = w,
             Height = h,

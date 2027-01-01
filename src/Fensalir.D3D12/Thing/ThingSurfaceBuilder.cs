@@ -171,6 +171,12 @@ public sealed class ThingSurfaceBuilder
         public static Edges Uniform(double v) => new(v, v, v, v);
     }
 
+    public readonly record struct InsetSpec(double? Top = null, double? Right = null, double? Bottom = null, double? Left = null)
+    {
+        public static InsetSpec Auto => default;
+        public static implicit operator InsetSpec(Edges e) => new(e.Top, e.Right, e.Bottom, e.Left);
+    }
+
     public readonly record struct AssetEntrySpec(string Id, string MediaType, string Uri, int Width, int Height);
 
     public readonly record struct PathOp
@@ -226,7 +232,7 @@ public sealed class ThingSurfaceBuilder
     public abstract class NodeSpec
     {
         public string Id { get; init; } = string.Empty;
-        public HitMode HitMode { get; init; } = HitMode.Ignore;
+        public HitMode HitMode { get; init; } = HitMode.Auto;
     }
 
     public sealed class BoxSpec : NodeSpec
@@ -239,7 +245,7 @@ public sealed class ThingSurfaceBuilder
         public double Gap { get; init; }
         public Edges Padding { get; init; } = Edges.Zero;
         public Edges Margin { get; init; } = Edges.Zero;
-        public Edges Inset { get; init; } = Edges.Zero;
+        public InsetSpec Inset { get; init; } = InsetSpec.Auto;
         public Align AlignItems { get; init; } = Align.Auto;
         public Align JustifyContent { get; init; } = Align.Auto;
         public FillPaint? Background { get; init; }
@@ -311,6 +317,7 @@ public sealed class ThingSurfaceBuilder
         var root = new BoxSpec
         {
             Id = "hud-card",
+            HitMode = HitMode.Ignore,
             Display = Display.Flex,
             Direction = Direction.Column,
             Gap = gap,
@@ -389,11 +396,12 @@ public sealed class ThingSurfaceBuilder
         var box = new BoxSpec
         {
             Id = id,
+            HitMode = HitMode.Auto,
             Display = Display.Block,
             Position = Position.Absolute,
             Width = width,
             Height = height,
-            Inset = new Edges(Top: top, Right: 0.0, Bottom: 0.0, Left: left),
+            Inset = new InsetSpec(Top: top, Left: left),
             Role = Role.Group,
         };
         box.Children.Add(child);
@@ -637,18 +645,11 @@ public sealed class ThingSurfaceBuilder
         WriteOptSize2(w, null, null); // min_size
         WriteOptSize2(w, null, null); // max_size
         WriteUnitUnion(w, (uint)b.Position);
-        if (b.Position == Position.Relative && b.Inset == Edges.Zero)
-        {
-            w.Array(4);
-            w.Nil();
-            w.Nil();
-            w.Nil();
-            w.Nil();
-        }
-        else
-        {
-            WriteEdges(w, b.Inset);
-        }
+        w.Array(4);
+        WriteOptDimPx(w, b.Inset.Top);
+        WriteOptDimPx(w, b.Inset.Right);
+        WriteOptDimPx(w, b.Inset.Bottom);
+        WriteOptDimPx(w, b.Inset.Left);
         WriteUnitUnion(w, 0); // Overflow::Visible
         WriteUnitUnion(w, (uint)b.AlignItems);
         WriteUnitUnion(w, 0); // align_self: Auto
@@ -782,6 +783,18 @@ public sealed class ThingSurfaceBuilder
         w.UInt((uint)DimensionKind.Px);
         w.Array(1);
         WriteValFiniteF64(w, px);
+    }
+
+    private static void WriteOptDimPx(MsgPackWriter w, double? px)
+    {
+        if (px.HasValue)
+        {
+            WriteDimPx(w, px.Value);
+        }
+        else
+        {
+            w.Nil();
+        }
     }
 
     private static void WriteDimAuto(MsgPackWriter w)

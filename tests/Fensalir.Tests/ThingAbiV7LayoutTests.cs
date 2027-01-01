@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Fensalir.Contracts.Input;
@@ -305,6 +306,59 @@ public sealed class ThingAbiV7LayoutTests
         Assert.Equal(6, arcFields.Length);
         AssertValConst(arcFields[4], Math.PI); // end_rad: ValFiniteF64
         AssertValConst(arcFields[5], 2.5);     // stroke_width: ValFiniteF64
+
+        // PlaceAbsolute: HitMode.Auto, Right and Bottom InsetVal are Nil (auto)
+        var absNode = ThingSurfaceBuilder.PlaceAbsolute(
+            "abs-wrap",
+            12.0,
+            24.0,
+            100.0,
+            50.0,
+            new ThingSurfaceBuilder.BoxSpec { Id = "abs-child" });
+        var absDoc = AsArr(DecodeMsgPack(ThingSurfaceBuilder.BuildSurface("test.provider", "abs", 1, "Abs", absNode)));
+        var absBox = AsArr(AsArr(absDoc[4])[1]);
+        var absCommon = AsArr(absBox[0]);
+        AssertUnitUnion(absCommon[5], (ulong)ThingSurfaceBuilder.HitMode.Auto);
+        var absInset = AsArr(AsArr(absBox[1])[10]);
+        Assert.NotNull(absInset[0]); // Top
+        Assert.Null(absInset[1]);    // Right (auto)
+        Assert.Null(absInset[2]);    // Bottom (auto)
+        Assert.NotNull(absInset[3]); // Left
+    }
+
+    [Fact]
+    public void WheelDeltaMapping_NegatesVerticalScrollSign()
+    {
+        var (dxUp, dyUp) = ThingOverlayPass.MapWheelDelta(new Vector2(0.5f, 1.0f));
+        Assert.Equal(0.5f, dxUp);
+        Assert.Equal(-1.0f, dyUp);
+
+        var (dxDown, dyDown) = ThingOverlayPass.MapWheelDelta(new Vector2(-0.25f, -2.0f));
+        Assert.Equal(-0.25f, dxDown);
+        Assert.Equal(2.0f, dyDown);
+
+        var (dxZero, dyZero) = ThingOverlayPass.MapWheelDelta(Vector2.Zero);
+        Assert.Equal(0.0f, dxZero);
+        Assert.Equal(0.0f, dyZero);
+    }
+
+    [Fact]
+    public void ImeComposeCursorMapping_ConvertsUtf16CharIndicesToUtf8ByteOffsets()
+    {
+        var none = ThingOverlayPass.MapImeComposeCursor("abc", null, null);
+        Assert.False(none.HasCursor);
+
+        // "あいう" is 3 UTF-16 chars, 3 UTF-8 bytes each -> char 2 = byte 6, char 3 = byte 9.
+        var cjk = ThingOverlayPass.MapImeComposeCursor("あいう", 2, 3);
+        Assert.True(cjk.HasCursor);
+        Assert.Equal(6u, cjk.StartByteOffset);
+        Assert.Equal(9u, cjk.EndByteOffset);
+
+        // Clamps out-of-range offsets cleanly.
+        var clamped = ThingOverlayPass.MapImeComposeCursor("あいう", -1, 99);
+        Assert.True(clamped.HasCursor);
+        Assert.Equal(0u, clamped.StartByteOffset);
+        Assert.Equal(9u, clamped.EndByteOffset);
     }
 
     private static MsgNode?[] AsArr(MsgNode? node)

@@ -480,13 +480,14 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 }
                 case InputEventKind.Wheel:
                 {
+                    var (dx, dy) = MapWheelDelta(ev.WheelDelta);
                     var ti = new ThingInput
                     {
                         kind = ThingNative.THING_INPUT_WHEEL,
                         x = lx,
                         y = ly,
-                        dx = ev.WheelDelta.X,
-                        dy = ev.WheelDelta.Y,
+                        dx = dx,
+                        dy = dy,
                         modifiers = mods,
                         wheel_unit = ev.WheelIsLines ? ThingNative.THING_WHEEL_LINES : ThingNative.THING_WHEEL_UNITS,
                         buttons = buttons,
@@ -537,9 +538,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 case InputEventKind.Compose:
                 {
                     var text = ev.Text ?? string.Empty;
-                    var hasCursor = ev.CursorStart.HasValue;
-                    var cursorStart = (uint)Math.Max(0, ev.CursorStart ?? 0);
-                    var cursorEnd = (uint)Math.Max((int)cursorStart, ev.CursorEnd ?? (int)cursorStart);
+                    var (hasCursor, cursorStart, cursorEnd) = MapImeComposeCursor(text, ev.CursorStart, ev.CursorEnd);
                     PushUtf8TextInput(
                         ThingNative.THING_INPUT_COMPOSE,
                         text,
@@ -987,10 +986,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             EmbedCallback(
                 commandList,
                 new ThingEmbedSlot(slotKind, slotId, x, y, localW * sx, localH * sy, inst.opacity, inst.clip_id));
-        }
 
-        // Re-assert Thing UI pipeline state after embed callbacks may have mutated root signature / topology / viewport.
-        BindUiPipelineCommon(commandList, dstRtv, fb, in globals);
+            // Re-assert Thing UI pipeline state after each embed callback in case it mutated root signature / topology / viewport.
+            BindUiPipelineCommon(commandList, dstRtv, fb, in globals);
+        }
     }
 
     private void BindUiPipelineCommon(
@@ -1345,6 +1344,27 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         }
 
         return Encoding.UTF8.GetString(gpu->strings_ptr + span.off, (int)span.len);
+    }
+
+    internal static (float Dx, float Dy) MapWheelDelta(Vector2 wheelDelta) =>
+        (wheelDelta.X, wheelDelta.Y == 0.0f ? 0.0f : -wheelDelta.Y);
+
+    internal static (bool HasCursor, uint StartByteOffset, uint EndByteOffset) MapImeComposeCursor(
+        string text,
+        int? cursorStart,
+        int? cursorEnd)
+    {
+        if (!cursorStart.HasValue)
+        {
+            return (false, 0u, 0u);
+        }
+
+        var safeText = text ?? string.Empty;
+        var charStart = Math.Clamp(cursorStart.Value, 0, safeText.Length);
+        var charEnd = Math.Clamp(cursorEnd ?? charStart, charStart, safeText.Length);
+        var byteStart = (uint)Encoding.UTF8.GetByteCount(safeText.AsSpan(0, charStart));
+        var byteEnd = (uint)Encoding.UTF8.GetByteCount(safeText.AsSpan(0, charEnd));
+        return (true, byteStart, byteEnd);
     }
 
     internal static uint MapModifiers(KeyModifiers modifiers)

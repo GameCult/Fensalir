@@ -11,7 +11,7 @@ using Xunit;
 namespace Fensalir.Tests;
 
 [Collection("D3D12Gpu")]
-public sealed unsafe class CutA2aNebulaVolumetricsTests
+public sealed class CutA2aNebulaVolumetricsTests
 {
     [Fact]
     [Trait("Category", "Cpu")]
@@ -440,7 +440,7 @@ public sealed unsafe class CutA2aNebulaVolumetricsTests
         }
 
         using var upload = device.Device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(cursor), ResourceStates.GenericRead);
-        var mapped = (byte*)upload.Map<byte>(0);
+        var mapped = upload.Map<byte>(0, (int)cursor);
         try
         {
             for (var m = 0; m < mipCount; m++)
@@ -449,16 +449,17 @@ public sealed unsafe class CutA2aNebulaVolumetricsTests
                 var mw = (int)fp.Footprint.Width;
                 var mh = (int)fp.Footprint.Height;
                 var pitch = (int)fp.Footprint.RowPitch;
+                var offset = (int)fp.Offset;
                 var (r, g, b, a) = mipColors[m];
                 for (var y = 0; y < mh; y++)
                 {
-                    var rowPtr = mapped + fp.Offset + y * pitch;
+                    var rowSpan = mapped.Slice(offset + y * pitch, mw * 4);
                     for (var x = 0; x < mw; x++)
                     {
-                        rowPtr[x * 4 + 0] = r;
-                        rowPtr[x * 4 + 1] = g;
-                        rowPtr[x * 4 + 2] = b;
-                        rowPtr[x * 4 + 3] = a;
+                        rowSpan[x * 4 + 0] = r;
+                        rowSpan[x * 4 + 1] = g;
+                        rowSpan[x * 4 + 2] = b;
+                        rowSpan[x * 4 + 3] = a;
                     }
                 }
             }
@@ -506,14 +507,14 @@ public sealed unsafe class CutA2aNebulaVolumetricsTests
 
         var fp = GetPlacedFootprint(Format.R8G8B8A8_UNorm, width, height, out var totalBytes);
         using var upload = device.Device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(totalBytes), ResourceStates.GenericRead);
-        var mapped = (byte*)upload.Map<byte>(0);
+        var mapped = upload.Map<byte>(0, (int)totalBytes);
         try
         {
             var rowBytes = (int)(width * 4u);
             var pitch = (int)fp.Footprint.RowPitch;
             for (var y = 0; y < (int)height; y++)
             {
-                rgbaBytes.Slice(y * rowBytes, rowBytes).CopyTo(new Span<byte>(mapped + y * pitch, rowBytes));
+                rgbaBytes.Slice(y * rowBytes, rowBytes).CopyTo(mapped.Slice(y * pitch, rowBytes));
             }
         }
         finally

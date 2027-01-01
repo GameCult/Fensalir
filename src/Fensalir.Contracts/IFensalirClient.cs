@@ -11,6 +11,8 @@ public interface IFensalirClient : IDisposable
 
     FensalirSynthDocument Synth { get; }
 
+    bool WantsPointerLock => false;
+
     void Start();
 
     void Update(float deltaSeconds, InputState input);

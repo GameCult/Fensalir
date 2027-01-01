@@ -26,7 +26,11 @@ public sealed class MinimalClient : IFensalirClient
 
     public void EncodeFrame(IFrameEncoder encoder)
     {
-        _ = timeSeconds;
+        var t = encoder.Context.TimeSeconds;
+        var r = 0.2f + 0.6f * (0.5f + 0.5f * MathF.Sin(t * 2.0f));
+        var g = 0.2f + 0.6f * (0.5f + 0.5f * MathF.Sin(t * 2.0f + 2.0943951f));
+        var b = 0.2f + 0.6f * (0.5f + 0.5f * MathF.Sin(t * 2.0f + 4.1887902f));
+        encoder.ClearColor(r, g, b, 1.0f);
     }
 
     public void FlushState()

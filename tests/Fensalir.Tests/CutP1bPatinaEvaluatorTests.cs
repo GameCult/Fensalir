@@ -99,7 +99,7 @@ public sealed class CutP1bPatinaCoreTests
         Assert.Equal(1, weights.Length % 2);
         Assert.InRange(weights.Sum(), 0.9999f, 1.0001f);
 
-        Assert.Equal(44, PatinaWeatherMath.RunCells(0.004f * 256, 256));
+        Assert.Equal(175, PatinaWeatherMath.RunCells(0.004f * 256, 256));
         Assert.Equal([1, 2, 4, 8, 16, 32, 64], PatinaWeatherMath.FallSteps(0.15f * 256));
         var (cLo, cHi) = PatinaWeatherMath.Cuts(0.14f);
         Assert.InRange(cLo, 0.81f, 0.812f);

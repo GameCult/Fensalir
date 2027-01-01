@@ -90,7 +90,39 @@ struct RestirParamsGpu
     uint FullWidth;
     uint FullHeight;
     uint Scale;
+
+    uint GpuLightBufSrv;
+    uint GpuLightCountSrv;
+    uint GpuLightCapacity;
+    uint PadGpuLight;
 };
+
+uint GetTotalLightCount(RestirParamsGpu p)
+{
+    uint gpuCount = 0u;
+    if (p.GpuLightBufSrv != INVALID_BINDLESS &&
+        p.GpuLightCountSrv != INVALID_BINDLESS &&
+        p.GpuLightCapacity > 0u)
+    {
+        ByteAddressBuffer cntBuf = ResourceDescriptorHeap[p.GpuLightCountSrv];
+        gpuCount = min(cntBuf.Load(0u), p.GpuLightCapacity);
+    }
+    return p.LightCount + gpuCount;
+}
+
+RestirLightGpu LoadLight(uint idx, RestirParamsGpu p, StructuredBuffer<RestirLightGpu> cpuLights)
+{
+    if (idx < p.LightCount)
+    {
+        return cpuLights[idx];
+    }
+    if (p.GpuLightBufSrv == INVALID_BINDLESS)
+    {
+        return (RestirLightGpu)0;
+    }
+    StructuredBuffer<RestirLightGpu> gpuLights = ResourceDescriptorHeap[p.GpuLightBufSrv];
+    return gpuLights[idx - p.LightCount];
+}
 
 uint2 TraceToFullPx(uint2 px, RestirParamsGpu p)
 {
@@ -367,7 +399,8 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint2 fullPx = TraceToFullPx(px, p);
     RWStructuredBuffer<RestirReservoirGpu> spatialOut = ResourceDescriptorHeap[p.SpatialReservoirUav];
 
-    if (p.LightCount == 0u)
+    uint totalLights = GetTotalLightCount(p);
+    if (totalLights == 0u)
     {
         spatialOut[pixelIdx] = EmptyReservoir();
         return;
@@ -407,7 +440,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 V = normalize(cam.CameraPos - worldPos);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
 
-    StructuredBuffer<RestirLightGpu> lights = ResourceDescriptorHeap[gRoot.LightBufSrv];
+    StructuredBuffer<RestirLightGpu> cpuLights = ResourceDescriptorHeap[gRoot.LightBufSrv];
 
     uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (p.FrameIndex * 26699u) ^ 0x9E3779B9u;
     PcgHash(rng);
@@ -415,27 +448,27 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     // 1. Initial candidate sampling (M_init = 8 stratified random candidates).
     RestirReservoirGpu cur = EmptyReservoir();
     uint mInit = INITIAL_CANDIDATES;
-    float sourcePdf = 1.0f / float(p.LightCount);
-    uint baseOffset = PcgHash(rng) % p.LightCount;
-    float stride = float(p.LightCount) / float(mInit);
+    float sourcePdf = 1.0f / float(totalLights);
+    uint baseOffset = PcgHash(rng) % totalLights;
+    float stride = float(totalLights) / float(mInit);
 
     [loop]
     for (uint k = 0u; k < mInit; k++)
     {
         uint candIdx;
-        if (p.LightCount >= mInit)
+        if (totalLights >= mInit)
         {
             uint strataStart = uint(float(k) * stride);
-            uint strataEnd = (k + 1u == mInit) ? p.LightCount : min(uint(float(k + 1u) * stride), p.LightCount);
+            uint strataEnd = (k + 1u == mInit) ? totalLights : min(uint(float(k + 1u) * stride), totalLights);
             uint strataSpan = max(strataEnd - strataStart, 1u);
-            candIdx = (baseOffset + strataStart + (PcgHash(rng) % strataSpan)) % p.LightCount;
+            candIdx = (baseOffset + strataStart + (PcgHash(rng) % strataSpan)) % totalLights;
         }
         else
         {
-            candIdx = PcgHash(rng) % p.LightCount;
+            candIdx = PcgHash(rng) % totalLights;
         }
 
-        RestirLightGpu light = lights[candIdx];
+        RestirLightGpu light = LoadLight(candIdx, p, cpuLights);
         float pHat = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, light);
         float w = pHat / sourcePdf;
         UpdateReservoir(cur, candIdx, w, pHat, rng);
@@ -446,11 +479,11 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
         : 0.0f;
 
     // 2. Visibility test on winning initial candidate so shadowed lights never poison reuse.
-    if (cur.W > 0.0f)
+    if (cur.W > 0.0f && cur.LightIdx < totalLights)
     {
         float bnJitter = SampleBlueNoise(px, p.FrameIndex, p.BlueNoiseSrv);
         float vis = TraceScreenSpaceVisibility(
-            worldPos, N, lights[cur.LightIdx].Position, linearZ,
+            worldPos, N, LoadLight(cur.LightIdx, p, cpuLights).Position, linearZ,
             depthTex, cam, p.ZNear, p.ZFar, p.FullWidth, p.FullHeight, bnJitter);
         if (vis <= 0.0f)
         {
@@ -496,16 +529,21 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                         float mc = float(cur.M);
                         float mt = float(prevR.M);
                         float p_c_yc = cur.TargetPdf;
-                        bool prevValid = prevR.LightIdx < p.LightCount;
+                        bool prevValid = prevR.LightIdx < totalLights;
+                        RestirLightGpu prevLight = (RestirLightGpu)0;
+                        if (prevValid)
+                        {
+                            prevLight = LoadLight(prevR.LightIdx, p, cpuLights);
+                        }
                         float p_c_yt = prevValid
-                            ? EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, lights[prevR.LightIdx])
+                            ? EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, prevLight)
                             : 0.0f;
                         // Re-evaluate p_t_yt in the same current light/frame domain as p_t_yc (under flickering VPLs).
                         float p_t_yt = prevValid
-                            ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, lights[prevR.LightIdx])
+                            ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, prevLight)
                             : 0.0f;
-                        float p_t_yc = (cur.M > 0u && cur.LightIdx < p.LightCount)
-                            ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, lights[cur.LightIdx])
+                        float p_t_yc = (cur.M > 0u && cur.LightIdx < totalLights)
+                            ? EvalTargetPdf(worldPos, prevN, V, albedo, roughness, metallic, LoadLight(cur.LightIdx, p, cpuLights))
                             : 0.0f;
 
                         // Defensive 2-sample pairwise MIS (k = 1 neighbor, denominator k + 1 = 2):
@@ -516,7 +554,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
                         float m_c = 0.5f * (1.0f + ((denomC > 1e-8f) ? ((p_c_yc * mc) / denomC) : 1.0f));
 
                         RestirReservoirGpu combined = EmptyReservoir();
-                        if (IsFinitePositive(cur.W) && p_c_yc > 0.0f && cur.LightIdx < p.LightCount)
+                        if (IsFinitePositive(cur.W) && p_c_yc > 0.0f && cur.LightIdx < totalLights)
                         {
                             UpdateReservoir(combined, cur.LightIdx, m_c * p_c_yc * cur.W, p_c_yc, rng);
                         }
@@ -576,7 +614,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     prevDepthOut[px] = rawDepth;
     prevNormOut[px] = nr;
 
-    if (p.LightCount == 0u || rawDepth <= 1e-6f || dot(nr.xyz, nr.xyz) < 1e-6f)
+    uint totalLights = GetTotalLightCount(p);
+    if (totalLights == 0u || rawDepth <= 1e-6f || dot(nr.xyz, nr.xyz) < 1e-6f)
     {
         if (p.OutputMode != 0u)
         {
@@ -604,7 +643,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 V = normalize(cam.CameraPos - worldPos);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
 
-    StructuredBuffer<RestirLightGpu> lights = ResourceDescriptorHeap[gRoot.LightBufSrv];
+    StructuredBuffer<RestirLightGpu> cpuLights = ResourceDescriptorHeap[gRoot.LightBufSrv];
     StructuredBuffer<RestirReservoirGpu> spatialIn = ResourceDescriptorHeap[p.SpatialReservoirSrv];
 
     uint rng = (px.x * 7919u) ^ (px.y * 6271u) ^ (p.FrameIndex * 40507u) ^ 0xA511E9B3u;
@@ -666,7 +705,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
 
         RestirReservoirGpu nbR = spatialIn[uint(nbPx.y) * p.Width + uint(nbPx.x)];
-        if (nbR.M == 0u || nbR.LightIdx >= p.LightCount)
+        if (nbR.M == 0u || nbR.LightIdx >= totalLights)
         {
             continue;
         }
@@ -705,7 +744,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
             float m_i_count = float(nbR.M);
             mSum += nbR.M;
 
-            float p_c_yi = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, lights[nbR.LightIdx]);
+            float p_c_yi = EvalTargetPdf(worldPos, N, V, albedo, roughness, metallic, LoadLight(nbR.LightIdx, p, cpuLights));
             float p_i_yi = max(nbR.TargetPdf, 0.0f);
             float denomI = p_i_yi * m_i_count + p_c_yi * mc;
             float m_i = (denomI > 1e-8f) ? (invTotal * (p_i_yi * m_i_count) / denomI) : 0.0f;
@@ -715,13 +754,13 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
                 UpdateReservoir(combined, nbR.LightIdx, m_i * p_c_yi * nbR.W, p_c_yi, rng);
             }
 
-            if (canonical.M > 0u && canonical.LightIdx < p.LightCount)
+            if (canonical.M > 0u && canonical.LightIdx < totalLights)
             {
                 float3 nbV = normalize(cam.CameraPos - validWorldPos[i]);
                 float p_i_yc = EvalTargetPdf(
                     validWorldPos[i], validN[i], nbV,
                     validAlbedo[i], validRoughness[i], validMetallic[i],
-                    lights[canonical.LightIdx]);
+                    LoadLight(canonical.LightIdx, p, cpuLights));
                 float denomC = p_c_yc * mc + p_i_yc * m_i_count;
                 m_c_sum += (denomC > 1e-8f) ? ((p_c_yc * mc) / denomC) : 1.0f;
             }
@@ -732,7 +771,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
 
         float m_c = m_c_sum * invTotal;
-        if (IsFinitePositive(canonical.W) && p_c_yc > 0.0f && canonical.LightIdx < p.LightCount)
+        if (IsFinitePositive(canonical.W) && p_c_yc > 0.0f && canonical.LightIdx < totalLights)
         {
             UpdateReservoir(combined, canonical.LightIdx, m_c * p_c_yc * canonical.W, p_c_yc, rng);
         }
@@ -754,9 +793,9 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     //    so occluded spatial-borrowed lights never poison subsequent frames.
     float3 outContrib = float3(0.0f, 0.0f, 0.0f);
     bool wroteContrib = false;
-    if (finalR.W > 0.0f && finalR.LightIdx < p.LightCount)
+    if (finalR.W > 0.0f && finalR.LightIdx < totalLights)
     {
-        RestirLightGpu winLight = lights[finalR.LightIdx];
+        RestirLightGpu winLight = LoadLight(finalR.LightIdx, p, cpuLights);
         float bnVis = SampleBlueNoise(px, p.FrameIndex + 13u, p.BlueNoiseSrv);
         float vis = TraceScreenSpaceVisibility(
             worldPos, N, winLight.Position, linearZ,

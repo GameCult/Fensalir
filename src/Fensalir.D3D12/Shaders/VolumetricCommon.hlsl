@@ -394,6 +394,11 @@ struct VolumetricFrameParams
     uint ResolvedMarchSrv;
     uint ShadowDataSrv;
     uint LightBufferSrv;
+
+    uint FluidScatterSrv;
+    uint FluidSpanSrv;
+    uint FluidPad0;
+    uint FluidPad1;
 };
 
 float SampleBlueNoise(uint2 pixel, uint frameIndex, uint srvIdx)

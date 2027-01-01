@@ -46,10 +46,12 @@ public sealed class GpuFrameReadbackRing : IDisposable
     private readonly AutoResetEvent _fenceEvent = new(false);
 
     private ulong _nextFenceValue = 1;
+    private ID3D12CommandQueue? _submittedQueue;
     private int _head;
     private int _tail;
     private int _occupiedCount;
     private int _bufferSizeInt;
+    private bool _isMapped;
     private bool _disposed;
 
     public GpuFrameReadbackRing(
@@ -74,7 +76,17 @@ public sealed class GpuFrameReadbackRing : IDisposable
         _fence = _device.CreateFence(0, FenceFlags.None);
         _fence.Name = "Fensalir.ReadbackRingFence";
 
-        AllocateSlots(width, height, format);
+        try
+        {
+            ID3D12Resource[] buffers = CreateSlotBuffers(width, height, format, out int bpp, out int rowPitch, out ulong bufferSize);
+            CommitAllocatedSlots(width, height, format, bpp, rowPitch, bufferSize, buffers);
+        }
+        catch
+        {
+            _fence.Dispose();
+            _fenceEvent.Dispose();
+            throw;
+        }
     }
 
     public uint Width { get; private set; }
@@ -186,7 +198,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
         ResourceStates currentState,
         CaptureFrameMeta meta = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(sourceResource);
 
@@ -260,7 +272,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public void MarkSubmitted(ID3D12CommandQueue queue, ReadbackTicket ticket)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(queue);
 
         if ((uint)ticket.SlotIndex >= (uint)_slots.Length)
@@ -275,6 +287,16 @@ public sealed class GpuFrameReadbackRing : IDisposable
                 $"ReadbackTicket (slot={ticket.SlotIndex}, gen={ticket.Generation}) is not awaiting submission (state={slot.State}, currentGen={slot.Generation}).");
         }
 
+        if (_submittedQueue is null)
+        {
+            _submittedQueue = queue;
+        }
+        else if (!ReferenceEquals(_submittedQueue, queue))
+        {
+            throw new InvalidOperationException(
+                "GpuFrameReadbackRing cannot be signaled from multiple different ID3D12CommandQueue instances.");
+        }
+
         ulong value = _nextFenceValue++;
         queue.Signal(_fence, value);
         slot.FenceValue = value;
@@ -286,7 +308,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public int DrainCompleted(CapturedFrameHandler handler)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
         CapturePixelFormat fmt = RequireCapturePixelFormat();
 
@@ -311,7 +333,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public int DrainCompletedRaw(RawCapturedFrameHandler handler)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
 
         int drained = 0;
@@ -336,7 +358,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public bool WaitAndDrainOldest(CapturedFrameHandler handler)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
         CapturePixelFormat fmt = RequireCapturePixelFormat();
 
@@ -355,7 +377,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public bool WaitAndDrainOldestRaw(RawCapturedFrameHandler handler)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
 
         if (_occupiedCount == 0)
@@ -374,7 +396,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public int Flush(CapturedFrameHandler handler)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
         CapturePixelFormat fmt = RequireCapturePixelFormat();
         EnsureNoAwaitingSignalSlots("flush");
@@ -395,7 +417,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public int FlushRaw(RawCapturedFrameHandler handler)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
         EnsureNoAwaitingSignalSlots("flush");
 
@@ -416,11 +438,10 @@ public sealed class GpuFrameReadbackRing : IDisposable
     /// </summary>
     public void Resize(uint width, uint height, Format? format = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureReady();
         EnsureNoAwaitingSignalSlots("resize");
 
         Format targetFormat = format ?? DxgiFormat;
-        _ = GetBytesPerPixel(targetFormat);
         if (width == 0)
         {
             throw new ArgumentOutOfRangeException(nameof(width), width, "Width must be >= 1.");
@@ -431,18 +452,32 @@ public sealed class GpuFrameReadbackRing : IDisposable
             throw new ArgumentOutOfRangeException(nameof(height), height, "Height must be >= 1.");
         }
 
+        _ = GetBytesPerPixel(targetFormat);
+
         if (width == Width && height == Height && targetFormat == DxgiFormat)
         {
             return;
         }
 
-        WaitForAllPendingFences();
+        // Allocate and validate everything into temporary buffers first so a failed Resize leaves the ring intact.
+        ID3D12Resource[] newBuffers = CreateSlotBuffers(width, height, targetFormat, out int bpp, out int rowPitch, out ulong bufferSize);
+        try
+        {
+            WaitForAllPendingFences();
+        }
+        catch
+        {
+            DisposeResourceArray(newBuffers);
+            throw;
+        }
+
         ResetAndDisposeSlotBuffers();
-        AllocateSlots(width, height, targetFormat);
+        CommitAllocatedSlots(width, height, targetFormat, bpp, rowPitch, bufferSize, newBuffers);
     }
 
     public void Dispose()
     {
+        EnsureNotInCallback();
         if (_disposed)
         {
             return;
@@ -463,6 +498,21 @@ public sealed class GpuFrameReadbackRing : IDisposable
         _fenceEvent.Dispose();
     }
 
+    private void EnsureReady()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureNotInCallback();
+    }
+
+    private void EnsureNotInCallback()
+    {
+        if (_isMapped)
+        {
+            throw new InvalidOperationException(
+                "GpuFrameReadbackRing cannot be re-entered while a CapturedFrame callback is active.");
+        }
+    }
+
     private CapturePixelFormat RequireCapturePixelFormat()
     {
         if (PixelFormat is { } fmt)
@@ -474,7 +524,13 @@ public sealed class GpuFrameReadbackRing : IDisposable
             $"Readback ring format '{DxgiFormat}' cannot be represented as CapturePixelFormat. Use *Raw methods instead.");
     }
 
-    private void AllocateSlots(uint width, uint height, Format format)
+    private ID3D12Resource[] CreateSlotBuffers(
+        uint width,
+        uint height,
+        Format format,
+        out int bpp,
+        out int rowPitch,
+        out ulong bufferSize)
     {
         if (width == 0)
         {
@@ -486,14 +542,46 @@ public sealed class GpuFrameReadbackRing : IDisposable
             throw new ArgumentOutOfRangeException(nameof(height), height, "Height must be >= 1.");
         }
 
-        int bpp = GetBytesPerPixel(format);
-        int rowPitch = ComputeAlignedRowPitch(width, format);
-        ulong bufferSize = checked((ulong)rowPitch * height);
+        bpp = GetBytesPerPixel(format);
+        rowPitch = ComputeAlignedRowPitch(width, format);
+        bufferSize = checked((ulong)rowPitch * height);
         if (bufferSize > int.MaxValue)
         {
             throw new ArgumentOutOfRangeException(nameof(height), "Readback buffer byte size exceeds Int32.MaxValue.");
         }
 
+        var buffers = new ID3D12Resource[_slots.Length];
+        try
+        {
+            for (int i = 0; i < buffers.Length; i++)
+            {
+                ID3D12Resource buffer = _device.CreateCommittedResource(
+                    HeapType.Readback,
+                    ResourceDescription.Buffer(bufferSize),
+                    ResourceStates.CopyDest,
+                    null);
+                buffer.Name = $"Fensalir.ReadbackSlot[{i}]";
+                buffers[i] = buffer;
+            }
+
+            return buffers;
+        }
+        catch
+        {
+            DisposeResourceArray(buffers);
+            throw;
+        }
+    }
+
+    private void CommitAllocatedSlots(
+        uint width,
+        uint height,
+        Format format,
+        int bpp,
+        int rowPitch,
+        ulong bufferSize,
+        ID3D12Resource[] buffers)
+    {
         Width = width;
         Height = height;
         DxgiFormat = format;
@@ -505,13 +593,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
 
         for (int i = 0; i < _slots.Length; i++)
         {
-            ID3D12Resource buffer = _device.CreateCommittedResource(
-                HeapType.Readback,
-                ResourceDescription.Buffer(bufferSize),
-                ResourceStates.CopyDest,
-                null);
-            buffer.Name = $"Fensalir.ReadbackSlot[{i}]";
-            _slots[i].Buffer = buffer;
+            _slots[i].Buffer = buffers[i];
             _slots[i].State = SlotState.Empty;
             _slots[i].FenceValue = 0;
             _slots[i].Meta = default;
@@ -520,6 +602,15 @@ public sealed class GpuFrameReadbackRing : IDisposable
         _head = 0;
         _tail = 0;
         _occupiedCount = 0;
+    }
+
+    private static void DisposeResourceArray(ID3D12Resource?[] buffers)
+    {
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            buffers[i]?.Dispose();
+            buffers[i] = null;
+        }
     }
 
     private void ResetAndDisposeSlotBuffers()
@@ -592,6 +683,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
         ReadbackSlot slot = _slots[_head];
         ID3D12Resource buffer = slot.Buffer ?? throw new InvalidOperationException($"Readback slot {_head} has no buffer.");
         ReadOnlySpan<byte> span = buffer.Map<byte>(0, _bufferSizeInt);
+        _isMapped = true;
 
         try
         {
@@ -606,7 +698,8 @@ public sealed class GpuFrameReadbackRing : IDisposable
         }
         finally
         {
-            buffer.Unmap(0, null);
+            _isMapped = false;
+            buffer.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
             ReleaseHeadSlot(slot);
         }
     }
@@ -616,6 +709,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
         ReadbackSlot slot = _slots[_head];
         ID3D12Resource buffer = slot.Buffer ?? throw new InvalidOperationException($"Readback slot {_head} has no buffer.");
         ReadOnlySpan<byte> span = buffer.Map<byte>(0, _bufferSizeInt);
+        _isMapped = true;
 
         try
         {
@@ -623,7 +717,8 @@ public sealed class GpuFrameReadbackRing : IDisposable
         }
         finally
         {
-            buffer.Unmap(0, null);
+            _isMapped = false;
+            buffer.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
             ReleaseHeadSlot(slot);
         }
     }

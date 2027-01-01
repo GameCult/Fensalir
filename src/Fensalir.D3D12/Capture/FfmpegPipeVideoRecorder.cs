@@ -49,15 +49,15 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
         _expectedFrameBytes = checked(_rowBytes * options.Height);
         _leavePipeOpen = false;
 
+        bool hasAudio = ResolveAudioAvailability(options);
+        IReadOnlyList<string> args = BuildFfmpegArguments(options, hasAudio);
+
         CreateDirectoryForFile(_outputPath);
         CreateDirectoryForFile(_logPath);
         if (!string.IsNullOrWhiteSpace(_keyframesDir))
         {
             Directory.CreateDirectory(_keyframesDir);
         }
-
-        bool hasAudio = ResolveAudioAvailability(options);
-        IReadOnlyList<string> args = BuildFfmpegArguments(options, hasAudio);
 
         var psi = new ProcessStartInfo
         {
@@ -215,14 +215,26 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
             return false;
         }
 
-        try
+        string? kfPath = null;
+        if (!string.IsNullOrWhiteSpace(meta.KeyframeFileName) && !string.IsNullOrWhiteSpace(_keyframesDir))
         {
-            if (!string.IsNullOrWhiteSpace(meta.KeyframeFileName) && !string.IsNullOrWhiteSpace(_keyframesDir))
+            kfPath = ResolveSafeKeyframePath(_keyframesDir, meta.KeyframeFileName);
+        }
+
+        if (kfPath is not null)
+        {
+            try
             {
-                string kfPath = Path.Combine(_keyframesDir, meta.KeyframeFileName);
                 SaveKeyframePng(kfPath, tightlyPacked, meta);
             }
+            catch (Exception ex)
+            {
+                Log($"[Capture] Warning: Failed to save milestone PNG keyframe '{kfPath}': {ex.Message}");
+            }
+        }
 
+        try
+        {
             _stdin.Write(tightlyPacked);
             _framesWritten++;
             LogProgressIfNeeded(meta);
@@ -300,19 +312,29 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
         {
             try
             {
-                _stdin.Flush();
-                if (!_leavePipeOpen)
+                try
                 {
-                    _stdin.Close();
-                    _stdin.Dispose();
+                    _stdin.Flush();
                 }
-            }
-            catch (Exception ex)
-            {
-                Log($"[Capture] Warning: Error closing ffmpeg stdin: {ex.Message}");
+                catch (Exception ex)
+                {
+                    Log($"[Capture] Warning: Error flushing ffmpeg stdin: {ex.Message}");
+                }
             }
             finally
             {
+                if (!_leavePipeOpen)
+                {
+                    try
+                    {
+                        _stdin.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"[Capture] Warning: Error disposing ffmpeg stdin: {ex.Message}");
+                    }
+                }
+
                 _stdin = null;
             }
         }
@@ -344,7 +366,10 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
             int stderrTimeoutMs = ToPositiveMilliseconds(_options.StderrDrainTimeout ?? DefaultStderrDrainTimeout);
             try
             {
-                _stderrDrainTask.Wait(stderrTimeoutMs);
+                if (!_stderrDrainTask.Wait(stderrTimeoutMs))
+                {
+                    Log($"[Capture] Warning: ffmpeg stderr drain did not complete within {stderrTimeoutMs} ms.");
+                }
             }
             catch (Exception ex)
             {
@@ -464,6 +489,31 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
     private void Log(string message) => _options.OnLog?.Invoke(message);
 
+    private static string ResolveSafeKeyframePath(string keyframesDir, string keyframeFileName)
+    {
+        if (Path.IsPathRooted(keyframeFileName))
+        {
+            throw new ArgumentException(
+                $"KeyframeFileName must be relative to KeyframesDir, got rooted path '{keyframeFileName}'.",
+                nameof(keyframeFileName));
+        }
+
+        string normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(keyframesDir))
+            + Path.DirectorySeparatorChar;
+        string fullPath = Path.GetFullPath(Path.Combine(keyframesDir, keyframeFileName));
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (!fullPath.StartsWith(normalizedRoot, comparison))
+        {
+            throw new ArgumentException(
+                $"KeyframeFileName '{keyframeFileName}' escapes KeyframesDir.",
+                nameof(keyframeFileName));
+        }
+
+        return fullPath;
+    }
+
     private static void CreateDirectoryForFile(string filePath)
     {
         string? dir = Path.GetDirectoryName(filePath);
@@ -478,9 +528,9 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
         double ms = timeout.TotalMilliseconds;
         if (ms <= 0)
         {
-            return 1;
+            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "Timeout must be > TimeSpan.Zero.");
         }
 
-        return ms >= int.MaxValue ? int.MaxValue : (int)ms;
+        return ms >= int.MaxValue ? int.MaxValue : (int)Math.Ceiling(ms);
     }
 }

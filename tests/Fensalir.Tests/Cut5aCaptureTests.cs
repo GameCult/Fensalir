@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using Fensalir.D3D12;
 using Fensalir.D3D12.Capture;
 using Vortice.Direct3D12;
@@ -92,13 +93,33 @@ public sealed class Cut5aCaptureTests
         var valid = new FfmpegVideoOptions(outPath, 320, 180, Fps: 60);
         Assert.Throws<ArgumentOutOfRangeException>(() => valid with { Width = 319 });
         Assert.Throws<ArgumentOutOfRangeException>(() => valid with { Height = 12 });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FfmpegVideoOptions(outPath, 320, 180, FinishTimeout: TimeSpan.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new FfmpegVideoOptions(outPath, 320, 180, StderrDrainTimeout: TimeSpan.FromMilliseconds(-1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => valid with { FinishTimeout = TimeSpan.FromTicks(-1) });
+        Assert.Throws<ArgumentOutOfRangeException>(() => valid with { StderrDrainTimeout = TimeSpan.Zero });
 
-        var missingRequiredAudio = valid with
+        string missingAudioRoot = Path.Combine(Path.GetTempPath(), "cut5a-missing-audio-" + Guid.NewGuid().ToString("N"));
+        try
         {
-            AudioPath = Path.Combine(Path.GetTempPath(), $"does-not-exist-{Guid.NewGuid():N}.ogg"),
-            RequireAudio = true,
-        };
-        Assert.Throws<FileNotFoundException>(() => new FfmpegPipeVideoRecorder(missingRequiredAudio));
+            var missingRequiredAudio = new FfmpegVideoOptions(
+                OutputPath: Path.Combine(missingAudioRoot, "out", "video.mp4"),
+                Width: 320,
+                Height: 180,
+                Fps: 60,
+                AudioPath: Path.Combine(Path.GetTempPath(), $"does-not-exist-{Guid.NewGuid():N}.ogg"),
+                RequireAudio: true,
+                KeyframesDir: Path.Combine(missingAudioRoot, "kf"),
+                LogPath: Path.Combine(missingAudioRoot, "logs", "ffmpeg.log"));
+            Assert.Throws<FileNotFoundException>(() => new FfmpegPipeVideoRecorder(missingRequiredAudio));
+            Assert.False(Directory.Exists(missingAudioRoot));
+        }
+        finally
+        {
+            if (Directory.Exists(missingAudioRoot))
+            {
+                Directory.Delete(missingAudioRoot, recursive: true);
+            }
+        }
 
         var nullRequiredAudio = valid with { AudioPath = null, RequireAudio = true };
         Assert.Throws<ArgumentException>(() => new FfmpegPipeVideoRecorder(nullRequiredAudio));
@@ -166,7 +187,7 @@ public sealed class Cut5aCaptureTests
         try
         {
             string keyframesDir = Path.Combine(tempDir, "keyframes");
-            var logs = new List<string>();
+            var logs = new ConcurrentQueue<string>();
             var opts = new FfmpegVideoOptions(
                 OutputPath: Path.Combine(tempDir, "mock.mp4"),
                 Width: 18,
@@ -175,7 +196,7 @@ public sealed class Cut5aCaptureTests
                 PixelFormat: CapturePixelFormat.Bgra8,
                 TotalFrames: 2,
                 KeyframesDir: keyframesDir,
-                OnLog: logs.Add);
+                OnLog: logs.Enqueue);
 
             const int bpp = 4;
             int rowBytes = opts.Width * bpp;
@@ -276,6 +297,41 @@ public sealed class Cut5aCaptureTests
             Assert.Equal(opts.Height, BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4)));
             Assert.Contains(logs, l => l.Contains("CAPTURE_PROGRESS: frame=2/2"));
 
+            // Keyframe PNG write failure logs warning without failing encode, and path traversal is rejected loudly
+            string dirAsFile = Path.Combine(keyframesDir, "existing_subdir");
+            Directory.CreateDirectory(dirAsFile);
+            string escapedTarget = Path.Combine(tempDir, "escaped.png");
+            var kfLogs = new ConcurrentQueue<string>();
+            using (var kfPipe = new MemoryStream())
+            using (var kfRecorder = new FfmpegPipeVideoRecorder(
+                opts with { TotalFrames = 1, OnLog = kfLogs.Enqueue },
+                kfPipe,
+                leaveOpen: true))
+            {
+                Assert.Throws<ArgumentException>(() => kfRecorder.WriteFrame(frame0, new CaptureFrameMeta(0, KeyframeFileName: "../escaped.png")));
+                Assert.Throws<ArgumentException>(() => kfRecorder.WriteFrame(frame0, new CaptureFrameMeta(0, KeyframeFileName: escapedTarget)));
+                Assert.False(File.Exists(escapedTarget));
+
+                Assert.True(kfRecorder.WriteFrame(frame0, new CaptureFrameMeta(0, KeyframeFileName: "existing_subdir")));
+                Assert.False(kfRecorder.HasFailed);
+                Assert.Equal(1, kfRecorder.FramesWritten);
+                Assert.Equal(0, kfRecorder.Finish());
+                Assert.Equal(frameBytes, kfPipe.ToArray().Length);
+                Assert.Contains(kfLogs, l => l.Contains("Warning: Failed to save milestone PNG keyframe"));
+            }
+
+            // Finish() still disposes stdin even when Flush() throws
+            using (var flushThrowStream = new ThrowingFlushStream())
+            {
+                using (var flushThrowRecorder = new FfmpegPipeVideoRecorder(opts with { KeyframesDir = null }, flushThrowStream))
+                {
+                    Assert.True(flushThrowRecorder.WriteFrame(frame0));
+                    Assert.Equal(0, flushThrowRecorder.Finish());
+                }
+
+                Assert.True(flushThrowStream.WasDisposed);
+            }
+
             // Broken pipe latches HasFailed + LastError cleanly
             using var brokenStream = new ThrowingWriteStream();
             using var brokenRecorder = new FfmpegPipeVideoRecorder(opts with { KeyframesDir = null }, brokenStream);
@@ -320,7 +376,7 @@ public sealed class Cut5aCaptureTests
             {
                 ID3D12Resource tex = device.Device.CreateCommittedResource(
                     HeapType.Default,
-                    ResourceDescription.Texture2D(Format.B8G8R8A8_UNorm, w, h, 1, 1, 1, 0, ResourceFlags.None),
+                    ResourceDescription.Texture2D(Format.B8G8R8A8_UNorm, w, h, 1, 1, 1, 0, ResourceFlags.AllowRenderTarget),
                     ResourceStates.Common);
                 tex.Name = $"Test.CaptureSrc[{i}]";
                 sources[i] = new D3D12TrackedResource(tex, ResourceStates.Common, tex.Name);
@@ -481,6 +537,43 @@ public sealed class Cut5aCaptureTests
             Assert.Equal(CapturePixelFormat.Rgba8, readback.PixelFormat);
             Assert.Equal(3, readback.FreeCount);
 
+            // Strong exception safety: overflowing Resize throws and leaves ring intact at 320x180 Rgba8
+            Assert.Throws<ArgumentOutOfRangeException>(() => readback.Resize(1_000_000, 1_000_000));
+            Assert.Equal(320u, readback.Width);
+            Assert.Equal(180u, readback.Height);
+            Assert.Equal(1280, readback.RowPitchBytes);
+            Assert.Equal(CapturePixelFormat.Rgba8, readback.PixelFormat);
+            Assert.Equal(3, readback.FreeCount);
+
+            // Verify CopySource direct capture + cross-queue MarkSubmitted rejection + throwing callback unmaps/releases + re-entrancy guard
+            using (ID3D12Resource rgbaTex = device.Device.CreateCommittedResource(
+                HeapType.Default,
+                ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 320, 180, 1, 1, 1, 0, ResourceFlags.AllowRenderTarget),
+                ResourceStates.CopySource))
+            using (ID3D12CommandQueue secondQueue = device.Device.CreateCommandQueue(CommandListType.Direct))
+            {
+                FrameRing.FrameSlot slot = frameRing.BeginFrame();
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+                ReadbackTicket? ticket = readback.TryRecordCapture(cmd, rgbaTex, ResourceStates.CopySource, new CaptureFrameMeta(77));
+                Assert.NotNull(ticket);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+
+                Assert.Throws<InvalidOperationException>(() => readback.MarkSubmitted(secondQueue, ticket!.Value));
+                readback.MarkSubmitted(device.DirectQueue, ticket!.Value);
+                frameRing.EndFrame(device.DirectQueue);
+
+                var cbEx = Assert.Throws<InvalidOperationException>(() => readback.Flush((in CapturedFrame _) =>
+                {
+                    var reentrantEx = Assert.Throws<InvalidOperationException>(() => readback.Resize(64, 64));
+                    Assert.Contains("re-entered", reentrantEx.Message);
+                    throw new InvalidOperationException("Callback failure");
+                }));
+                Assert.Equal("Callback failure", cbEx.Message);
+                Assert.Equal(3, readback.FreeCount);
+                Assert.Equal(0, readback.PendingCount);
+            }
+
             device.WaitForIdle();
             Assert.Empty(device.DrainValidationErrors());
         }
@@ -513,7 +606,7 @@ public sealed class Cut5aCaptureTests
         {
             string outMp4 = Path.Combine(tempDir, "capture.mp4");
             string keyframesDir = Path.Combine(tempDir, "keyframes");
-            var logs = new List<string>();
+            var logs = new ConcurrentQueue<string>();
 
             var opts = new FfmpegVideoOptions(
                 OutputPath: outMp4,
@@ -523,7 +616,7 @@ public sealed class Cut5aCaptureTests
                 PixelFormat: CapturePixelFormat.Bgra8,
                 TotalFrames: totalFrames,
                 KeyframesDir: keyframesDir,
-                OnLog: logs.Add);
+                OnLog: logs.Enqueue);
 
             using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
             using var frameRing = new FrameRing(device.Device);
@@ -538,7 +631,7 @@ public sealed class Cut5aCaptureTests
                 {
                     ID3D12Resource tex = device.Device.CreateCommittedResource(
                         HeapType.Default,
-                        ResourceDescription.Texture2D(Format.B8G8R8A8_UNorm, w, h, 1, 1, 1, 0, ResourceFlags.None),
+                        ResourceDescription.Texture2D(Format.B8G8R8A8_UNorm, w, h, 1, 1, 1, 0, ResourceFlags.AllowRenderTarget),
                         ResourceStates.Common);
                     sources[i] = new D3D12TrackedResource(tex, ResourceStates.Common, $"Test.FfmpegSrc[{i}]");
                 }
@@ -685,5 +778,114 @@ public sealed class Cut5aCaptureTests
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new IOException("Simulated broken pipe.");
         public override void Write(ReadOnlySpan<byte> buffer) => throw new IOException("Simulated broken pipe.");
+    }
+
+    private sealed class ThrowingFlushStream : Stream
+    {
+        public bool WasDisposed { get; private set; }
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() => throw new IOException("Simulated flush error.");
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+        public override void Write(ReadOnlySpan<byte> buffer) { }
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void GpuFrameReadbackRing_HdrR16G16B16A16Float_RawReadbackPreservesPayload()
+    {
+        const uint w = 66; // 66 * 8 = 528 -> aligned pitch 768
+        const uint h = 32;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var frameRing = new FrameRing(device.Device);
+        using var readback = new GpuFrameReadbackRing(device.Device, w, h, Format.R16G16B16A16_Float, slotCount: 2);
+
+        Assert.Null(readback.PixelFormat);
+        Assert.Equal(8, readback.BytesPerPixel);
+        Assert.Equal(768, readback.RowPitchBytes);
+        Assert.Throws<NotSupportedException>(() => readback.DrainCompleted((in CapturedFrame _) => { }));
+
+        ID3D12Resource? hdrTexResource = null;
+        D3D12TrackedResource? hdrTex = null;
+        ID3D12Resource? upload = null;
+        try
+        {
+            hdrTexResource = device.Device.CreateCommittedResource(
+                HeapType.Default,
+                ResourceDescription.Texture2D(Format.R16G16B16A16_Float, w, h, 1, 1, 1, 0, ResourceFlags.AllowRenderTarget),
+                ResourceStates.Common);
+            hdrTex = new D3D12TrackedResource(hdrTexResource, ResourceStates.Common, "Test.HdrSrc");
+
+            upload = device.Device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(readback.BufferSizeBytes),
+                ResourceStates.GenericRead);
+
+            byte[] expectedPacked = new byte[w * h * 8];
+            Span<byte> uploadSpan = upload.Map<byte>(0, (int)readback.BufferSizeBytes);
+            uploadSpan.Clear();
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w * 8; x++)
+                {
+                    byte val = (byte)((y * 31 + x * 17 + 5) & 0xFF);
+                    uploadSpan[y * readback.RowPitchBytes + x] = val;
+                    expectedPacked[y * ((int)w * 8) + x] = val;
+                }
+            }
+            upload.Unmap(0, null);
+
+            var fp = new PlacedSubresourceFootPrint
+            {
+                Offset = 0,
+                Footprint = new SubresourceFootPrint(Format.R16G16B16A16_Float, w, h, 1, (uint)readback.RowPitchBytes),
+            };
+
+            FrameRing.FrameSlot slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            UploadFrame(cmd, hdrTex, upload, fp);
+            ReadbackTicket? ticket = readback.TryRecordCapture(cmd, hdrTex.Resource, hdrTex.State, new CaptureFrameMeta(9));
+            Assert.NotNull(ticket);
+            hdrTex.Transition(cmd, ResourceStates.Common);
+            cmd.Close();
+
+            device.DirectQueue.ExecuteCommandList(cmd);
+            readback.MarkSubmitted(device.DirectQueue, ticket!.Value);
+            frameRing.EndFrame(device.DirectQueue);
+
+            byte[] actualPacked = new byte[expectedPacked.Length];
+            int drained = readback.FlushRaw((int width, int height, Format format, int rowPitchBytes, ReadOnlySpan<byte> pitched, CaptureFrameMeta meta) =>
+            {
+                Assert.Equal((int)w, width);
+                Assert.Equal((int)h, height);
+                Assert.Equal(Format.R16G16B16A16_Float, format);
+                Assert.Equal(768, rowPitchBytes);
+                Assert.Equal(9UL, meta.FrameIndex);
+                PixelRowPacker.UnpadRows(pitched, rowPitchBytes, width, height, 8, actualPacked);
+            });
+
+            Assert.Equal(1, drained);
+            Assert.Equal(expectedPacked, actualPacked);
+
+            device.WaitForIdle();
+            Assert.Empty(device.DrainValidationErrors());
+        }
+        finally
+        {
+            upload?.Dispose();
+            hdrTex?.Dispose();
+        }
     }
 }

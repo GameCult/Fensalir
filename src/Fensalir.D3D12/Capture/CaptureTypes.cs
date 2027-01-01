@@ -103,6 +103,8 @@ public sealed record FfmpegVideoOptions
     private int _crf;
     private string _audioBitrate;
     private string _ffmpegExecutable;
+    private TimeSpan? _finishTimeout;
+    private TimeSpan? _stderrDrainTimeout;
 
     public FfmpegVideoOptions(
         string OutputPath,
@@ -139,8 +141,8 @@ public sealed record FfmpegVideoOptions
         this.KeyframesDir = KeyframesDir;
         _ffmpegExecutable = ValidateNonEmpty(FfmpegExecutable, nameof(FfmpegExecutable));
         this.LogPath = LogPath;
-        this.FinishTimeout = FinishTimeout;
-        this.StderrDrainTimeout = StderrDrainTimeout;
+        _finishTimeout = ValidatePositiveTimeout(FinishTimeout, nameof(FinishTimeout));
+        _stderrDrainTimeout = ValidatePositiveTimeout(StderrDrainTimeout, nameof(StderrDrainTimeout));
         this.OnLog = OnLog;
     }
 
@@ -218,10 +220,22 @@ public sealed record FfmpegVideoOptions
 
     public string? LogPath { get; init; }
 
-    public TimeSpan? FinishTimeout { get; init; }
+    public TimeSpan? FinishTimeout
+    {
+        get => _finishTimeout;
+        init => _finishTimeout = ValidatePositiveTimeout(value, nameof(FinishTimeout));
+    }
 
-    public TimeSpan? StderrDrainTimeout { get; init; }
+    public TimeSpan? StderrDrainTimeout
+    {
+        get => _stderrDrainTimeout;
+        init => _stderrDrainTimeout = ValidatePositiveTimeout(value, nameof(StderrDrainTimeout));
+    }
 
+    /// <summary>
+    /// Optional diagnostic log callback. Note: may be invoked concurrently from the background
+    /// ffmpeg stderr drain thread, so callers must provide a thread-safe delegate.
+    /// </summary>
     public Action<string>? OnLog { get; init; }
 
     private static string ValidateNonEmpty(string value, string paramName)
@@ -282,6 +296,16 @@ public sealed record FfmpegVideoOptions
         if (!Enum.IsDefined(value))
         {
             throw new ArgumentOutOfRangeException(nameof(PixelFormat), value, "Unsupported capture pixel format.");
+        }
+
+        return value;
+    }
+
+    private static TimeSpan? ValidatePositiveTimeout(TimeSpan? value, string paramName)
+    {
+        if (value is { } ts && ts <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(paramName, value, $"{paramName} must be greater than TimeSpan.Zero.");
         }
 
         return value;

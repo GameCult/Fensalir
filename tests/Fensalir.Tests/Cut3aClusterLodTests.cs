@@ -889,20 +889,17 @@ public sealed class Cut3aClusterLodTests
     private static ID3D12Resource CreateStructuredBuffer<T>(ID3D12Device device, ReadOnlySpan<T> data, string name)
         where T : unmanaged
     {
-        var bytes = (ulong)(Unsafe.SizeOf<T>() * data.Length);
-        var buf = device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(bytes), ResourceStates.GenericRead);
+        var byteCount = Unsafe.SizeOf<T>() * data.Length;
+        var buf = device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer((ulong)byteCount), ResourceStates.GenericRead);
         buf.Name = name;
-        unsafe
+        var mapped = buf.Map<byte>(0, byteCount);
+        try
         {
-            var mapped = buf.Map<byte>(0);
-            try
-            {
-                MemoryMarshal.AsBytes(data).CopyTo(mapped);
-            }
-            finally
-            {
-                buf.Unmap(0, null);
-            }
+            MemoryMarshal.AsBytes(data).CopyTo(mapped);
+        }
+        finally
+        {
+            buf.Unmap(0, null);
         }
         return buf;
     }

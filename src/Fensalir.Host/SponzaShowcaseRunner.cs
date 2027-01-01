@@ -1295,50 +1295,50 @@ public static class SponzaShowcaseRunner
 
             // 1. Core fuel-bed & tall twisted main tongue (slightly off-center left).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.04f, 0.00f, 0.02f),
-                basePos + Local(-0.06f, 0.86f, -0.03f),
-                baseRadius: 0.24f,
-                tipRadius: 0.08f,
+                basePos + Local(-0.06f, 0.00f, 0.03f),
+                basePos + Local(-0.06f, 0.92f, -0.02f),
+                baseRadius: 0.19f,
+                tipRadius: 0.068f,
                 tempK: 2650f,
                 density: 1.15f,
                 emissiveBoost: 7.4f));
 
-            // 2. Dramatic leaning right-hand curling side tongue (forked notch separation from main tongue).
+            // 2. Dramatic leaning right-hand curling side tongue (organic forked notch from main tongue).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.12f, 0.02f, -0.04f),
-                basePos + Local(0.32f, 0.68f, 0.04f),
+                basePos + Local(0.12f, 0.01f, -0.04f),
+                basePos + Local(0.28f, 0.74f, 0.04f),
                 baseRadius: 0.15f,
-                tipRadius: 0.045f,
+                tipRadius: 0.044f,
                 tempK: 2550f,
                 density: 1.12f,
                 emissiveBoost: 7.2f));
 
             // 3. Lower/mid fuel-bed tongue (front-left churn).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.14f, 0.00f, -0.08f),
-                basePos + Local(-0.18f, 0.50f, -0.04f),
-                baseRadius: 0.18f,
-                tipRadius: 0.065f,
+                basePos + Local(-0.15f, -0.01f, -0.07f),
+                basePos + Local(-0.19f, 0.56f, -0.04f),
+                baseRadius: 0.16f,
+                tipRadius: 0.052f,
                 tempK: 2600f,
                 density: 1.10f,
                 emissiveBoost: 7.2f));
 
-            // 4. Lower/mid fuel-bed tongue (rear-left flare).
+            // 4. Mid-core bridging plume (fills center-rear furnace body so tongues unite at the base).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.08f, -0.01f, 0.15f),
-                basePos + Local(-0.12f, 0.36f, 0.18f),
-                baseRadius: 0.17f,
-                tipRadius: 0.06f,
-                tempK: 2550f,
-                density: 1.08f,
-                emissiveBoost: 7.0f));
-
-            // 5. Lower/mid fuel-bed tongue (front-right base roll).
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.14f, -0.01f, 0.11f),
-                basePos + Local(0.20f, 0.42f, 0.08f),
+                basePos + Local(0.02f, -0.02f, 0.14f),
+                basePos + Local(0.04f, 0.60f, 0.11f),
                 baseRadius: 0.16f,
-                tipRadius: 0.055f,
+                tipRadius: 0.052f,
+                tempK: 2600f,
+                density: 1.10f,
+                emissiveBoost: 7.1f));
+
+            // 5. Lower/mid fuel-bed tongue (front-right base jet).
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.14f, -0.02f, 0.09f),
+                basePos + Local(0.21f, 0.46f, 0.07f),
+                baseRadius: 0.13f,
+                tipRadius: 0.044f,
                 tempK: 2550f,
                 density: 1.08f,
                 emissiveBoost: 7.0f));

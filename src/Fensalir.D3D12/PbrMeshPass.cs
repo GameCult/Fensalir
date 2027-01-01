@@ -70,6 +70,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public const Format DepthSrvFormat = Format.R32_Float;
 
     private readonly BindlessHeap bindless;
+    private readonly ID3D12Device device;
+    private readonly string shaderDir;
+    private readonly byte[] pbrVsBytecode;
+    private readonly byte[] depthVsBytecode;
+    private readonly byte[] depthPsBytecode;
     private readonly ID3D12PipelineState? opaquePso;
     private readonly ID3D12PipelineState? doubleSidedPso;
     private readonly ID3D12PipelineState? opaquePrepassShadedPso;
@@ -77,6 +82,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly ID3D12PipelineState? depthPrepassOpaquePso;
     private readonly ID3D12PipelineState? depthPrepassMaskPso;
     private readonly ID3D12PipelineState? indirectDepthPrepassOpaquePso;
+    private readonly List<CustomMaterialSlot> customMaterialSlots = [];
+    private readonly Stack<uint> freeCustomMaterialSlots = new();
+    private readonly object customMaterialSync = new();
     private BindlessSampler anisoWrapSampler = BindlessSampler.Invalid;
     private BindlessSampler linearClampSampler = BindlessSampler.Invalid;
     private readonly ID3D12DescriptorHeap? rtvHeap;
@@ -109,7 +117,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly int frameCount;
     private readonly int instanceCapacity = 4096;
     private const int MaxPassSlicesPerFrame = 32;
+    private const int PrepassCameraSlice = MaxPassSlicesPerFrame - 1;
     private bool disposed;
+
+    public static string DefaultShaderDirectory => Path.Combine(AppContext.BaseDirectory, "Shaders");
 
     /// <summary>
     /// Creates a right-handed perspective projection matrix using Reverse-Z depth
@@ -167,93 +178,45 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         try
         {
-            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            device = fensalirDevice.Device;
+            shaderDir = DefaultShaderDirectory;
             var compiler = new DxcShaderCompiler();
             var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PbrMesh.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
             var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "PbrMesh.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
             var depthVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
             var depthPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
 
-            var reverseZDepthWrite = DepthStencilDescription.Default;
-            reverseZDepthWrite.DepthFunc = ComparisonFunction.GreaterEqual;
+            pbrVsBytecode = vs.ToArray();
+            var pbrPsBytecode = ps.ToArray();
+            depthVsBytecode = depthVs.ToArray();
+            depthPsBytecode = depthPs.ToArray();
 
-            var reverseZDepthReadOnly = DepthStencilDescription.Default;
-            reverseZDepthReadOnly.DepthWriteMask = DepthWriteMask.Zero;
-            reverseZDepthReadOnly.DepthFunc = ComparisonFunction.GreaterEqual;
-
-            GraphicsPipelineStateDescription CreatePbrPsoDesc(CullMode cullMode, DepthStencilDescription depthState) => new()
-            {
-                RootSignature = bindless.RootSignature,
-                VertexShader = vs.ToArray(),
-                PixelShader = ps.ToArray(),
-                BlendState = BlendDescription.Opaque,
-                SampleMask = uint.MaxValue,
-                RasterizerState = new RasterizerDescription
-                {
-                    FillMode = FillMode.Solid,
-                    CullMode = cullMode,
-                    FrontCounterClockwise = true,
-                    DepthClipEnable = true,
-                },
-                DepthStencilState = depthState,
-                InputLayout = new InputLayoutDescription([]),
-                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [HdrFormat, VelocityFormat, NormalRoughnessFormat, AlbedoMetallicFormat],
-                DepthStencilFormat = DepthFormat,
-                SampleDescription = new SampleDescription(1, 0),
-            };
-
-            GraphicsPipelineStateDescription CreateDepthPrepassPsoDesc(
-                byte[] vertexShaderBytecode,
-                byte[]? pixelShaderBytecode,
-                CullMode cullMode) => new()
-            {
-                RootSignature = bindless.RootSignature,
-                VertexShader = vertexShaderBytecode,
-                PixelShader = pixelShaderBytecode,
-                BlendState = BlendDescription.Opaque,
-                SampleMask = uint.MaxValue,
-                RasterizerState = new RasterizerDescription
-                {
-                    FillMode = FillMode.Solid,
-                    CullMode = cullMode,
-                    FrontCounterClockwise = true,
-                    DepthClipEnable = true,
-                },
-                DepthStencilState = reverseZDepthWrite,
-                InputLayout = new InputLayoutDescription([]),
-                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [],
-                DepthStencilFormat = DepthFormat,
-                SampleDescription = new SampleDescription(1, 0),
-            };
-
-            opaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreatePbrPsoDesc(CullMode.Back, reverseZDepthWrite));
+            opaquePso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.Back, ReverseZDepthWrite));
             opaquePso.Name = "Fensalir.PbrMeshOpaquePso";
 
-            doubleSidedPso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreatePbrPsoDesc(CullMode.None, reverseZDepthWrite));
+            doubleSidedPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.None, ReverseZDepthWrite));
             doubleSidedPso.Name = "Fensalir.PbrMeshDoubleSidedPso";
 
-            opaquePrepassShadedPso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreatePbrPsoDesc(CullMode.Back, reverseZDepthReadOnly));
+            opaquePrepassShadedPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.Back, ReverseZDepthReadOnly));
             opaquePrepassShadedPso.Name = "Fensalir.PbrMeshOpaquePrepassShadedPso";
 
-            doubleSidedPrepassShadedPso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreatePbrPsoDesc(CullMode.None, reverseZDepthReadOnly));
+            doubleSidedPrepassShadedPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.None, ReverseZDepthReadOnly));
             doubleSidedPrepassShadedPso.Name = "Fensalir.PbrMeshDoubleSidedPrepassShadedPso";
 
-            depthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreateDepthPrepassPsoDesc(depthVs.ToArray(), null, CullMode.Back));
+            depthPrepassOpaquePso = device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(depthVsBytecode, null, CullMode.Back));
             depthPrepassOpaquePso.Name = "Fensalir.DepthPrepassOpaquePso";
 
-            depthPrepassMaskPso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreateDepthPrepassPsoDesc(depthVs.ToArray(), depthPs.ToArray(), CullMode.None));
+            depthPrepassMaskPso = device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(depthVsBytecode, depthPsBytecode, CullMode.None));
             depthPrepassMaskPso.Name = "Fensalir.DepthPrepassMaskPso";
 
-            indirectDepthPrepassOpaquePso = fensalirDevice.Device.CreateGraphicsPipelineState(
-                CreateDepthPrepassPsoDesc(vs.ToArray(), null, CullMode.Back));
+            indirectDepthPrepassOpaquePso = device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(pbrVsBytecode, null, CullMode.Back));
             indirectDepthPrepassOpaquePso.Name = "Fensalir.IndirectDepthPrepassOpaquePso";
 
             anisoWrapSampler = bindless.AllocateSampler(new SamplerDescription
@@ -419,10 +382,328 @@ public sealed unsafe class PbrMeshPass : IDisposable
         GltfGpuMesh Mesh,
         Matrix4x4 WorldTransform,
         Matrix4x4? PrevWorldTransform = null,
-        uint VerseMask = uint.MaxValue)
+        uint VerseMask = uint.MaxValue,
+        CustomMaterialHandle CustomMaterial = default,
+        BindlessSrv? CustomDataSrv = null,
+        uint CustomDataIndex = 0u,
+        CustomRootConstants64 CustomInline = default)
     {
         public Matrix4x4 EffectivePrevWorldTransform => PrevWorldTransform ?? WorldTransform;
     }
+
+    public CustomMaterialHandle RegisterCustomShader(CustomShaderDesc desc)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(desc);
+        ArgumentException.ThrowIfNullOrWhiteSpace(desc.Name);
+        desc.PixelShader.Validate(nameof(desc.PixelShader));
+        desc.VertexShader?.Validate(nameof(desc.VertexShader));
+        desc.DepthVertexShader?.Validate(nameof(desc.DepthVertexShader));
+        desc.DepthPixelShader?.Validate(nameof(desc.DepthPixelShader));
+        desc.ShadowVertexShader?.Validate(nameof(desc.ShadowVertexShader));
+        desc.ShadowPixelShader?.Validate(nameof(desc.ShadowPixelShader));
+
+        var includeDirs = BuildIncludeDirectories(desc.IncludeDirectories);
+        var compiler = new DxcShaderCompiler();
+
+        ID3D12PipelineState? mainPso = null;
+        ID3D12PipelineState? prepassShadedPso = null;
+        ID3D12PipelineState? depthPrepassPso = null;
+        ID3D12PipelineState? shadowPso = null;
+
+        try
+        {
+            var mainVsBytecode = desc.VertexShader is { } vsStage
+                ? CompileCustomStage(compiler, vsStage, DxcShaderCompiler.DefaultVertexProfile, includeDirs)
+                : pbrVsBytecode;
+            var mainPsBytecode = CompileCustomStage(
+                compiler, desc.PixelShader, DxcShaderCompiler.DefaultPixelProfile, includeDirs);
+
+            mainPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(mainVsBytecode, mainPsBytecode, desc.CullMode, ReverseZDepthWrite));
+            mainPso.Name = $"Fensalir.CustomPbrMain[{desc.Name}]";
+
+            prepassShadedPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(mainVsBytecode, mainPsBytecode, desc.CullMode, ReverseZDepthReadOnly));
+            prepassShadedPso.Name = $"Fensalir.CustomPbrPrepassShaded[{desc.Name}]";
+
+            if (desc.DepthMode == CustomShaderDepthMode.Custom)
+            {
+                var depthVs = desc.DepthVertexShader is { } dvsStage
+                    ? CompileCustomStage(compiler, dvsStage, DxcShaderCompiler.DefaultVertexProfile, includeDirs)
+                    : mainVsBytecode;
+                var depthPs = desc.DepthPixelShader is { } dpsStage
+                    ? CompileCustomStage(compiler, dpsStage, DxcShaderCompiler.DefaultPixelProfile, includeDirs)
+                    : null;
+
+                depthPrepassPso = device.CreateGraphicsPipelineState(
+                    CreateDepthPrepassPsoDesc(depthVs, depthPs, desc.CullMode));
+                depthPrepassPso.Name = $"Fensalir.CustomDepthPrepass[{desc.Name}]";
+            }
+
+            if (desc.ShadowMode == CustomShaderShadowMode.Custom)
+            {
+                var shadowVs = desc.ShadowVertexShader is { } svsStage
+                    ? CompileCustomStage(compiler, svsStage, DxcShaderCompiler.DefaultVertexProfile, includeDirs)
+                    : depthVsBytecode;
+                var shadowPs = desc.ShadowPixelShader is { } spsStage
+                    ? CompileCustomStage(compiler, spsStage, DxcShaderCompiler.DefaultPixelProfile, includeDirs)
+                    : null;
+
+                shadowPso = device.CreateGraphicsPipelineState(
+                    ShadowPass.CreateShadowPsoDesc(bindless.RootSignature, shadowVs, shadowPs, desc.CullMode));
+                shadowPso.Name = $"Fensalir.CustomShadow[{desc.Name}]";
+            }
+
+            lock (customMaterialSync)
+            {
+                uint slotIndex;
+                CustomMaterialSlot slot;
+                if (freeCustomMaterialSlots.TryPop(out var recycled))
+                {
+                    slotIndex = recycled;
+                    slot = customMaterialSlots[(int)slotIndex];
+                }
+                else
+                {
+                    slotIndex = (uint)customMaterialSlots.Count;
+                    slot = new CustomMaterialSlot { Generation = 1u };
+                    customMaterialSlots.Add(slot);
+                }
+
+                slot.Occupied = true;
+                slot.Name = desc.Name;
+                slot.DepthMode = desc.DepthMode;
+                slot.ShadowMode = desc.ShadowMode;
+                slot.MainPso = mainPso;
+                slot.PrepassShadedPso = prepassShadedPso;
+                slot.DepthPrepassPso = depthPrepassPso;
+                slot.ShadowPso = shadowPso;
+
+                return new CustomMaterialHandle(slotIndex, slot.Generation);
+            }
+        }
+        catch
+        {
+            shadowPso?.Dispose();
+            depthPrepassPso?.Dispose();
+            prepassShadedPso?.Dispose();
+            mainPso?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Unregisters a custom material shader and disposes its PSOs.
+    /// Caller must ensure the GPU is idle / no in-flight command lists reference this handle.
+    /// </summary>
+    public bool UnregisterCustomShader(CustomMaterialHandle handle)
+    {
+        if (!handle.IsValid)
+        {
+            return false;
+        }
+
+        lock (customMaterialSync)
+        {
+            if (handle.Slot >= customMaterialSlots.Count)
+            {
+                return false;
+            }
+
+            var slot = customMaterialSlots[(int)handle.Slot];
+            if (!slot.Occupied || slot.Generation != handle.Generation)
+            {
+                return false;
+            }
+
+            slot.ShadowPso?.Dispose();
+            slot.DepthPrepassPso?.Dispose();
+            slot.PrepassShadedPso?.Dispose();
+            slot.MainPso?.Dispose();
+            slot.ShadowPso = null;
+            slot.DepthPrepassPso = null;
+            slot.PrepassShadedPso = null;
+            slot.MainPso = null;
+            slot.Name = string.Empty;
+            slot.Occupied = false;
+            slot.Generation = slot.Generation == uint.MaxValue ? 1u : slot.Generation + 1u;
+            freeCustomMaterialSlots.Push(handle.Slot);
+            return true;
+        }
+    }
+
+    internal bool TryGetCustomShadowRouting(
+        CustomMaterialHandle handle,
+        out CustomShaderShadowMode mode,
+        out ID3D12PipelineState? pso)
+    {
+        if (TryGetCustomMaterialSlot(handle, out var slot))
+        {
+            mode = slot.ShadowMode;
+            pso = slot.ShadowPso;
+            return true;
+        }
+
+        mode = default;
+        pso = null;
+        return false;
+    }
+
+    private bool TryGetCustomMaterialSlot(CustomMaterialHandle handle, out CustomMaterialSlot slot)
+    {
+        if (!handle.IsValid)
+        {
+            slot = null!;
+            return false;
+        }
+
+        lock (customMaterialSync)
+        {
+            if (handle.Slot < customMaterialSlots.Count)
+            {
+                var candidate = customMaterialSlots[(int)handle.Slot];
+                if (candidate.Occupied && candidate.Generation == handle.Generation)
+                {
+                    slot = candidate;
+                    return true;
+                }
+            }
+        }
+
+        slot = null!;
+        return false;
+    }
+
+    private IReadOnlyList<string> BuildIncludeDirectories(IReadOnlyList<string>? userIncludeDirs)
+    {
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(comparer);
+        var result = new List<string>();
+
+        if (userIncludeDirs is not null)
+        {
+            foreach (var dir in userIncludeDirs)
+            {
+                if (string.IsNullOrWhiteSpace(dir))
+                {
+                    continue;
+                }
+
+                var full = Path.GetFullPath(dir);
+                if (seen.Add(full))
+                {
+                    result.Add(full);
+                }
+            }
+        }
+
+        var defaultFull = Path.GetFullPath(shaderDir);
+        if (seen.Add(defaultFull))
+        {
+            result.Add(defaultFull);
+        }
+
+        return result;
+    }
+
+    private static byte[] CompileCustomStage(
+        DxcShaderCompiler compiler,
+        ShaderStageSource stage,
+        string profile,
+        IReadOnlyList<string> includeDirs)
+    {
+        if (stage.FilePath is not null)
+        {
+            return compiler.LoadOrCompile(
+                stage.FilePath,
+                stage.EntryPoint,
+                profile,
+                defines: stage.Defines,
+                additionalIncludeDirectories: includeDirs).ToArray();
+        }
+
+        return compiler.CompileSource(
+            stage.Source!,
+            stage.SourceName,
+            stage.EntryPoint,
+            profile,
+            includeDirectory: null,
+            defines: stage.Defines,
+            additionalIncludeDirectories: includeDirs).ToArray();
+    }
+
+    private static DepthStencilDescription ReverseZDepthWrite
+    {
+        get
+        {
+            var desc = DepthStencilDescription.Default;
+            desc.DepthFunc = ComparisonFunction.GreaterEqual;
+            return desc;
+        }
+    }
+
+    private static DepthStencilDescription ReverseZDepthReadOnly
+    {
+        get
+        {
+            var desc = DepthStencilDescription.Default;
+            desc.DepthWriteMask = DepthWriteMask.Zero;
+            desc.DepthFunc = ComparisonFunction.GreaterEqual;
+            return desc;
+        }
+    }
+
+    private GraphicsPipelineStateDescription CreatePbrPsoDesc(
+        byte[] vsBytecode,
+        byte[] psBytecode,
+        CullMode cullMode,
+        DepthStencilDescription depthState) => new()
+    {
+        RootSignature = bindless.RootSignature,
+        VertexShader = vsBytecode,
+        PixelShader = psBytecode,
+        BlendState = BlendDescription.Opaque,
+        SampleMask = uint.MaxValue,
+        RasterizerState = new RasterizerDescription
+        {
+            FillMode = FillMode.Solid,
+            CullMode = cullMode,
+            FrontCounterClockwise = true,
+            DepthClipEnable = true,
+        },
+        DepthStencilState = depthState,
+        InputLayout = new InputLayoutDescription([]),
+        PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+        RenderTargetFormats = [HdrFormat, VelocityFormat, NormalRoughnessFormat, AlbedoMetallicFormat],
+        DepthStencilFormat = DepthFormat,
+        SampleDescription = new SampleDescription(1, 0),
+    };
+
+    private GraphicsPipelineStateDescription CreateDepthPrepassPsoDesc(
+        byte[] vertexShaderBytecode,
+        byte[]? pixelShaderBytecode,
+        CullMode cullMode) => new()
+    {
+        RootSignature = bindless.RootSignature,
+        VertexShader = vertexShaderBytecode,
+        PixelShader = pixelShaderBytecode,
+        BlendState = BlendDescription.Opaque,
+        SampleMask = uint.MaxValue,
+        RasterizerState = new RasterizerDescription
+        {
+            FillMode = FillMode.Solid,
+            CullMode = cullMode,
+            FrontCounterClockwise = true,
+            DepthClipEnable = true,
+        },
+        DepthStencilState = ReverseZDepthWrite,
+        InputLayout = new InputLayoutDescription([]),
+        PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+        RenderTargetFormats = [],
+        DepthStencilFormat = DepthFormat,
+        SampleDescription = new SampleDescription(1, 0),
+    };
 
     public BindlessSrv UpdateFrameCamera(
         int frameSlotIndex,
@@ -565,9 +846,20 @@ public sealed unsafe class PbrMeshPass : IDisposable
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
         var maskCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 2);
+        var customDepthGroups = new Dictionary<uint, (ID3D12PipelineState Pso, List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance, BindlessSrv? CustomDataSrv, uint CustomDataIndex, CustomRootConstants64 CustomInline)> Cmds)>();
 
         foreach (var item in drawItems)
         {
+            CustomMaterialSlot? customSlot = null;
+            if (item.CustomMaterial != CustomMaterialHandle.Invalid)
+            {
+                if (!TryGetCustomMaterialSlot(item.CustomMaterial, out customSlot))
+                {
+                    throw new InvalidOperationException(
+                        $"Invalid or stale CustomMaterial handle ({item.CustomMaterial.Slot}, gen {item.CustomMaterial.Generation}) in PbrMeshPass.RecordDepthPrepass.");
+                }
+            }
+
             foreach (var sub in item.Mesh.SubMeshes)
             {
                 if (sub.AlphaMode == 2u)
@@ -587,7 +879,32 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     VerseMask = item.VerseMask,
                 });
 
-                if (sub.DoubleSided || sub.AlphaMode == 1u)
+                if (customSlot is not null)
+                {
+                    switch (customSlot.DepthMode)
+                    {
+                        case CustomShaderDepthMode.StandardOpaque:
+                            opaqueCommands.Add((item.Mesh, sub, baseInst));
+                            break;
+                        case CustomShaderDepthMode.StandardMask:
+                            maskCommands.Add((item.Mesh, sub, baseInst));
+                            break;
+                        case CustomShaderDepthMode.Custom:
+                            if (customSlot.DepthPrepassPso is null)
+                            {
+                                throw new InvalidOperationException(
+                                    $"CustomMaterial handle ({item.CustomMaterial.Slot}, gen {item.CustomMaterial.Generation}) has DepthMode.Custom but no DepthPrepassPso.");
+                            }
+                            if (!customDepthGroups.TryGetValue(item.CustomMaterial.Slot, out var group))
+                            {
+                                group = (customSlot.DepthPrepassPso, []);
+                                customDepthGroups.Add(item.CustomMaterial.Slot, group);
+                            }
+                            group.Cmds.Add((item.Mesh, sub, baseInst, item.CustomDataSrv, item.CustomDataIndex, item.CustomInline));
+                            break;
+                    }
+                }
+                else if (sub.DoubleSided || sub.AlphaMode == 1u)
                 {
                     maskCommands.Add((item.Mesh, sub, baseInst));
                 }
@@ -675,6 +992,54 @@ public sealed unsafe class PbrMeshPass : IDisposable
             }
         }
 
+        if (customDepthGroups.Count > 0)
+        {
+            // Reserve slice PrepassCameraSlice (slot 31) so custom depth prepass VS works even when
+            // RecordDepthPrepass runs before UpdateFrameCamera.
+            var prepassCamSrv = UpdateFrameCameraSlice(
+                frameSlotIndex,
+                PrepassCameraSlice,
+                viewProj,
+                viewProj,
+                viewProj,
+                Vector3.Zero,
+                Vector2.Zero,
+                Vector2.Zero);
+
+            foreach (var (_, (customDepthPso, cmds)) in customDepthGroups)
+            {
+                commandList.SetPipelineState(customDepthPso);
+                foreach (var (mesh, sub, baseInst, customDataSrv, customDataIndex, customInline) in cmds)
+                {
+                    var rc32 = new PbrCustomRootConstants32
+                    {
+                        Base = new PbrRootConstants
+                        {
+                            FrameCameraSrv = prepassCamSrv.Index,
+                            FrameLightingSrv = uint.MaxValue,
+                            VertexSrv = mesh.VertexSrv.Index,
+                            IndexSrv = mesh.IndexSrv.Index,
+                            MaterialSrv = mesh.MaterialSrv.Index,
+                            InstanceSrv = instSrv.Index,
+                            SamplerIdx = anisoWrapSampler.Index,
+                            ClampSamplerIdx = linearClampSampler.Index,
+                            FirstIndex = sub.FirstIndex,
+                            BaseInstance = baseInst,
+                            IndirectMode = 0u,
+                            ActiveVerse = activeVerse,
+                            VerseIdSrv = uint.MaxValue,
+                            PortalBufferSrv = uint.MaxValue,
+                            CustomDataSrv = customDataSrv is { IsValid: true } cs ? cs.Index : uint.MaxValue,
+                            CustomDataIndex = customDataIndex,
+                        },
+                        Inline = customInline,
+                    };
+                    commandList.SetGraphicsRoot32BitConstants(0, 32, &rc32, 0);
+                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+                }
+            }
+        }
+
         if (transitionForComputeRead)
         {
             depthTarget.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -727,6 +1092,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ActiveVerse = uint.MaxValue,
             VerseIdSrv = uint.MaxValue,
             PortalBufferSrv = uint.MaxValue,
+            CustomDataSrv = uint.MaxValue,
+            CustomDataIndex = 0u,
         };
         commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
         commandList.ExecuteIndirect(
@@ -786,10 +1153,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
 
         var passSlice = passWriteSlices[frameSlotIndex];
-        if (passSlice >= MaxPassSlicesPerFrame)
+        if (passSlice >= PrepassCameraSlice)
         {
             throw new InvalidOperationException(
-                $"PbrMeshPass per-frame pass count exceeds MaxPassSlicesPerFrame ({MaxPassSlicesPerFrame}).");
+                $"PbrMeshPass per-frame pass count exceeds usable slices ({PrepassCameraSlice}; slice {PrepassCameraSlice} reserved for depth prepass).");
         }
         passWriteSlices[frameSlotIndex] = passSlice + 1;
 
@@ -825,9 +1192,20 @@ public sealed unsafe class PbrMeshPass : IDisposable
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
         var doubleSidedCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 2);
+        var customGroups = new Dictionary<uint, (CustomMaterialSlot Slot, List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance, BindlessSrv? CustomDataSrv, uint CustomDataIndex, CustomRootConstants64 CustomInline)> Cmds)>();
 
         foreach (var item in drawItems)
         {
+            CustomMaterialSlot? customSlot = null;
+            if (item.CustomMaterial != CustomMaterialHandle.Invalid)
+            {
+                if (!TryGetCustomMaterialSlot(item.CustomMaterial, out customSlot))
+                {
+                    throw new InvalidOperationException(
+                        $"Invalid or stale CustomMaterial handle ({item.CustomMaterial.Slot}, gen {item.CustomMaterial.Generation}) in PbrMeshPass.Record.");
+                }
+            }
+
             foreach (var sub in item.Mesh.SubMeshes)
             {
                 var world = sub.LocalTransform * item.WorldTransform;
@@ -846,7 +1224,16 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     VerseMask = item.VerseMask,
                 });
 
-                if (sub.DoubleSided || sub.AlphaMode == 1u)
+                if (customSlot is not null)
+                {
+                    if (!customGroups.TryGetValue(item.CustomMaterial.Slot, out var group))
+                    {
+                        group = (customSlot, []);
+                        customGroups.Add(item.CustomMaterial.Slot, group);
+                    }
+                    group.Cmds.Add((item.Mesh, sub, baseInst, item.CustomDataSrv, item.CustomDataIndex, item.CustomInline));
+                }
+                else if (sub.DoubleSided || sub.AlphaMode == 1u)
                 {
                     doubleSidedCommands.Add((item.Mesh, sub, baseInst));
                 }
@@ -946,6 +1333,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     ActiveVerse = activeVerse,
                     VerseIdSrv = resolvedVerseIdSrv,
                     PortalBufferSrv = resolvedPortalSrv,
+                    CustomDataSrv = uint.MaxValue,
+                    CustomDataIndex = 0u,
                 };
                 commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
@@ -973,8 +1362,44 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     ActiveVerse = activeVerse,
                     VerseIdSrv = resolvedVerseIdSrv,
                     PortalBufferSrv = resolvedPortalSrv,
+                    CustomDataSrv = uint.MaxValue,
+                    CustomDataIndex = 0u,
                 };
                 commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
+                commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+            }
+        }
+
+        foreach (var (_, (slot, cmds)) in customGroups)
+        {
+            var pso = usedDepthPrepass ? slot.PrepassShadedPso! : slot.MainPso!;
+            commandList.SetPipelineState(pso);
+            foreach (var (mesh, sub, baseInst, customDataSrv, customDataIndex, customInline) in cmds)
+            {
+                var rc32 = new PbrCustomRootConstants32
+                {
+                    Base = new PbrRootConstants
+                    {
+                        FrameCameraSrv = camSrv.Index,
+                        FrameLightingSrv = flSrv.Index,
+                        VertexSrv = mesh.VertexSrv.Index,
+                        IndexSrv = mesh.IndexSrv.Index,
+                        MaterialSrv = mesh.MaterialSrv.Index,
+                        InstanceSrv = instSrv.Index,
+                        SamplerIdx = anisoWrapSampler.Index,
+                        ClampSamplerIdx = linearClampSampler.Index,
+                        FirstIndex = sub.FirstIndex,
+                        BaseInstance = baseInst,
+                        IndirectMode = 0u,
+                        ActiveVerse = activeVerse,
+                        VerseIdSrv = resolvedVerseIdSrv,
+                        PortalBufferSrv = resolvedPortalSrv,
+                        CustomDataSrv = customDataSrv is { IsValid: true } cs ? cs.Index : uint.MaxValue,
+                        CustomDataIndex = customDataIndex,
+                    },
+                    Inline = customInline,
+                };
+                commandList.SetGraphicsRoot32BitConstants(0, 32, &rc32, 0);
                 commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
             }
         }
@@ -1011,10 +1436,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
             passWriteSlices[frameSlotIndex] = 0;
         }
         var passSlice = passWriteSlices[frameSlotIndex];
-        if (passSlice >= MaxPassSlicesPerFrame)
+        if (passSlice >= PrepassCameraSlice)
         {
             throw new InvalidOperationException(
-                $"PbrMeshPass per-frame pass count exceeds MaxPassSlicesPerFrame ({MaxPassSlicesPerFrame}).");
+                $"PbrMeshPass per-frame pass count exceeds usable slices ({PrepassCameraSlice}; slice {PrepassCameraSlice} reserved for depth prepass).");
         }
         passWriteSlices[frameSlotIndex] = passSlice + 1;
 
@@ -1088,6 +1513,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ActiveVerse = uint.MaxValue,
             VerseIdSrv = uint.MaxValue,
             PortalBufferSrv = uint.MaxValue,
+            CustomDataSrv = uint.MaxValue,
+            CustomDataIndex = 0u,
         };
         commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
         commandList.ExecuteIndirect(
@@ -1366,10 +1793,41 @@ public sealed unsafe class PbrMeshPass : IDisposable
         opaquePrepassShadedPso?.Dispose();
         doubleSidedPso?.Dispose();
         opaquePso?.Dispose();
+
+        lock (customMaterialSync)
+        {
+            foreach (var slot in customMaterialSlots)
+            {
+                slot.ShadowPso?.Dispose();
+                slot.DepthPrepassPso?.Dispose();
+                slot.PrepassShadedPso?.Dispose();
+                slot.MainPso?.Dispose();
+                slot.ShadowPso = null;
+                slot.DepthPrepassPso = null;
+                slot.PrepassShadedPso = null;
+                slot.MainPso = null;
+                slot.Occupied = false;
+            }
+            customMaterialSlots.Clear();
+            freeCustomMaterialSlots.Clear();
+        }
+    }
+
+    private sealed class CustomMaterialSlot
+    {
+        public uint Generation = 1u;
+        public bool Occupied;
+        public string Name = string.Empty;
+        public CustomShaderDepthMode DepthMode;
+        public CustomShaderShadowMode ShadowMode;
+        public ID3D12PipelineState? MainPso;
+        public ID3D12PipelineState? PrepassShadedPso;
+        public ID3D12PipelineState? DepthPrepassPso;
+        public ID3D12PipelineState? ShadowPso;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct PbrRootConstants
+    internal struct PbrRootConstants
     {
         public uint FrameCameraSrv;
         public uint FrameLightingSrv;
@@ -1385,8 +1843,15 @@ public sealed unsafe class PbrMeshPass : IDisposable
         public uint ActiveVerse;
         public uint VerseIdSrv;
         public uint PortalBufferSrv;
-        public uint Pad0;
-        public uint Pad1;
+        public uint CustomDataSrv;
+        public uint CustomDataIndex;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PbrCustomRootConstants32
+    {
+        public PbrRootConstants Base;
+        public CustomRootConstants64 Inline;
     }
 
     [StructLayout(LayoutKind.Sequential)]

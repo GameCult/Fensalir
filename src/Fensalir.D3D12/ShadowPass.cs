@@ -82,43 +82,12 @@ public sealed unsafe class ShadowPass : IDisposable
             var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
             var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
 
-            var opaqueDesc = new GraphicsPipelineStateDescription
-            {
-                RootSignature = bindless.RootSignature,
-                VertexShader = vs.ToArray(),
-                BlendState = BlendDescription.Opaque,
-                SampleMask = uint.MaxValue,
-                RasterizerState = new RasterizerDescription
-                {
-                    FillMode = FillMode.Solid,
-                    CullMode = CullMode.Back,
-                    FrontCounterClockwise = true,
-                    DepthClipEnable = true,
-                    DepthBias = 250,
-                    SlopeScaledDepthBias = 1.5f,
-                },
-                DepthStencilState = DepthStencilDescription.Default,
-                InputLayout = new InputLayoutDescription([]),
-                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [],
-                DepthStencilFormat = Format.D32_Float,
-                SampleDescription = new SampleDescription(1, 0),
-            };
-            opaquePso = device.CreateGraphicsPipelineState(opaqueDesc);
+            opaquePso = device.CreateGraphicsPipelineState(
+                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), null, CullMode.Back));
             opaquePso.Name = "Fensalir.ShadowOpaquePso";
 
-            var maskDesc = opaqueDesc;
-            maskDesc.PixelShader = ps.ToArray();
-            maskDesc.RasterizerState = new RasterizerDescription
-            {
-                FillMode = FillMode.Solid,
-                CullMode = CullMode.None,
-                FrontCounterClockwise = true,
-                DepthClipEnable = true,
-                DepthBias = 250,
-                SlopeScaledDepthBias = 1.5f,
-            };
-            doubleSidedMaskPso = device.CreateGraphicsPipelineState(maskDesc);
+            doubleSidedMaskPso = device.CreateGraphicsPipelineState(
+                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray(), CullMode.None));
             doubleSidedMaskPso.Name = "Fensalir.ShadowMaskPso";
 
             var shadowTexDesc = ResourceDescription.Texture2D(
@@ -234,6 +203,34 @@ public sealed unsafe class ShadowPass : IDisposable
         }
     }
 
+    internal static GraphicsPipelineStateDescription CreateShadowPsoDesc(
+        ID3D12RootSignature rootSignature,
+        byte[] vsBytecode,
+        byte[]? psBytecode,
+        CullMode cullMode) => new()
+    {
+        RootSignature = rootSignature,
+        VertexShader = vsBytecode,
+        PixelShader = psBytecode,
+        BlendState = BlendDescription.Opaque,
+        SampleMask = uint.MaxValue,
+        RasterizerState = new RasterizerDescription
+        {
+            FillMode = FillMode.Solid,
+            CullMode = cullMode,
+            FrontCounterClockwise = true,
+            DepthClipEnable = true,
+            DepthBias = 250,
+            SlopeScaledDepthBias = 1.5f,
+        },
+        DepthStencilState = DepthStencilDescription.Default,
+        InputLayout = new InputLayoutDescription([]),
+        PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+        RenderTargetFormats = [],
+        DepthStencilFormat = Format.D32_Float,
+        SampleDescription = new SampleDescription(1, 0),
+    };
+
     public uint ShadowMapSize { get; }
     public D3D12TrackedResource ShadowMapArray => shadowArray!;
     public BindlessSrv ShadowMapSrv => shadowArraySrv;
@@ -263,7 +260,8 @@ public sealed unsafe class ShadowPass : IDisposable
         float lambda = 0.75f,
         float normalOffset = 0.04f,
         float depthBias = 0.0008f,
-        uint activeVerse = uint.MaxValue)
+        uint activeVerse = uint.MaxValue,
+        PbrMeshPass? customMaterials = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -321,13 +319,40 @@ public sealed unsafe class ShadowPass : IDisposable
             sdBuf.Unmap(0, null);
         }
 
-        // Collect instances (split into opaque back-face culled vs double-sided/alpha-mask).
+        // Collect instances (split into opaque back-face culled, double-sided/alpha-mask, and custom shadow PSOs).
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst)>(drawItems.Count * 4);
         var maskCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst)>(drawItems.Count * 2);
+        var customCmdGroups = new Dictionary<nint, (ID3D12PipelineState Pso, List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst)> Cmds)>();
 
         foreach (var item in drawItems)
         {
+            CustomShaderShadowMode? customShadowMode = null;
+            ID3D12PipelineState? customShadowPso = null;
+            if (item.CustomMaterial != CustomMaterialHandle.Invalid)
+            {
+                if (!item.CustomMaterial.IsValid)
+                {
+                    throw new InvalidOperationException(
+                        $"Invalid CustomMaterial handle ({item.CustomMaterial.Slot}, gen {item.CustomMaterial.Generation}) in ShadowPass.Record.");
+                }
+                if (customMaterials is null)
+                {
+                    throw new InvalidOperationException(
+                        "DrawItem specifies a CustomMaterial handle, but customMaterials was not provided to ShadowPass.Record.");
+                }
+                if (!customMaterials.TryGetCustomShadowRouting(item.CustomMaterial, out var resolvedMode, out customShadowPso))
+                {
+                    throw new InvalidOperationException(
+                        $"Stale or unregistered CustomMaterial handle ({item.CustomMaterial.Slot}, gen {item.CustomMaterial.Generation}) in ShadowPass.Record.");
+                }
+                if (resolvedMode == CustomShaderShadowMode.None)
+                {
+                    continue;
+                }
+                customShadowMode = resolvedMode;
+            }
+
             foreach (var sub in item.Mesh.SubMeshes)
             {
                 if (sub.AlphaMode == 2u)
@@ -346,7 +371,32 @@ public sealed unsafe class ShadowPass : IDisposable
                     VerseMask = item.VerseMask,
                 });
 
-                if (sub.DoubleSided || sub.AlphaMode == 1u)
+                if (customShadowMode.HasValue)
+                {
+                    switch (customShadowMode.Value)
+                    {
+                        case CustomShaderShadowMode.StandardOpaque:
+                            opaqueCmds.Add((item.Mesh, sub, baseInst));
+                            break;
+                        case CustomShaderShadowMode.StandardMask:
+                            maskCmds.Add((item.Mesh, sub, baseInst));
+                            break;
+                        case CustomShaderShadowMode.Custom:
+                            if (customShadowPso is null)
+                            {
+                                throw new InvalidOperationException(
+                                    $"CustomMaterial handle ({item.CustomMaterial.Slot}, gen {item.CustomMaterial.Generation}) has ShadowMode.Custom but no ShadowPso.");
+                            }
+                            if (!customCmdGroups.TryGetValue(customShadowPso.NativePointer, out var group))
+                            {
+                                group = (customShadowPso, []);
+                                customCmdGroups.Add(customShadowPso.NativePointer, group);
+                            }
+                            group.Cmds.Add((item.Mesh, sub, baseInst));
+                            break;
+                    }
+                }
+                else if (sub.DoubleSided || sub.AlphaMode == 1u)
                 {
                     maskCmds.Add((item.Mesh, sub, baseInst));
                 }
@@ -419,6 +469,28 @@ public sealed unsafe class ShadowPass : IDisposable
             {
                 commandList.SetPipelineState(doubleSidedMaskPso!);
                 foreach (var (mesh, sub, baseInst) in maskCmds)
+                {
+                    var rc = new ShadowRootConstants
+                    {
+                        LightViewProj = lightViewProjs[c],
+                        VertexSrv = mesh.VertexSrv.Index,
+                        IndexSrv = mesh.IndexSrv.Index,
+                        MaterialSrv = mesh.MaterialSrv.Index,
+                        InstanceSrv = instSrv.Index,
+                        SamplerIdx = anisoWrapSampler.Index,
+                        FirstIndex = sub.FirstIndex,
+                        BaseInstance = baseInst,
+                        ActiveVerse = activeVerse,
+                    };
+                    commandList.SetGraphicsRoot32BitConstants(0, 24, &rc, 0);
+                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+                }
+            }
+
+            foreach (var (_, (customPso, cmds)) in customCmdGroups)
+            {
+                commandList.SetPipelineState(customPso);
+                foreach (var (mesh, sub, baseInst) in cmds)
                 {
                     var rc = new ShadowRootConstants
                     {

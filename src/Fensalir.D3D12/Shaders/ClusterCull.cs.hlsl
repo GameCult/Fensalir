@@ -21,7 +21,9 @@ struct ClusterCullRootConstants
     uint CandidateListUav;
     uint CandidateCounterUav;
     uint Phase2DispatchArgsUav;
-    uint Pad0;
+    uint FeedbackUav;
+    uint FeedbackGroupWordOffset;
+    uint FeedbackGroupWordCount;
 };
 
 ConstantBuffer<ClusterCullRootConstants> gRoot : register(b0);
@@ -292,6 +294,15 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             phase2Counter[0] = 0u;
             candCounter[0] = 0u;
         }
+        if (gRoot.FeedbackUav != 0xffffffffu)
+        {
+            uint totalWords = gRoot.FeedbackGroupWordOffset + gRoot.FeedbackGroupWordCount;
+            RWStructuredBuffer<uint> fb = ResourceDescriptorHeap[gRoot.FeedbackUav];
+            for (uint w = dispatchThreadId.x; w < totalWords; w += 64u * 1024u)
+            {
+                fb[w] = 0u;
+            }
+        }
         return;
     }
 
@@ -395,6 +406,24 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (!SphereInFrustumReverseZ(cam.ViewProjUnjittered, worldCenter, worldRadius))
         {
             return;
+        }
+
+        if (gRoot.FeedbackUav != 0xffffffffu)
+        {
+            RWStructuredBuffer<uint> fb = ResourceDescriptorHeap[gRoot.FeedbackUav];
+            uint pWord = globalPageId >> 5u;
+            if (pWord < gRoot.FeedbackGroupWordOffset)
+            {
+                InterlockedOr(fb[pWord], 1u << (globalPageId & 31u));
+            }
+            if (selfErrPx > p.MaxScreenErrorPx && c.OwnGroupIdx != 0xffffffffu && !canRefineSelf && c.OwnGroupIdx < inst.GroupCount)
+            {
+                uint gWord = inst.GroupWordOffset + (c.OwnGroupIdx >> 5u);
+                if (gWord < gRoot.FeedbackGroupWordCount)
+                {
+                    InterlockedOr(fb[gRoot.FeedbackGroupWordOffset + gWord], 1u << (c.OwnGroupIdx & 31u));
+                }
+            }
         }
 
         bool occluded = false;

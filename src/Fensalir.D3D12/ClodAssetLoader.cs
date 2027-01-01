@@ -88,6 +88,7 @@ public sealed class ClodAsset
     public ReadOnlySpan<uint> ClusterParentGroupIndices => clusterParentGroupIdx;
     public ReadOnlySpan<uint> ClusterOwnGroupIndices => clusterOwnGroupIdx;
     public string? SourcePath => sourcePath;
+    public bool CanReadPages => sourcePath is not null || retainedFileBytes is not null;
 
     public ref readonly ClodPageDesc GetPageDesc(int pageId) => ref pages[pageId];
     public ref readonly ClodPageBounds GetPageBounds(int pageId) => ref pageBounds[pageId];
@@ -620,6 +621,60 @@ public sealed class ClodAsset
                 var pPid = clusters[g.Parents[pi]].PageId;
                 outExpandedPageMask[pPid >> 5] |= 1u << (pPid & 31);
             }
+        }
+    }
+
+    public void CollectMissingPagesForRequestedGroups(
+        ReadOnlySpan<uint> requestedGroupBitset,
+        ReadOnlySpan<bool> pageResident,
+        List<ushort> outMissingPages)
+    {
+        ArgumentNullException.ThrowIfNull(outMissingPages);
+        if (pageResident.Length < pages.Length)
+        {
+            throw new ArgumentException($"pageResident length ({pageResident.Length}) < PageCount ({pages.Length}).", nameof(pageResident));
+        }
+
+        outMissingPages.Clear();
+        if (groupsTopDown.Length == 0 || requestedGroupBitset.Length == 0)
+        {
+            return;
+        }
+
+        var missingMarked = ArrayPool<bool>.Shared.Rent(pages.Length);
+        try
+        {
+            Array.Clear(missingMarked, 0, pages.Length);
+            var wordCount = Math.Min(requestedGroupBitset.Length, GroupBitsetWordCount);
+            for (var w = 0; w < wordCount; w++)
+            {
+                var bits = requestedGroupBitset[w];
+                while (bits != 0u)
+                {
+                    var bit = BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1u;
+                    var gi = (w << 5) | bit;
+                    if (gi >= groupsTopDown.Length)
+                    {
+                        break;
+                    }
+
+                    var children = groupsTopDown[gi].Children;
+                    for (var ci = 0; ci < children.Length; ci++)
+                    {
+                        var pid = clusters[children[ci]].PageId;
+                        if (!pageResident[pid] && !missingMarked[pid])
+                        {
+                            missingMarked[pid] = true;
+                            outMissingPages.Add(pid);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<bool>.Shared.Return(missingMarked);
         }
     }
 }

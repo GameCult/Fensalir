@@ -1,3 +1,4 @@
+using System.Numerics;
 using Fensalir.Contracts;
 using Vortice.Direct3D12;
 using Vortice.DXGI;
@@ -13,15 +14,6 @@ public sealed unsafe class ClusterPagePool : IDisposable
     public const long MaxPoolBytes = 512L * 1024L * 1024L;
     public const int DefaultUploadRingBytes = 8 * 1024 * 1024;
 
-    private struct PoolSlotEntry
-    {
-        public bool Occupied;
-        public bool Pinned;
-        public int AssetId;
-        public ushort PageId;
-        public ulong LastUsedFrame;
-    }
-
     private readonly record struct PendingCopy(uint Slot, int UploadOffsetBytes, int ByteCount);
 
     private readonly BindlessHeap bindless;
@@ -29,7 +21,8 @@ public sealed unsafe class ClusterPagePool : IDisposable
     private readonly BindlessSrv poolSrv;
     private readonly D3D12UploadRing[] uploadRings;
     private readonly List<PendingCopy>[] pendingCopies;
-    private readonly PoolSlotEntry[] slots;
+    private readonly List<uint>[] pendingReclaims;
+    private readonly ClusterCacheSlotState[] slots;
     private readonly Stack<uint> freeSlots;
     private readonly Dictionary<(int AssetId, ushort PageId), uint> residentLookup = new();
     private readonly int frameCount;
@@ -71,7 +64,7 @@ public sealed unsafe class ClusterPagePool : IDisposable
 
         this.frameCount = frameCount;
         SlotCount = (int)(poolBytes / ClusterLodConstants.ClodPageBytes);
-        slots = new PoolSlotEntry[SlotCount];
+        slots = new ClusterCacheSlotState[SlotCount];
         freeSlots = new Stack<uint>(SlotCount);
         for (var i = SlotCount - 1; i >= 0; i--)
         {
@@ -80,6 +73,7 @@ public sealed unsafe class ClusterPagePool : IDisposable
 
         uploadRings = new D3D12UploadRing[frameCount];
         pendingCopies = new List<PendingCopy>[frameCount];
+        pendingReclaims = new List<uint>[frameCount];
         poolSrv = BindlessSrv.Invalid;
 
         try
@@ -108,6 +102,7 @@ public sealed unsafe class ClusterPagePool : IDisposable
             {
                 uploadRings[i] = new D3D12UploadRing(device, uploadRingBytes, $"Fensalir.ClusterPagePoolUpload[{i}]");
                 pendingCopies[i] = [];
+                pendingReclaims[i] = [];
             }
         }
         catch
@@ -122,10 +117,13 @@ public sealed unsafe class ClusterPagePool : IDisposable
     public int SlotCount { get; }
     public int OccupiedSlotCount { get; private set; }
     public int PinnedSlotCount { get; private set; }
+    public int PendingReclaimSlotCount { get; private set; }
+    public int FreeSlotCount => freeSlots.Count;
+    public int DynamicSlotCount => SlotCount - PinnedSlotCount;
     public ulong CurrentFrame => currentFrame;
 
     /// <summary>
-    /// Advances upload-ring state for <paramref name="frameSlot"/>.
+    /// Reclaims fenced-out quarantined slots for <paramref name="frameSlot"/> and resets its upload ring.
     /// Grace-frame eviction (<see cref="TryEvict"/>) tracks the upload/touch frame counter.
     /// </summary>
     public void BeginFrame(int frameSlot, ulong? frameNumberOverride = null)
@@ -136,6 +134,17 @@ public sealed unsafe class ClusterPagePool : IDisposable
 
         activeFrameSlot = frameSlot;
         currentFrame = frameNumberOverride ?? (currentFrame + 1ul);
+
+        var reclaim = pendingReclaims[frameSlot];
+        for (var i = 0; i < reclaim.Count; i++)
+        {
+            var slot = reclaim[i];
+            slots[slot] = default;
+            freeSlots.Push(slot);
+        }
+        PendingReclaimSlotCount -= reclaim.Count;
+        reclaim.Clear();
+
         uploadRings[frameSlot].Reset();
         pendingCopies[frameSlot].Clear();
     }
@@ -151,11 +160,30 @@ public sealed unsafe class ClusterPagePool : IDisposable
         }
     }
 
+    public void UpdateSlotBounds(uint slot, Vector3 worldCenter, float worldRadius)
+    {
+        if (slot < (uint)SlotCount && slots[slot].Occupied)
+        {
+            slots[slot].WorldCenter = worldCenter;
+            slots[slot].WorldRadius = worldRadius;
+        }
+    }
+
     public bool TryAllocateAndStagePage(
         int assetId,
         ushort pageId,
         ReadOnlySpan<byte> rawPage,
         bool pinned,
+        out uint slot)
+        => TryAllocateAndStagePage(assetId, pageId, rawPage, pinned, default, 0f, out slot);
+
+    public bool TryAllocateAndStagePage(
+        int assetId,
+        ushort pageId,
+        ReadOnlySpan<byte> rawPage,
+        bool pinned,
+        Vector3 worldCenter,
+        float worldRadius,
         out uint slot)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
@@ -177,6 +205,8 @@ public sealed unsafe class ClusterPagePool : IDisposable
                 PinnedSlotCount++;
             }
             existing.LastUsedFrame = currentFrame;
+            existing.WorldCenter = worldCenter;
+            existing.WorldRadius = worldRadius;
             return true;
         }
 
@@ -198,13 +228,16 @@ public sealed unsafe class ClusterPagePool : IDisposable
         var alloc = ring.WriteArray(rawPage);
         pendingCopies[activeFrameSlot].Add(new PendingCopy(slot, alloc.OffsetBytes, rawPage.Length));
 
-        slots[slot] = new PoolSlotEntry
+        slots[slot] = new ClusterCacheSlotState
         {
-            Occupied = true,
-            Pinned = pinned,
             AssetId = assetId,
             PageId = pageId,
+            Occupied = true,
+            Pinned = pinned,
+            PendingReclaim = false,
             LastUsedFrame = currentFrame,
+            WorldCenter = worldCenter,
+            WorldRadius = worldRadius,
         };
         residentLookup[key] = slot;
         OccupiedSlotCount++;
@@ -257,7 +290,7 @@ public sealed unsafe class ClusterPagePool : IDisposable
         }
 
         ref var entry = ref slots[slot];
-        if (!entry.Occupied || entry.Pinned)
+        if (!entry.Occupied || entry.Pinned || entry.PendingReclaim)
         {
             return false;
         }
@@ -267,10 +300,38 @@ public sealed unsafe class ClusterPagePool : IDisposable
             return false;
         }
 
-        residentLookup.Remove((entry.AssetId, entry.PageId));
-        entry = default;
-        freeSlots.Push(slot);
-        OccupiedSlotCount--;
+        QuarantineSlot(slot);
+        return true;
+    }
+
+    public bool TryEvictBestCandidate(
+        ulong currentFrame,
+        int evictionGraceFrames,
+        bool hasCamera,
+        Vector3 camPosWorld,
+        float requestedPageDistWorld,
+        out int evictedAssetId,
+        out ushort evictedPageId)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (!ClusterPageCachePolicy.SelectEvictionVictim(
+                slots,
+                currentFrame,
+                evictionGraceFrames,
+                hasCamera,
+                camPosWorld,
+                requestedPageDistWorld,
+                out var victimSlot))
+        {
+            evictedAssetId = -1;
+            evictedPageId = 0;
+            return false;
+        }
+
+        ref readonly var entry = ref slots[victimSlot];
+        evictedAssetId = entry.AssetId;
+        evictedPageId = entry.PageId;
+        QuarantineSlot(victimSlot);
         return true;
     }
 
@@ -286,15 +347,22 @@ public sealed unsafe class ClusterPagePool : IDisposable
                 continue;
             }
 
-            residentLookup.Remove((entry.AssetId, entry.PageId));
-            if (entry.Pinned)
-            {
-                PinnedSlotCount--;
-            }
-            OccupiedSlotCount--;
-            entry = default;
-            freeSlots.Push(i);
+            QuarantineSlot(i);
         }
+    }
+
+    private void QuarantineSlot(uint slot)
+    {
+        ref var entry = ref slots[slot];
+        residentLookup.Remove((entry.AssetId, entry.PageId));
+        if (entry.Pinned)
+        {
+            PinnedSlotCount--;
+        }
+        OccupiedSlotCount--;
+        entry = new ClusterCacheSlotState { PendingReclaim = true };
+        pendingReclaims[activeFrameSlot].Add(slot);
+        PendingReclaimSlotCount++;
     }
 
     public void Dispose()

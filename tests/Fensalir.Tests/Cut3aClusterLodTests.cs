@@ -19,6 +19,7 @@ public sealed class Cut3aClusterLodTests
         string?[] candidateDirs =
         [
             envDir,
+            @"F:\aeth-wt\rtd-fensalir-cut3\assets\maps\sion",
             @"F:\aeth-wt\rtd-fensalir-cut2b\assets\maps\sion",
             @"F:\aeth-wt\rtd-fensalir-cut2a\assets\maps\sion",
             @"F:\Projects\RustToDust\assets\maps\sion",
@@ -1212,6 +1213,540 @@ public sealed class Cut3aClusterLodTests
     }
 
     // -------------------------------------------------------------------------
+    // Cut 3a-2 CPU tests (Policy, Missing-Page Collection, Async ZLib Streamer)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void ClusterPageCachePolicy_SortAndHysteresis_PrioritizesForegroundAndProtectsPinned()
+    {
+        var defaults = new ClusterLodPassOptions();
+        Assert.Equal(655_360u, defaults.MaxClusters);
+        Assert.Equal(32, defaults.MaxUploadsPerFrame);
+        Assert.Equal(4, defaults.EvictionGraceFrames);
+
+        var pageBounds = new ClodPageBounds[300];
+        pageBounds[0] = new ClodPageBounds(new Vector3(1500f, 0f, 0f), 20f);
+        pageBounds[1] = new ClodPageBounds(new Vector3(900f, 0f, 0f), 15f);
+        pageBounds[10] = new ClodPageBounds(new Vector3(400f, 0f, 0f), 10f);
+        pageBounds[200] = new ClodPageBounds(new Vector3(150f, 0f, 0f), 10f); // dist = 140m
+        pageBounds[250] = new ClodPageBounds(new Vector3(70f, 0f, 0f), 10f);  // dist = 60m
+
+        var missingPages = new List<ushort> { 0, 1, 10, 200, 250 };
+        ClusterPageCachePolicy.SortPagesByCameraDistance(missingPages, pageBounds, Vector3.Zero);
+        Assert.Equal([250, 200, 10, 1, 0], missingPages);
+
+        var slots = new ClusterCacheSlotState[5];
+        // Slot 0: pinned root far away (never evicted)
+        slots[0] = new ClusterCacheSlotState
+        {
+            AssetId = 0, PageId = 0, Occupied = true, Pinned = true, LastUsedFrame = 1,
+            WorldCenter = new Vector3(5000f, 0f, 0f), WorldRadius = 10f,
+        };
+        // Slot 1: recent foreground page at 140m
+        slots[1] = new ClusterCacheSlotState
+        {
+            AssetId = 0, PageId = 10, Occupied = true, Pinned = false, LastUsedFrame = 10,
+            WorldCenter = new Vector3(150f, 0f, 0f), WorldRadius = 10f,
+        };
+        // Slot 2: recent midground page at 780m
+        slots[2] = new ClusterCacheSlotState
+        {
+            AssetId = 0, PageId = 20, Occupied = true, Pinned = false, LastUsedFrame = 10,
+            WorldCenter = new Vector3(800f, 0f, 0f), WorldRadius = 20f,
+        };
+        // Slot 3: recent far horizon page at 1480m (farthest dynamic victim)
+        slots[3] = new ClusterCacheSlotState
+        {
+            AssetId = 0, PageId = 30, Occupied = true, Pinned = false, LastUsedFrame = 10,
+            WorldCenter = new Vector3(1500f, 0f, 0f), WorldRadius = 20f,
+        };
+        // Slot 4: PendingReclaim slot very old & very far (must NEVER be chosen)
+        slots[4] = new ClusterCacheSlotState
+        {
+            AssetId = 0, PageId = 40, Occupied = true, Pinned = false, PendingReclaim = true, LastUsedFrame = 1,
+            WorldCenter = new Vector3(9000f, 0f, 0f), WorldRadius = 10f,
+        };
+
+        var camPos = Vector3.Zero;
+        const ulong frameIndex = 11; // age = 1 < EvictionGraceFrames (4)
+
+        // 1. 150m foreground request evicts slot 3 (1480m), NOT pinned slot 0 or PendingReclaim slot 4.
+        Assert.True(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, frameIndex, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 150f, out var victimNear));
+        Assert.Equal(3u, victimNear);
+
+        // 2. 1400m request must NOT evict 1480m slot (1400 * 1.15 = 1610 > 1480).
+        Assert.False(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, frameIndex, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 1400f, out _));
+
+        // 3. Hysteresis boundary: 1350m must NOT evict 1480m slot (1350 * 1.15 = 1552.5 > 1480).
+        Assert.False(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, frameIndex, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 1350f, out _));
+
+        // 4. Grace-window LRU pass at frame 15 (age = 5 >= 4): tie-breaks same LastUsedFrame by farthest world distance (slot 3).
+        Assert.True(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, currentFrame: 15, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 2000f, out var victimStale));
+        Assert.Equal(3u, victimStale);
+
+        // 5. If slot 3 was recently touched (LastUsedFrame = 13, age = 2 < 4), Pass 1 picks slot 2 (780m > 140m).
+        slots[3].LastUsedFrame = 13;
+        Assert.True(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, currentFrame: 15, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 2000f, out var victimOldest));
+        Assert.Equal(2u, victimOldest);
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void ClodAsset_CollectMissingPagesForRequestedGroups_AndCanReadPages()
+    {
+        var clodBytes = BuildSyntheticThreeLevelDagClod(compressPages: true);
+
+        using var nonRetainedStream = new MemoryStream(clodBytes, writable: false);
+        var nonRetainedAsset = ClodAssetLoader.Open(nonRetainedStream, "non_retained.clod", retainBytesForPaging: false);
+        Assert.False(nonRetainedAsset.CanReadPages);
+
+        using var retainedStream = new MemoryStream(clodBytes, writable: false);
+        var asset = ClodAssetLoader.Open(retainedStream, "retained.clod", retainBytesForPaging: true);
+        Assert.True(asset.CanReadPages);
+        Assert.Equal(4, asset.PageCount);
+        Assert.Equal(3, asset.DagGroupCount);
+
+        var missing = new List<ushort>();
+        var pageResident = new bool[asset.PageCount];
+        pageResident[0] = true; // only pinned root resident
+
+        // Request group 0 (which refines root -> 2 children both in page 1): must deduplicate to [1].
+        var rootOwnGroup = asset.ClusterOwnGroupIndices[0];
+        Assert.NotEqual(ClodAssetLoader.InvalidGroupIndex, rootOwnGroup);
+        Span<uint> reqBits = [1u << (int)rootOwnGroup];
+        asset.CollectMissingPagesForRequestedGroups(reqBits, pageResident, missing);
+        Assert.Equal([1], missing);
+
+        // Mark page 1 resident, request both LOD-1 child groups -> missing pages [2, 3].
+        pageResident[1] = true;
+        var gA = asset.ClusterOwnGroupIndices[1];
+        var gB = asset.ClusterOwnGroupIndices[2];
+        reqBits[0] = (1u << (int)gA) | (1u << (int)gB);
+        asset.CollectMissingPagesForRequestedGroups(reqBits, pageResident, missing);
+        missing.Sort();
+        Assert.Equal([2, 3], missing);
+
+        // Mark all resident -> empty missing list.
+        pageResident[2] = true;
+        pageResident[3] = true;
+        asset.CollectMissingPagesForRequestedGroups(reqBits, pageResident, missing);
+        Assert.Empty(missing);
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void ClusterPageStreamer_AsyncZlib_Dedup_CorruptPageNoSpin_CleanDispose()
+    {
+        var validBytes = BuildSyntheticThreeLevelDagClod(compressPages: true);
+        // Corrupt CRC-32 of page 2 in page table: Header(64) + 2 * PageEntryBytes(32) + 24.
+        var corruptBytes = (byte[])validBytes.Clone();
+        corruptBytes[ClodAssetLoader.HeaderBytes + 2 * ClodAssetLoader.PageEntryBytes + 24] ^= 0xFF;
+
+        using var ms = new MemoryStream(corruptBytes, writable: false);
+        var asset = ClodAssetLoader.Open(ms, "corrupt_page2.clod", retainBytesForPaging: true);
+
+        using var streamer = new ClusterPageStreamer();
+        // 1. Enqueue page 1 twice -> deduplicated.
+        Assert.True(streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
+        Assert.False(streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
+
+        var completed = new List<CompletedPage>();
+        SpinWaitUntil(() =>
+        {
+            streamer.DrainCompleted(completed);
+            return completed.Count >= 1 && streamer.PendingIoCount == 0;
+        }, timeoutMs: 3000);
+
+        Assert.Single(completed);
+        Assert.Equal((0, 1u, (ushort)1), (completed[0].AssetIndex, completed[0].Generation, completed[0].PageId));
+        Assert.Equal(asset.ReadPage(1), completed[0].Bytes);
+        Assert.Equal(0, streamer.FailedIoCount);
+
+        // 2. Corrupt page 2 fails permanently and cannot retry-spin.
+        Assert.True(streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
+        SpinWaitUntil(() => streamer.PendingIoCount == 0 && streamer.FailedIoCount >= 1, timeoutMs: 3000);
+        Assert.Equal(1, streamer.FailedIoCount);
+        Assert.False(string.IsNullOrWhiteSpace(streamer.LastIoError));
+        Assert.False(streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
+        Assert.Equal(1, streamer.FailedIoCount);
+
+        // 3. Re-enqueue valid page 3 and immediately dispose -> clean exit with zero hang/exception.
+        streamer.TryEnqueue(new PageIoRequest(0, 1u, 3, asset));
+        streamer.Dispose();
+    }
+
+    // -------------------------------------------------------------------------
+    // Cut 3a-2 Live GPU Streaming Tests
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void Streaming_SyntheticMultiPageDag_FeedbackAutoStreams_Evicts_AndRestreams()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            MaxUploadsPerFrame = 32,
+            EvictionGraceFrames = 4,
+            // 3 slots = 1 pinned root page + 2 dynamic slots (3 dynamic child pages contend for 2 slots!)
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 3L * ClusterLodConstants.ClodPageBytes },
+        });
+
+        var clodBytes = BuildStreamingContentionDagClod();
+        var asset = ClodAssetLoader.Open(new MemoryStream(clodBytes, writable: false), "streaming_dag.clod", retainBytesForPaging: true);
+        var materials = new PbrMaterialGpu[]
+        {
+            MakeEmissiveMaterial(new Vector3(0.2f, 0.2f, 0.2f), new Vector3(2f, 0.5f, 0.5f)),
+            MakeEmissiveMaterial(new Vector3(0.2f, 0.2f, 0.2f), new Vector3(0.5f, 2f, 0.5f)),
+            MakeEmissiveMaterial(new Vector3(0.2f, 0.2f, 0.2f), new Vector3(0.5f, 0.5f, 2f)),
+        };
+        using var matBuf = CreateStructuredBuffer(device.Device, materials, "Cut3a2.StreamMats");
+        var matSrv = bindless.AllocateSrv(matBuf, StructuredSrvDesc((uint)materials.Length, (uint)Unsafe.SizeOf<PbrMaterialGpu>()));
+
+        try
+        {
+            var handle = clusterPass.RegisterAsset(asset, matSrv, enableStreaming: true);
+            Assert.Equal(0, clusterPass.PagePool.OccupiedSlotCount);
+
+            var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1f, 0.1f, 250f);
+            var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+            ClusterInstanceDesc[] instances = [new ClusterInstanceDesc(handle, Matrix4x4.Identity)];
+
+            void AssertPoolInvariant()
+            {
+                var pool = clusterPass.PagePool;
+                Assert.Equal(pool.SlotCount, pool.FreeSlotCount + pool.OccupiedSlotCount + pool.PendingReclaimSlotCount);
+            }
+
+            // Phase A: Camera at (1, 0, -72) looking toward (1, 0, -80): Root 1 & Root 2 in frustum, Root 0 behind camera.
+            var camFar = new Vector3(1f, 0f, -72f);
+            var vpFar = Matrix4x4.CreateLookAt(camFar, new Vector3(1f, 0f, -80f), Vector3.UnitY) * proj;
+
+            using var f0P1Rb = CreateReadback(device.Device, 4);
+            RenderClusterFrame(
+                device, frameRing, pbrPass, clusterPass,
+                slotIdx =>
+                {
+                    pbrPass.UpdateFrameCamera(slotIdx, vpFar, vpFar, vpFar, camFar, Vector2.Zero, Vector2.Zero);
+                    pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                },
+                new ClusterFrameParams(camFar, 0.1f, pxPerM, MaxScreenErrorPx: 1f, ForceDisableHiZ: true),
+                instances,
+                cmd => CopyCounter(cmd, clusterPass.Phase1CounterBuffer, f0P1Rb));
+            AssertPoolInvariant();
+
+            // Wait for Frame 0 counter (renders the 2 in-frustum roots only, zero holes).
+            device.WaitForIdle();
+            Assert.Equal(2u, ReadUInt(f0P1Rb));
+
+            // Pump frames until dynamic pages 2 and 3 both stream in via GPU feedback -> async ZLib.
+            for (var step = 0; step < 24; step++)
+            {
+                Thread.Sleep(15);
+                RenderClusterFrame(
+                    device, frameRing, pbrPass, clusterPass,
+                    slotIdx =>
+                    {
+                        pbrPass.UpdateFrameCamera(slotIdx, vpFar, vpFar, vpFar, camFar, Vector2.Zero, Vector2.Zero);
+                        pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                    },
+                    new ClusterFrameParams(camFar, 0.1f, pxPerM, MaxScreenErrorPx: 1f, ForceDisableHiZ: true),
+                    instances);
+                AssertPoolInvariant();
+                if (clusterPass.PagePool.TryGetSlot(handle.Index, 2, out _) &&
+                    clusterPass.PagePool.TryGetSlot(handle.Index, 3, out _))
+                {
+                    break;
+                }
+            }
+
+            Assert.True(clusterPass.PagePool.TryGetSlot(handle.Index, 2, out _), "Page 2 should auto-stream in");
+            Assert.True(clusterPass.PagePool.TryGetSlot(handle.Index, 3, out _), "Page 3 should auto-stream in");
+            Assert.Equal(0, clusterPass.PagePool.FreeSlotCount);
+            Assert.Equal(1, clusterPass.PagePool.PinnedSlotCount);
+
+            // Phase B: Move camera to (0, 0, 6) looking toward (0, 0, -80): Root 0 (z=0, ~4.5m) AND Root 1/2 (z=-80, ~84.5m)
+            // are all in frustum. Pages 2 & 3 stay touched, so Page 1 forces distance-priority eviction + fenced quarantine!
+            var camNear = new Vector3(0f, 0f, 6f);
+            var vpNear = Matrix4x4.CreateLookAt(camNear, new Vector3(0f, 0f, -80f), Vector3.UnitY) * proj;
+
+            var sawPendingReclaim = false;
+            for (var step = 0; step < 30; step++)
+            {
+                Thread.Sleep(15);
+                RenderClusterFrame(
+                    device, frameRing, pbrPass, clusterPass,
+                    slotIdx =>
+                    {
+                        pbrPass.UpdateFrameCamera(slotIdx, vpNear, vpNear, vpNear, camNear, Vector2.Zero, Vector2.Zero);
+                        pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                    },
+                    new ClusterFrameParams(camNear, 0.1f, pxPerM, MaxScreenErrorPx: 1f, ForceDisableHiZ: true),
+                    instances);
+                AssertPoolInvariant();
+                if (clusterPass.PagePool.PendingReclaimSlotCount > 0)
+                {
+                    sawPendingReclaim = true;
+                }
+                if (clusterPass.PagePool.TryGetSlot(handle.Index, 1, out _) &&
+                    clusterPass.PagePool.PendingReclaimSlotCount == 0)
+                {
+                    break;
+                }
+            }
+
+            Assert.True(sawPendingReclaim, "Expected quarantined slot in PendingReclaim before FrameCount frames elapsed");
+            Assert.True(clusterPass.EvictionCount > 0, "Expected distance-priority eviction of a far page");
+            Assert.True(clusterPass.PagePool.TryGetSlot(handle.Index, 1, out _), "Near page 1 should stream into reclaimed slot");
+            Assert.Equal(0, clusterPass.PagePool.PendingReclaimSlotCount);
+
+            var evictedPage = clusterPass.PagePool.TryGetSlot(handle.Index, 2, out _) ? (ushort)3 : (ushort)2;
+            Assert.False(clusterPass.PagePool.TryGetSlot(handle.Index, evictedPage, out _));
+
+            // Phase C: Move camera back to (1, 0, -72); Page 1 ages out after EvictionGraceFrames=4 and evictedPage re-streams cleanly!
+            for (var step = 0; step < 30; step++)
+            {
+                Thread.Sleep(15);
+                RenderClusterFrame(
+                    device, frameRing, pbrPass, clusterPass,
+                    slotIdx =>
+                    {
+                        pbrPass.UpdateFrameCamera(slotIdx, vpFar, vpFar, vpFar, camFar, Vector2.Zero, Vector2.Zero);
+                        pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                    },
+                    new ClusterFrameParams(camFar, 0.1f, pxPerM, MaxScreenErrorPx: 1f, ForceDisableHiZ: true),
+                    instances);
+                AssertPoolInvariant();
+                if (clusterPass.PagePool.TryGetSlot(handle.Index, evictedPage, out _))
+                {
+                    break;
+                }
+            }
+
+            Assert.True(clusterPass.PagePool.TryGetSlot(handle.Index, evictedPage, out _), $"Evicted page {evictedPage} should re-stream cleanly");
+            Assert.Equal(0, clusterPass.FailedIoCount);
+
+            device.WaitForIdle();
+            AssertNoDebugErrors(device);
+        }
+        finally
+        {
+            bindless.Free(matSrv);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void CityRcgaClod_Tight16MiBPool_StreamingEvictionAndRestream_ZeroGbvErrors()
+    {
+        if (TryFindSionClod("city_rcga.clod") is not { } rcgaPath)
+        {
+            return;
+        }
+
+        const uint w = 320;
+        const uint h = 180;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            MaxUploadsPerFrame = 32,
+            EvictionGraceFrames = 4,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 16L * 1024 * 1024 },
+        });
+
+        var asset = ClodAssetLoader.Open(rcgaPath);
+        var handle = clusterPass.RegisterAsset(asset, null, enableStreaming: true);
+
+        var center = (asset.Header.BoundsMin + asset.Header.BoundsMax) * 0.5f;
+        var extents = asset.Header.BoundsMax - asset.Header.BoundsMin;
+        var radius = MathF.Max(1f, extents.Length() * 0.5f);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), (float)w / h, 0.25f, radius * 10f);
+        var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+        var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+        var normFp = GetPlacedFootprint(PbrMeshPass.NormalRoughnessFormat, w, h, out var normBytes);
+        var depthFp = GetPlacedFootprint(Format.R32_Float, w, h, out var depthBytes);
+        using var hdrRb = CreateReadback(device.Device, hdrBytes);
+        using var normRb = CreateReadback(device.Device, normBytes);
+        using var depthRb = CreateReadback(device.Device, depthBytes);
+
+        ClusterInstanceDesc[] instances = [new ClusterInstanceDesc(handle, Matrix4x4.Identity)];
+        var prevVp = Matrix4x4.Identity;
+
+        const int totalFrames = 24;
+        for (var f = 0; f < totalFrames; f++)
+        {
+            Thread.Sleep(15);
+            var angle = f * 0.22f;
+            var camPos = center + new Vector3(MathF.Cos(angle) * radius * 0.22f, radius * 0.08f, MathF.Sin(angle) * radius * 0.22f);
+            var lookTarget = center + new Vector3(MathF.Cos(angle + 0.9f) * radius * 0.15f, 0f, MathF.Sin(angle + 0.9f) * radius * 0.15f);
+            var vp = Matrix4x4.CreateLookAt(camPos, lookTarget, Vector3.UnitY) * proj;
+            if (f == 0)
+            {
+                prevVp = vp;
+            }
+
+            var capture = f == totalFrames - 1;
+            RenderClusterFrame(
+                device, frameRing, pbrPass, clusterPass,
+                slotIdx =>
+                {
+                    pbrPass.UpdateFrameCamera(slotIdx, vp, vp, prevVp, camPos, Vector2.Zero, Vector2.Zero);
+                    pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                },
+                new ClusterFrameParams(camPos, 0.25f, pxPerM, MaxScreenErrorPx: 1.5f),
+                instances,
+                capture
+                    ? cmd =>
+                    {
+                        CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
+                        CopyTex2D(cmd, pbrPass.NormalRoughnessTarget, normRb, normFp);
+                        CopyTex2D(cmd, pbrPass.DepthTarget, depthRb, depthFp);
+                    }
+                    : null);
+
+            prevVp = vp;
+            var pool = clusterPass.PagePool;
+            Assert.Equal(256, pool.SlotCount);
+            Assert.Equal(asset.PinnedPageCount, pool.PinnedSlotCount);
+            Assert.Equal(pool.SlotCount, pool.FreeSlotCount + pool.OccupiedSlotCount + pool.PendingReclaimSlotCount);
+        }
+
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+
+        Assert.True(clusterPass.UploadedPagesTotal > asset.PinnedPageCount,
+            $"Expected dynamic city_rcga pages to stream (> {asset.PinnedPageCount}), got {clusterPass.UploadedPagesTotal}");
+        Assert.True(clusterPass.EvictionCount > 0, "Expected tight 16 MiB pool pressure to trigger evictions");
+        Assert.Equal(0, clusterPass.FailedIoCount);
+
+        SpinWaitUntil(() => clusterPass.PendingIoCount == 0, timeoutMs: 3000);
+        Assert.Equal(0, clusterPass.PendingIoCount);
+
+        var hdrPx = ReadRgba16F(hdrRb, hdrFp, (int)w, (int)h);
+        var normPx = ReadRgba16F(normRb, normFp, (int)w, (int)h);
+        var depthPx = ReadR32F(depthRb, depthFp, (int)w, (int)h);
+
+        var nonEmptyDepthCount = 0;
+        var litColorCount = 0;
+        for (var i = 0; i < depthPx.Length; i++)
+        {
+            Assert.True(float.IsFinite(depthPx[i]));
+            if (depthPx[i] > 0f)
+            {
+                nonEmptyDepthCount++;
+                var c4 = i * 4;
+                Assert.True(float.IsFinite(hdrPx[c4]) && float.IsFinite(hdrPx[c4 + 1]) && float.IsFinite(hdrPx[c4 + 2]));
+                Assert.True(float.IsFinite(normPx[c4]) && float.IsFinite(normPx[c4 + 1]) && float.IsFinite(normPx[c4 + 2]));
+                if (hdrPx[c4] + hdrPx[c4 + 1] + hdrPx[c4 + 2] > 0.01f)
+                {
+                    litColorCount++;
+                }
+            }
+        }
+
+        Assert.True(nonEmptyDepthCount > 0, "Expected non-empty streamed city_rcga.clod depth pixels");
+        Assert.True(litColorCount > 0, "Expected non-empty streamed city_rcga.clod HDR color pixels");
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void MultiAsset_UnalignedPageOffset_FeedbackBitExtract()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 4L * 1024 * 1024 },
+        });
+
+        // Asset 0 occupies exactly 26 pages (PageOffset of Asset 1 = 26, non-uint-aligned: 26 & 31 == 26).
+        var asset0 = TryFindSionClod("city_kit.clod") is { } kitPath
+            ? ClodAssetLoader.Open(kitPath)
+            : ClodAssetLoader.Open(new MemoryStream(BuildMultiPagePaddingClod(pageCount: 26), writable: false));
+        Assert.Equal(26, asset0.PageCount);
+
+        var handle0 = clusterPass.RegisterAsset(asset0);
+        for (var p = 0; p < asset0.PinnedPageCount; p++)
+        {
+            clusterPass.QueuePageUpload(handle0, (ushort)p, pinned: true);
+        }
+
+        var streamBytes = BuildSyntheticTwoLodClod(version: 1, compressPages: true, sourceWindingCcw: true, childMatchesRootGeo: true);
+        var asset1 = ClodAssetLoader.Open(new MemoryStream(streamBytes, writable: false), "unaligned_stream.clod", retainBytesForPaging: true);
+        var handle1 = clusterPass.RegisterAsset(asset1, null, enableStreaming: true);
+
+        var camPos = new Vector3(0f, 0f, 4f);
+        var vp = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY) *
+                 PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1f, 0.1f, 100f);
+        var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+        ClusterInstanceDesc[] instances = [new ClusterInstanceDesc(handle1, Matrix4x4.Identity)];
+        for (var f = 0; f < 16; f++)
+        {
+            Thread.Sleep(15);
+            RenderClusterFrame(
+                device, frameRing, pbrPass, clusterPass,
+                slotIdx =>
+                {
+                    pbrPass.UpdateFrameCamera(slotIdx, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+                    pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                },
+                new ClusterFrameParams(camPos, 0.1f, pxPerM, MaxScreenErrorPx: 0.5f, ForceDisableHiZ: true),
+                instances);
+
+            if (clusterPass.PagePool.TryGetSlot(handle1.Index, 1, out _))
+            {
+                break;
+            }
+        }
+
+        Assert.True(clusterPass.PagePool.TryGetSlot(handle1.Index, 0, out _), "Pinned root page 0 of asset 1 must be resident");
+        Assert.True(clusterPass.PagePool.TryGetSlot(handle1.Index, 1, out _), "Child page 1 at PageOffset=26 must auto-stream via CopyBitRange");
+        Assert.Equal(0, clusterPass.FailedIoCount);
+
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+    }
+
+    private static void SpinWaitUntil(Func<bool> condition, int timeoutMs)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition())
+        {
+            if (Environment.TickCount64 >= deadline)
+            {
+                break;
+            }
+            Thread.Sleep(5);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // GPU test helpers
     // -------------------------------------------------------------------------
 
@@ -1827,6 +2362,141 @@ public sealed class Cut3aClusterLodTests
         }
 
         return buf;
+    }
+
+    private static byte[] BuildSyntheticThreeLevelDagClod(bool compressPages)
+    {
+        var bMin = new Vector3(-2f, -2f, -1f);
+        var bMax = new Vector3(2f, 2f, 1f);
+        Vector3[] verts = [new(-1f, -1f, 0f), new(1f, -1f, 0f), new(0f, 1f, 0f)];
+        byte[] tris = [0, 1, 2];
+        var pagePayload = BuildClusterPagePayload(verts, tris, Vector3.UnitZ, bMin, bMax, 16);
+
+        var c0Center = Vector3.Zero;
+        var c1ACenter = new Vector3(-0.5f, 0f, 0f);
+        var c1BCenter = new Vector3(0.5f, 0f, 0f);
+
+        var clusters = new[]
+        {
+            // Cluster 0 (LOD 2 root, Page 0)
+            new ClodCluster(c0Center, 2f, 2f, float.PositiveInfinity, c0Center, 2f, 0, 0, 3, 1, 2, 0),
+            // Clusters 1, 2 (LOD 1 children of Cluster 0, both in Page 1)
+            new ClodCluster(c1ACenter, 1f, 1f, 2f, c0Center, 2f, 1, 0, 3, 1, 1, 0),
+            new ClodCluster(c1BCenter, 1f, 1f, 2f, c0Center, 2f, 1, 0, 3, 1, 1, 0),
+            // Cluster 3 (LOD 0 child of Cluster 1, in Page 2)
+            new ClodCluster(c1ACenter, 1f, 0f, 1f, c1ACenter, 1f, 2, 0, 3, 1, 0, 0),
+            // Cluster 4 (LOD 0 child of Cluster 2, in Page 3)
+            new ClodCluster(c1BCenter, 1f, 0f, 1f, c1BCenter, 1f, 3, 0, 3, 1, 0, 0),
+        };
+
+        var compFlag = compressPages ? ClodAssetLoader.PageFlagCompressed : (ushort)0;
+        return SerializeClod(
+            version: 1,
+            compressPages: compressPages,
+            sourceWindingCcw: true,
+            bMin, bMax,
+            rootClusterCount: 1,
+            maxLodLevel: 2,
+            materialCount: 1,
+            tileBounds: [],
+            clusters,
+            pageClusterRanges:
+            [
+                (0u, (ushort)1, (ushort)(ClodAssetLoader.PageFlagPinnedRoot | compFlag), 2u),
+                (1u, (ushort)2, compFlag, 1u),
+                (3u, (ushort)1, compFlag, 0u),
+                (4u, (ushort)1, compFlag, 0u),
+            ],
+            pagePayloads: [pagePayload, pagePayload, pagePayload, pagePayload]);
+    }
+
+    private static byte[] BuildStreamingContentionDagClod()
+    {
+        var bMin = new Vector3(-2f, -2f, -82f);
+        var bMax = new Vector3(4f, 2f, 2f);
+
+        var p0Root0 = BuildClusterPagePayload(
+            [new(-1.8f, -1f, 0f), new(-0.2f, -1f, 0f), new(-1f, 1f, 0f)],
+            [0, 1, 2], Vector3.UnitZ, bMin, bMax, 16);
+        var p0Root1 = BuildClusterPagePayload(
+            [new(-0.8f, -1f, -80f), new(0.8f, -1f, -80f), new(0f, 1f, -80f)],
+            [0, 1, 2], Vector3.UnitZ, bMin, bMax, 16);
+        var p0Root2 = BuildClusterPagePayload(
+            [new(1.2f, -1f, -80f), new(2.8f, -1f, -80f), new(2f, 1f, -80f)],
+            [0, 1, 2], Vector3.UnitZ, bMin, bMax, 16);
+
+        // Pack all 3 root clusters sequentially into Page 0 (each 3*16 + 3 = 51 B, aligned to 16 B -> stride 64 B).
+        var page0 = new byte[64 * 3];
+        p0Root0.CopyTo(page0.AsSpan(0));
+        p0Root1.CopyTo(page0.AsSpan(64));
+        p0Root2.CopyTo(page0.AsSpan(128));
+
+        var r0Center = new Vector3(-1f, 0f, 0f);
+        var r1Center = new Vector3(0f, 0f, -80f);
+        var r2Center = new Vector3(2f, 0f, -80f);
+
+        var clusters = new[]
+        {
+            // Pinned roots in Page 0 (distinct MaterialIds 0, 1, 2 keep DAG groups independent)
+            new ClodCluster(r0Center, 1.5f, 10f, float.PositiveInfinity, r0Center, 1.5f, 0, 0, 3, 1, 1, 0),
+            new ClodCluster(r1Center, 1.5f, 10f, float.PositiveInfinity, r1Center, 1.5f, 0, 64, 3, 1, 1, 1),
+            new ClodCluster(r2Center, 1.5f, 10f, float.PositiveInfinity, r2Center, 1.5f, 0, 128, 3, 1, 1, 2),
+            // Dynamic children in Pages 1, 2, 3
+            new ClodCluster(r0Center, 1.5f, 0f, 10f, r0Center, 1.5f, 1, 0, 3, 1, 0, 0),
+            new ClodCluster(r1Center, 1.5f, 0f, 10f, r1Center, 1.5f, 2, 0, 3, 1, 0, 1),
+            new ClodCluster(r2Center, 1.5f, 0f, 10f, r2Center, 1.5f, 3, 0, 3, 1, 0, 2),
+        };
+
+        return SerializeClod(
+            version: 1,
+            compressPages: true,
+            sourceWindingCcw: true,
+            bMin, bMax,
+            rootClusterCount: 3,
+            maxLodLevel: 1,
+            materialCount: 3,
+            tileBounds: [],
+            clusters,
+            pageClusterRanges:
+            [
+                (0u, (ushort)3, (ushort)(ClodAssetLoader.PageFlagPinnedRoot | ClodAssetLoader.PageFlagCompressed), 1u),
+                (3u, (ushort)1, ClodAssetLoader.PageFlagCompressed, 0u),
+                (4u, (ushort)1, ClodAssetLoader.PageFlagCompressed, 0u),
+                (5u, (ushort)1, ClodAssetLoader.PageFlagCompressed, 0u),
+            ],
+            pagePayloads: [page0, p0Root0, p0Root1, p0Root2]);
+    }
+
+    private static byte[] BuildMultiPagePaddingClod(int pageCount)
+    {
+        var bMin = new Vector3(-1f, -1f, -1f);
+        var bMax = new Vector3(1f, 1f, 1f);
+        var payload = BuildClusterPagePayload(
+            [new(-1f, -1f, 0f), new(1f, -1f, 0f), new(0f, 1f, 0f)],
+            [0, 1, 2], Vector3.UnitZ, bMin, bMax, 16);
+
+        var clusters = new ClodCluster[pageCount];
+        var ranges = new (uint, ushort, ushort, uint)[pageCount];
+        var payloads = new byte[pageCount][];
+        for (var p = 0; p < pageCount; p++)
+        {
+            clusters[p] = new ClodCluster(Vector3.Zero, 1.5f, 0f, float.PositiveInfinity, Vector3.Zero, 1.5f, (ushort)p, 0, 3, 1, 0, 0);
+            ranges[p] = ((uint)p, (ushort)1, ClodAssetLoader.PageFlagPinnedRoot, 0u);
+            payloads[p] = payload;
+        }
+
+        return SerializeClod(
+            version: 1,
+            compressPages: false,
+            sourceWindingCcw: true,
+            bMin, bMax,
+            rootClusterCount: (uint)pageCount,
+            maxLodLevel: 0,
+            materialCount: 1,
+            tileBounds: [],
+            clusters,
+            ranges,
+            payloads);
     }
 
     private static void WriteVec3(Span<byte> dst, Vector3 v)

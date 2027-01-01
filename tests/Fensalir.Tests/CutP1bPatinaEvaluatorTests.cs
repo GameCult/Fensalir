@@ -108,7 +108,7 @@ public sealed class CutP1bPatinaCoreTests
 }
 
 [Collection("D3D12Gpu")]
-public sealed unsafe class CutP1bPatinaGpuTests
+public sealed class CutP1bPatinaGpuTests
 {
     private const string ScratchIrPath =
         @"C:\Users\Meta\.gemini\antigravity\brain\62da45b6-80ce-46e3-90a2-5eded3638ce6\scratch\building_00_crepis_plaster.ir.json";

@@ -594,6 +594,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlot);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
+        if (frameSlot != pagePool!.ActiveFrameSlot)
+        {
+            throw new InvalidOperationException(
+                $"ClusterLodPass.RecordFrame frameSlot ({frameSlot}) does not match active BeginFrame slot ({pagePool.ActiveFrameSlot}).");
+        }
 
         frameNumber++;
         metadataUploadRings[frameSlot].Reset();
@@ -618,7 +623,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
             }
             finally
             {
-                rb.Unmap(0, null);
+                rb.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
                 feedbackSlotHasCopy[frameSlot] = false;
             }
         }
@@ -645,6 +650,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlot);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlot, frameCount);
+        if (frameSlot != pagePool!.ActiveFrameSlot)
+        {
+            throw new InvalidOperationException(
+                $"ClusterLodPass.RecordFrame frameSlot ({frameSlot}) does not match active BeginFrame slot ({pagePool.ActiveFrameSlot}).");
+        }
 
         if ((uint)instances.Length > options.MaxInstances)
         {
@@ -957,6 +967,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
     private void ProcessFeedbackReadback(ReadOnlySpan<uint> usedPageWords, ReadOnlySpan<uint> requestedGroupWords)
     {
+        var channelFull = false;
         for (var i = 0; i < assets.Count; i++)
         {
             var rec = assets[i];
@@ -994,6 +1005,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 }
             }
 
+            if (channelFull)
+            {
+                continue;
+            }
+
             var pageBool = pageBoolScratch.AsSpan(0, pageCount);
             for (var p = 0; p < pageCount; p++)
             {
@@ -1024,7 +1040,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 {
                     continue;
                 }
-                streamer!.TryEnqueue(new PageIoRequest(rec.Index, rec.Generation, pid, rec.Asset));
+                if (streamer!.TryEnqueue(new PageIoRequest(rec.Index, rec.Generation, pid, rec.Asset)) == EnqueueResult.ChannelFull)
+                {
+                    channelFull = true;
+                    break;
+                }
             }
         }
     }
@@ -1083,13 +1103,17 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 var maxScale = rec.HasInstanceTransform ? rec.NearestMaxScale : 1f;
                 ClusterPageCachePolicy.TransformPageBounds(in localBounds, in model, maxScale, out var wCenter, out var wRadius);
 
-                if (pagePool!.TryAllocateAndStagePage(req.Handle.Index, req.PageId, rawBytes, req.Pinned, wCenter, wRadius, out var slot))
+                var wasAlreadyResident = pagePool!.IsPageResident(req.Handle.Index, req.PageId);
+                if (pagePool.TryAllocateAndStagePage(req.Handle.Index, req.PageId, rawBytes, req.Pinned, wCenter, wRadius, out var slot))
                 {
                     pagePool.TouchSlot(slot, frameNumber);
                     pageResidentCpu[rec.PageOffset + req.PageId] = slot;
                     pageTableDirty = true;
                     rec.GroupBitsetDirty = true;
-                    uploadedPagesTotal++;
+                    if (!wasAlreadyResident)
+                    {
+                        uploadedPagesTotal++;
+                    }
                 }
                 else
                 {
@@ -1275,6 +1299,17 @@ public sealed unsafe class ClusterLodPass : IDisposable
             cmp = a.Page.AssetIndex.CompareTo(b.Page.AssetIndex);
             return cmp != 0 ? cmp : a.Page.PageId.CompareTo(b.Page.PageId);
         });
+
+        var maxDeferred = Math.Max(options.MaxUploadsPerFrame * 8, 256);
+        if (sortedDeferredScratch.Count > maxDeferred)
+        {
+            for (var d = maxDeferred; d < sortedDeferredScratch.Count; d++)
+            {
+                var dropped = sortedDeferredScratch[d].Page;
+                deferredUploadSet.Remove((dropped.AssetIndex, dropped.Generation, dropped.PageId));
+            }
+            sortedDeferredScratch.RemoveRange(maxDeferred, sortedDeferredScratch.Count - maxDeferred);
+        }
 
         var uploadsThisFrame = 0;
         var dynamicSlots = pagePool!.DynamicSlotCount;

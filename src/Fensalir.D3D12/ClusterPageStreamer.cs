@@ -7,6 +7,13 @@ internal readonly record struct PageIoRequest(int AssetIndex, uint Generation, u
 
 internal readonly record struct CompletedPage(int AssetIndex, uint Generation, ushort PageId, byte[] Bytes);
 
+internal enum EnqueueResult
+{
+    Enqueued,
+    AlreadyQueuedOrFailed,
+    ChannelFull,
+}
+
 /// <summary>
 /// Bounded-channel background worker for asynchronous <c>.clod</c> disk/ZLib page decompression.
 /// Never touches GPU resources, <see cref="ClusterPagePool"/>, or <see cref="ClusterLodPass"/> tables.
@@ -17,6 +24,7 @@ internal sealed class ClusterPageStreamer : IDisposable
 
     private readonly Channel<PageIoRequest> channel;
     private readonly CancellationTokenSource cts = new();
+    private readonly ManualResetEventSlim? workerGate;
     private readonly Task workerTask;
     private readonly ConcurrentQueue<CompletedPage> completed = new();
     private readonly object sync = new();
@@ -28,12 +36,23 @@ internal sealed class ClusterPageStreamer : IDisposable
     private bool disposed;
 
     public ClusterPageStreamer()
+        : this(DefaultIoChannelCapacity, null)
     {
-        channel = Channel.CreateBounded<PageIoRequest>(new BoundedChannelOptions(DefaultIoChannelCapacity)
+    }
+
+    internal ClusterPageStreamer(int channelCapacity, ManualResetEventSlim? workerGate = null)
+    {
+        if (channelCapacity < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(channelCapacity), channelCapacity, "channelCapacity must be >= 1.");
+        }
+
+        this.workerGate = workerGate;
+        channel = Channel.CreateBounded<PageIoRequest>(new BoundedChannelOptions(channelCapacity)
         {
             SingleReader = true,
             SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropWrite,
+            FullMode = BoundedChannelFullMode.Wait,
         });
         workerTask = Task.Run(RunWorkerAsync);
     }
@@ -71,24 +90,24 @@ internal sealed class ClusterPageStreamer : IDisposable
         }
     }
 
-    public bool TryEnqueue(in PageIoRequest req)
+    public EnqueueResult TryEnqueue(in PageIoRequest req)
     {
         var key = (req.AssetIndex, req.Generation, req.PageId);
         lock (sync)
         {
             if (disposed || permanentFailed.Contains(key) || !queued.Add(key))
             {
-                return false;
+                return EnqueueResult.AlreadyQueuedOrFailed;
             }
 
             if (!channel.Writer.TryWrite(req))
             {
                 queued.Remove(key);
-                return false;
+                return EnqueueResult.ChannelFull;
             }
 
             pendingIoCount++;
-            return true;
+            return EnqueueResult.Enqueued;
         }
     }
 
@@ -101,19 +120,12 @@ internal sealed class ClusterPageStreamer : IDisposable
         }
     }
 
-    public void ClearQueued(int assetIndex, uint generation, ushort pageId)
-    {
-        lock (sync)
-        {
-            queued.Remove((assetIndex, generation, pageId));
-        }
-    }
-
     private async Task RunWorkerAsync()
     {
         var ct = cts.Token;
         try
         {
+            workerGate?.Wait(ct);
             await foreach (var req in channel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 var key = (req.AssetIndex, req.Generation, req.PageId);

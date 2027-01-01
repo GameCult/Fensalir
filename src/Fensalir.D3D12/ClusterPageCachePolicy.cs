@@ -108,9 +108,12 @@ public static class ClusterPageCachePolicy
                 continue;
             }
 
-            var slotDist = hasCamera
-                ? MathF.Max(0f, Vector3.Distance(camPosWorld, slot.WorldCenter) - slot.WorldRadius)
-                : 0f;
+            var slotDist = 0f;
+            if (hasCamera)
+            {
+                var rawDist = Vector3.Distance(camPosWorld, slot.WorldCenter) - slot.WorldRadius;
+                slotDist = float.IsFinite(rawDist) ? MathF.Max(0f, rawDist) : 0f;
+            }
 
             if (bestStaleSlot < 0 ||
                 slot.LastUsedFrame < bestStaleFrame ||
@@ -132,7 +135,8 @@ public static class ClusterPageCachePolicy
         //    closer requested page (reqDist * 1.15f < victimDist) to evict the farthest dynamic slot.
         if (hasCamera && float.IsFinite(requestedPageDistWorld))
         {
-            var threshold = requestedPageDistWorld * DistanceEvictionHysteresis;
+            var clampedRequestedDist = MathF.Max(0f, requestedPageDistWorld);
+            var threshold = clampedRequestedDist * DistanceEvictionHysteresis;
             var bestFarSlot = -1;
             var bestFarDist = threshold;
             var bestFarFrame = ulong.MaxValue;
@@ -145,7 +149,12 @@ public static class ClusterPageCachePolicy
                     continue;
                 }
 
-                var victimDist = MathF.Max(0f, Vector3.Distance(camPosWorld, slot.WorldCenter) - slot.WorldRadius);
+                var rawDist = Vector3.Distance(camPosWorld, slot.WorldCenter) - slot.WorldRadius;
+                if (!float.IsFinite(rawDist))
+                {
+                    continue;
+                }
+                var victimDist = MathF.Max(0f, rawDist);
                 if (victimDist <= threshold)
                 {
                     continue;

@@ -1284,6 +1284,13 @@ public sealed class Cut3aClusterLodTests
         Assert.False(ClusterPageCachePolicy.SelectEvictionVictim(
             slots, frameIndex, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 1350f, out _));
 
+        // 3b. NaN requested distance skips Pass 2; negative requested distance clamps to 0f.
+        Assert.False(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, frameIndex, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: float.NaN, out _));
+        Assert.True(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, frameIndex, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: -10f, out var victimNeg));
+        Assert.Equal(3u, victimNeg);
+
         // 4. Grace-window LRU pass at frame 15 (age = 5 >= 4): tie-breaks same LastUsedFrame by farthest world distance (slot 3).
         Assert.True(ClusterPageCachePolicy.SelectEvictionVictim(
             slots, currentFrame: 15, evictionGraceFrames: 4, hasCamera: true, camPos, requestedPageDistWorld: 2000f, out var victimStale));
@@ -1353,8 +1360,8 @@ public sealed class Cut3aClusterLodTests
 
         using var streamer = new ClusterPageStreamer();
         // 1. Enqueue page 1 twice -> deduplicated.
-        Assert.True(streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
-        Assert.False(streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
+        Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
+        Assert.Equal(EnqueueResult.AlreadyQueuedOrFailed, streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
 
         var completed = new List<CompletedPage>();
         SpinWaitUntil(() =>
@@ -1369,16 +1376,74 @@ public sealed class Cut3aClusterLodTests
         Assert.Equal(0, streamer.FailedIoCount);
 
         // 2. Corrupt page 2 fails permanently and cannot retry-spin.
-        Assert.True(streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
+        Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
         SpinWaitUntil(() => streamer.PendingIoCount == 0 && streamer.FailedIoCount >= 1, timeoutMs: 3000);
         Assert.Equal(1, streamer.FailedIoCount);
         Assert.False(string.IsNullOrWhiteSpace(streamer.LastIoError));
-        Assert.False(streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
+        Assert.Equal(EnqueueResult.AlreadyQueuedOrFailed, streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
         Assert.Equal(1, streamer.FailedIoCount);
 
         // 3. Re-enqueue valid page 3 and immediately dispose -> clean exit with zero hang/exception.
         streamer.TryEnqueue(new PageIoRequest(0, 1u, 3, asset));
         streamer.Dispose();
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void ClusterPageStreamer_SmallChannelCapacity_RejectsFullWithoutBlacklisting_AndReenqueuesCleanly()
+    {
+        var bytes = BuildMultiPagePaddingClod(pageCount: 9, compressPages: true, onlyFirstPinned: true);
+        using var ms = new MemoryStream(bytes, writable: false);
+        var asset = ClodAssetLoader.Open(ms, "burst9.clod", retainBytesForPaging: true);
+
+        using var gate = new ManualResetEventSlim(false);
+        using var streamer = new ClusterPageStreamer(channelCapacity: 2, workerGate: gate);
+
+        // Fill capacity=2 while worker is gated; burst pages 3..8 must return ChannelFull without blacklisting or leaking PendingIoCount.
+        Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(new PageIoRequest(0, 1u, 1, asset)));
+        Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(new PageIoRequest(0, 1u, 2, asset)));
+        Assert.Equal(2, streamer.PendingIoCount);
+
+        for (ushort p = 3; p <= 8; p++)
+        {
+            Assert.Equal(EnqueueResult.ChannelFull, streamer.TryEnqueue(new PageIoRequest(0, 1u, p, asset)));
+        }
+        Assert.Equal(2, streamer.PendingIoCount);
+
+        // Unblock worker and drain pages 1..2.
+        gate.Set();
+        var completed = new List<CompletedPage>();
+        SpinWaitUntil(() =>
+        {
+            streamer.DrainCompleted(completed);
+            return completed.Count >= 2 && streamer.PendingIoCount == 0;
+        }, timeoutMs: 3000);
+        Assert.Equal(0, streamer.PendingIoCount);
+        Assert.Equal(2, completed.Count);
+
+        // Rejected pages 3..8 must NOT be stuck in queued; re-enqueueing and draining all 6 succeeds cleanly.
+        for (ushort p = 3; p <= 8; p++)
+        {
+            Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(new PageIoRequest(0, 1u, p, asset)));
+        }
+
+        SpinWaitUntil(() =>
+        {
+            streamer.DrainCompleted(completed);
+            return completed.Count >= 8 && streamer.PendingIoCount == 0;
+        }, timeoutMs: 3000);
+
+        Assert.Equal(0, streamer.PendingIoCount);
+        Assert.Equal(0, streamer.FailedIoCount);
+        Assert.Equal(8, completed.Count);
+
+        var seenPages = new HashSet<ushort>();
+        for (var i = 0; i < completed.Count; i++)
+        {
+            var cp = completed[i];
+            Assert.True(seenPages.Add(cp.PageId));
+            Assert.Equal(asset.ReadPage(cp.PageId), cp.Bytes);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2467,7 +2532,7 @@ public sealed class Cut3aClusterLodTests
             pagePayloads: [page0, p0Root0, p0Root1, p0Root2]);
     }
 
-    private static byte[] BuildMultiPagePaddingClod(int pageCount)
+    private static byte[] BuildMultiPagePaddingClod(int pageCount, bool compressPages = false, bool onlyFirstPinned = false)
     {
         var bMin = new Vector3(-1f, -1f, -1f);
         var bMax = new Vector3(1f, 1f, 1f);
@@ -2478,20 +2543,26 @@ public sealed class Cut3aClusterLodTests
         var clusters = new ClodCluster[pageCount];
         var ranges = new (uint, ushort, ushort, uint)[pageCount];
         var payloads = new byte[pageCount][];
+        var compFlag = compressPages ? ClodAssetLoader.PageFlagCompressed : (ushort)0;
+
         for (var p = 0; p < pageCount; p++)
         {
-            clusters[p] = new ClodCluster(Vector3.Zero, 1.5f, 0f, float.PositiveInfinity, Vector3.Zero, 1.5f, (ushort)p, 0, 3, 1, 0, 0);
-            ranges[p] = ((uint)p, (ushort)1, ClodAssetLoader.PageFlagPinnedRoot, 0u);
+            var isPinned = !onlyFirstPinned || p == 0;
+            clusters[p] = isPinned
+                ? new ClodCluster(Vector3.Zero, 1.5f, onlyFirstPinned ? 1f : 0f, float.PositiveInfinity, Vector3.Zero, 1.5f, (ushort)p, 0, 3, 1, onlyFirstPinned ? (byte)1 : (byte)0, 0)
+                : new ClodCluster(Vector3.Zero, 1.5f, 0f, 1f, Vector3.Zero, 1.5f, (ushort)p, 0, 3, 1, 0, 0);
+            var flags = (ushort)((isPinned ? ClodAssetLoader.PageFlagPinnedRoot : 0) | compFlag);
+            ranges[p] = ((uint)p, (ushort)1, flags, isPinned && onlyFirstPinned ? 1u : 0u);
             payloads[p] = payload;
         }
 
         return SerializeClod(
             version: 1,
-            compressPages: false,
+            compressPages: compressPages,
             sourceWindingCcw: true,
             bMin, bMax,
-            rootClusterCount: (uint)pageCount,
-            maxLodLevel: 0,
+            rootClusterCount: onlyFirstPinned ? 1u : (uint)pageCount,
+            maxLodLevel: onlyFirstPinned ? (byte)1 : (byte)0,
             materialCount: 1,
             tileBounds: [],
             clusters,

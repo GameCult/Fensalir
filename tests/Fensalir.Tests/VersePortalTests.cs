@@ -56,6 +56,12 @@ public sealed class VersePortalTests
         Assert.False(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(0f, 0f, 1.0f), 0.25f));
         Assert.False(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(5.0f, 0f, 0.1f), 0.25f));
         Assert.False(PortalAperturePass.IsCameraStraddlingPortal(in portal, new Vector3(0f, 0f, 0.1f), 0.0f));
+
+        // ComputeClipPlane tie-break at dot == 0 must orient along cameraForward.
+        var planeAtZeroNegZ = PortalAperturePass.ComputeClipPlane(Vector3.Zero, Vector3.UnitZ, Vector3.Zero, -Vector3.UnitZ);
+        Assert.True(planeAtZeroNegZ.Z < -0.5f, $"Expected -Z normal at dot==0 when looking -Z, got {planeAtZeroNegZ}");
+        var planeAtZeroPosZ = PortalAperturePass.ComputeClipPlane(Vector3.Zero, Vector3.UnitZ, Vector3.Zero, Vector3.UnitZ);
+        Assert.True(planeAtZeroPosZ.Z > 0.5f, $"Expected +Z normal at dot==0 when looking +Z, got {planeAtZeroPosZ}");
     }
 
     [Fact]
@@ -97,6 +103,16 @@ public sealed class VersePortalTests
             new Vector3(0.35f, 0.6f, 0.35f),
             new Vector3(0.95f, 0.95f, 0.05f),
             new Vector3(3.0f, 3.0f, 0.05f));
+        using var straddleOccluderMesh = CreateBoxMesh(
+            device, bindless, "Verse0StraddleOccluder",
+            new Vector3(0.03f, 0.20f, 0.02f),
+            new Vector3(0.95f, 0.06f, 0.06f),
+            new Vector3(2.4f, 0.04f, 0.04f));
+        using var movingBackdropMesh = CreateBoxMesh(
+            device, bindless, "Verse0MovingBackdrop",
+            new Vector3(0.6f, 0.4f, 0.2f),
+            new Vector3(0.8f, 0.2f, 0.1f),
+            new Vector3(1.5f, 0.2f, 0.1f));
 
         var drawItems = new List<PbrMeshPass.DrawItem>
         {
@@ -145,12 +161,20 @@ public sealed class VersePortalTests
         Assert.True(Matrix4x4.Invert(viewProj, out var invViewProj));
 
         var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrSize);
+        var velFootprint = GetPlacedFootprint(PbrMeshPass.VelocityFormat, w, h, out var velSize);
         var verseFootprint = GetPlacedFootprint(PortalAperturePass.VerseIdFormat, w, h, out var verseSize);
 
         using var hdrReadback = CreateReadback(device.Device, hdrSize);
+        using var velReadback = CreateReadback(device.Device, velSize);
         using var verseReadback = CreateReadback(device.Device, verseSize);
         using var straddleHdrReadback = CreateReadback(device.Device, hdrSize);
         using var straddleVerseReadback = CreateReadback(device.Device, verseSize);
+        using var straddleOccHdrReadback = CreateReadback(device.Device, hdrSize);
+        using var straddleOccVerseReadback = CreateReadback(device.Device, verseSize);
+        using var straddleNearHdrReadback = CreateReadback(device.Device, hdrSize);
+        using var straddleNearVerseReadback = CreateReadback(device.Device, verseSize);
+        using var straddleZeroHdrReadback = CreateReadback(device.Device, hdrSize);
+        using var straddleZeroVerseReadback = CreateReadback(device.Device, verseSize);
         using var taaPrevReadback = CreateReadback(device.Device, hdrSize);
         using var taaMovedReadback = CreateReadback(device.Device, hdrSize);
         using var flippedHdrReadback = CreateReadback(device.Device, hdrSize);
@@ -166,8 +190,11 @@ public sealed class VersePortalTests
             bool runVolumetrics,
             ID3D12Resource? outHdrReadback,
             ID3D12Resource? outVerseReadback,
-            bool readTaaOutput = false)
+            bool readTaaOutput = false,
+            IReadOnlyList<PbrMeshPass.DrawItem>? frameItems = null,
+            ID3D12Resource? outVelReadback = null)
         {
+            var items = frameItems ?? drawItems;
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
                 CommandListType.Direct, slot.DirectAllocator);
@@ -175,7 +202,7 @@ public sealed class VersePortalTests
             atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
 
             pbrPass.Record(
-                cmd, slot.Index, frameViewProj, frameCamPos, drawItems,
+                cmd, slot.Index, frameViewProj, frameCamPos, items,
                 new Color4(0f, 0f, 0f, 1f),
                 iblTint: envs[currentVerse].IblTint,
                 activeVerse: currentVerse,
@@ -189,7 +216,7 @@ public sealed class VersePortalTests
             foreach (var targetVerse in visibleVerses)
             {
                 pbrPass.Record(
-                    cmd, slot.Index, frameViewProj, frameCamPos, drawItems,
+                    cmd, slot.Index, frameViewProj, frameCamPos, items,
                     new Color4(0f, 0f, 0f, 1f),
                     iblTint: envs[targetVerse].IblTint,
                     activeVerse: targetVerse,
@@ -201,6 +228,11 @@ public sealed class VersePortalTests
             portalPass.RecordVerseSky(
                 cmd, slot.Index, pbrPass, frameInvViewProj,
                 atmospherePass, sunDir, sunIntensity: 18f, skyExposure: 3.0f);
+
+            if (outVelReadback is not null)
+            {
+                CopyTex2D(cmd, pbrPass.VelocityTarget, outVelReadback, velFootprint);
+            }
 
             if (runVolumetrics)
             {
@@ -243,8 +275,29 @@ public sealed class VersePortalTests
             frameRing.EndFrame(device.DirectQueue);
         }
 
-        // Frame A: CurrentVerse = 0 with portal at X = 0.
-        RenderFrame(0u, camPos, viewProj, invViewProj, [portal], 0u, runVolumetrics: true, hdrReadback, verseReadback, readTaaOutput: false);
+        // Validate currentVerse >= MaxVerses bounds guard.
+        {
+            var checkSlot = frameRing.BeginFrame();
+            using var checkCmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct, checkSlot.DirectAllocator);
+            Assert.Throws<ArgumentOutOfRangeException>(() => portalPass.RecordMaskAndResetDepth(
+                checkCmd, checkSlot.Index, pbrPass, PortalAperturePass.MaxVerses,
+                viewProj, camPos, nearPlane, [portal], envs));
+            checkCmd.Close();
+            device.DirectQueue.ExecuteCommandList(checkCmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Frame A: CurrentVerse = 0 with portal at X = 0 + moving Verse 0 object behind portal sky at (140,100).
+        var frameAItems = new List<PbrMeshPass.DrawItem>(drawItems)
+        {
+            new(
+                movingBackdropMesh,
+                Matrix4x4.CreateTranslation(0.6f, 0.9f, -5.0f),
+                PrevWorldTransform: Matrix4x4.CreateTranslation(2.2f, 0.9f, -5.0f),
+                VerseMask: 1u << 0),
+        };
+        RenderFrame(0u, camPos, viewProj, invViewProj, [portal], 0u, runVolumetrics: true, hdrReadback, verseReadback, readTaaOutput: false, frameItems: frameAItems, outVelReadback: velReadback);
 
         var hdrPixels = ReadRgba16F(hdrReadback, hdrFootprint, (int)w, (int)h);
         var versePixels = ReadRg8UInt(verseReadback, verseFootprint, (int)w, (int)h);
@@ -268,11 +321,15 @@ public sealed class VersePortalTests
         var cyanPillar = SampleHdr(hdrPixels, w, 138, 140);
         Assert.True(cyanPillar.Y > cyanPillar.X * 2.0f && cyanPillar.Z > cyanPillar.X * 2.0f, $"Expected Verse 1 cyan pillar inside portal, got {cyanPillar}");
 
-        // (4) Portal sky pixel (140, 100) is dark purple Drift sky vs bright ClearSion outside.
+        // (4) Portal sky pixel (140, 100) is dark purple Drift sky vs bright ClearSion outside,
+        // and RecordVerseSky cleared stale VelocityTarget from the moving Verse 0 backdrop behind it.
         Assert.Equal((1, 1), SampleVerse(versePixels, w, 140, 100));
         var driftSky = SampleHdr(hdrPixels, w, 140, 100);
         Assert.True(driftSky.Z > driftSky.Y && driftSky.X > driftSky.Y, $"Expected purple Drift sky inside portal, got {driftSky}");
         Assert.True(driftSky.Length() < clearSionSky.Length(), $"Expected Drift sky darker than ClearSion sky ({driftSky} vs {clearSionSky})");
+        var velPixels = ReadRg16F(velReadback, velFootprint, (int)w, (int)h);
+        var portalSkyVel = SampleVel(velPixels, w, 140, 100);
+        Assert.True(portalSkyVel.LengthSquared() < 1e-6f, $"Expected VerseSky to clear stale Verse 0 velocity at (140,100), got {portalSkyVel}");
 
         // (5) Verse 1 front blocker closer than portal plane (166, 110) is clipped by ClipPlane (shows Drift sky, not yellow-green).
         Assert.Equal((1, 1), SampleVerse(versePixels, w, 166, 110));
@@ -294,6 +351,56 @@ public sealed class VersePortalTests
         Assert.Equal((1, 255), straddleCenterVerse);
         var straddleCenterColor = SampleHdr(straddleHdr, w, 128, 128);
         Assert.True(float.IsFinite(straddleCenterColor.X) && straddleCenterColor.Length() > 0.02f, $"Expected valid non-blank straddling pixel, got {straddleCenterColor}");
+
+        // (6b) Closer CurrentVerse occluder survives while straddling (within 2.5*nearPlane and at near plane).
+        var nearStraddleCamPos = new Vector3(0f, 0f, 0.40f);
+        var nearStraddleView = Matrix4x4.CreateLookAt(nearStraddleCamPos, new Vector3(0f, 0f, -5f), Vector3.UnitY);
+        var nearStraddleViewProj = nearStraddleView * proj;
+        Assert.True(Matrix4x4.Invert(nearStraddleViewProj, out var nearStraddleInvViewProj));
+        Assert.True(PortalAperturePass.IsCameraStraddlingPortal(in portal, nearStraddleCamPos, nearPlane * 2.5f));
+        var nearStraddleItems = new List<PbrMeshPass.DrawItem>(drawItems)
+        {
+            // Between near plane (z=0.15) and portal (z=0.0): front face at z=0.10, back at z=0.06.
+            new(straddleOccluderMesh, Matrix4x4.CreateTranslation(-0.08f, 0f, 0.08f), VerseMask: 1u << 0),
+        };
+        taaPass.ResetHistory();
+        RenderFrame(0u, nearStraddleCamPos, nearStraddleViewProj, nearStraddleInvViewProj, [portal], 0u, runVolumetrics: false, straddleOccHdrReadback, straddleOccVerseReadback, frameItems: nearStraddleItems);
+        var straddleOccHdr = ReadRgba16F(straddleOccHdrReadback, hdrFootprint, (int)w, (int)h);
+        var straddleOccVerse = ReadRg8UInt(straddleOccVerseReadback, verseFootprint, (int)w, (int)h);
+        Assert.Equal((0, 0), SampleVerse(straddleOccVerse, w, 68, 128));
+        var straddleOccColor = SampleHdr(straddleOccHdr, w, 68, 128);
+        Assert.True(straddleOccColor.X > straddleOccColor.Y * 2.0f && straddleOccColor.X > straddleOccColor.Z * 2.0f,
+            $"Expected closer Verse 0 occluder to survive straddling at (68,128), got {straddleOccColor}");
+        Assert.Equal((1, 1), SampleVerse(straddleOccVerse, w, 180, 128));
+
+        // (6c) Deep straddle (camPos.z = 0.10, NearCapPs active) with CurrentVerse occluder right at near plane (z = -0.15).
+        var deepOccItems = new List<PbrMeshPass.DrawItem>(drawItems)
+        {
+            new(straddleOccluderMesh, Matrix4x4.CreateTranslation(-0.07f, 0f, -0.17f), VerseMask: 1u << 0),
+        };
+        taaPass.ResetHistory();
+        RenderFrame(0u, straddleCamPos, straddleViewProj, straddleInvViewProj, [portal], 0u, runVolumetrics: false, straddleNearHdrReadback, straddleNearVerseReadback, frameItems: deepOccItems);
+        var straddleNearHdr = ReadRgba16F(straddleNearHdrReadback, hdrFootprint, (int)w, (int)h);
+        var straddleNearVerse = ReadRg8UInt(straddleNearVerseReadback, verseFootprint, (int)w, (int)h);
+        Assert.Equal((0, 0), SampleVerse(straddleNearVerse, w, 68, 128));
+        var deepOccColor = SampleHdr(straddleNearHdr, w, 68, 128);
+        Assert.True(deepOccColor.X > deepOccColor.Y * 2.0f && deepOccColor.X > deepOccColor.Z * 2.0f,
+            $"Expected near-plane Verse 0 occluder to survive NearCapPs at (68,128), got {deepOccColor}");
+        Assert.Equal((1, 255), SampleVerse(straddleNearVerse, w, 180, 128));
+
+        // (6d) Exact plane crossing (camPos.z == 0.0, dot == 0) produces zero flash.
+        var zeroPlaneCamPos = Vector3.Zero;
+        var zeroPlaneView = Matrix4x4.CreateLookAt(zeroPlaneCamPos, new Vector3(0f, 0f, -5f), Vector3.UnitY);
+        var zeroPlaneViewProj = zeroPlaneView * proj;
+        Assert.True(Matrix4x4.Invert(zeroPlaneViewProj, out var zeroPlaneInvViewProj));
+        taaPass.ResetHistory();
+        RenderFrame(0u, zeroPlaneCamPos, zeroPlaneViewProj, zeroPlaneInvViewProj, [portal], 0u, runVolumetrics: false, straddleZeroHdrReadback, straddleZeroVerseReadback);
+        var straddleZeroHdr = ReadRgba16F(straddleZeroHdrReadback, hdrFootprint, (int)w, (int)h);
+        var straddleZeroVerse = ReadRg8UInt(straddleZeroVerseReadback, verseFootprint, (int)w, (int)h);
+        Assert.Equal((1, 255), SampleVerse(straddleZeroVerse, w, 128, 128));
+        var zeroPlaneColor = SampleHdr(straddleZeroHdr, w, 128, 128);
+        Assert.True(float.IsFinite(zeroPlaneColor.X) && zeroPlaneColor.Length() > 0.02f,
+            $"Expected valid non-blank pixel right on portal plane (dot==0), got {zeroPlaneColor}");
 
         // (7) Moving portal rim TAA history rejection: Frame 0 at X=0, Frame 1 portal shifts right to X=+3.2.
         taaPass.ResetHistory();
@@ -419,6 +526,7 @@ public sealed class VersePortalTests
         var bpp = format switch
         {
             Format.R16G16B16A16_Float => 8u,
+            Format.R16G16_Float => 4u,
             Format.R8G8_UInt => 2u,
             _ => throw new NotSupportedException($"Unsupported format {format}."),
         };
@@ -507,6 +615,36 @@ public sealed class VersePortalTests
     {
         var idx = (y * (int)width + x) * 4;
         return new Vector3(pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+    }
+
+    private static float[] ReadRg16F(ID3D12Resource readback, PlacedSubresourceFootPrint fp, int width, int height)
+    {
+        var result = new float[width * height * 2];
+        var pitch = (int)fp.Footprint.RowPitch;
+        var span = readback.Map<byte>(0, pitch * height);
+        try
+        {
+            for (var y = 0; y < height; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(span.Slice(y * pitch, width * 4));
+                var dstIdx = y * width * 2;
+                for (var x = 0; x < width * 2; x++)
+                {
+                    result[dstIdx + x] = (float)row[x];
+                }
+            }
+        }
+        finally
+        {
+            readback.Unmap(0, null);
+        }
+        return result;
+    }
+
+    private static Vector2 SampleVel(float[] pixels, uint width, int x, int y)
+    {
+        var idx = (y * (int)width + x) * 2;
+        return new Vector2(pixels[idx], pixels[idx + 1]);
     }
 
     private static (byte VerseId, byte PortalSlot) SampleVerse((byte VerseId, byte PortalSlot)[] pixels, uint width, int x, int y) =>

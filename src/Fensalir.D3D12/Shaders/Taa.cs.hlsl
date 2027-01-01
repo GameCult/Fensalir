@@ -217,16 +217,36 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
+    int2 prevPx = clamp(int2(prevUv * texSize), int2(0, 0), maxPx);
+    bool useCatmullRom = true;
     if (hasVerse && gRoot.PrevVerseSrv != INVALID_BINDLESS)
     {
         Texture2D<uint> prevVerseTex = ResourceDescriptorHeap[gRoot.PrevVerseSrv];
-        int2 prevPx = clamp(int2(prevUv * texSize), int2(0, 0), maxPx);
         uint prevVid = prevVerseTex.Load(int3(prevPx, 0));
         if (currVid != prevVid)
         {
             outTex[px] = float4(currColor, 1.0f);
             return;
         }
+
+        // Guard Catmull-Rom's 5-tap bilinear cross footprint (12 texels around prevUv)
+        // so moving portal rims never bleed 1-2px opposite-verse history.
+        int2 p1 = int2(floor(prevUv * texSize - 0.5f));
+        uint mismatch = 0u;
+        [unroll]
+        for (int dy = -1; dy <= 2; dy++)
+        {
+            [unroll]
+            for (int dx = -1; dx <= 2; dx++)
+            {
+                if (!((dx == -1 || dx == 2) && (dy == -1 || dy == 2)))
+                {
+                    int2 tapPx = clamp(p1 + int2(dx, dy), int2(0, 0), maxPx);
+                    mismatch |= (prevVerseTex.Load(int3(tapPx, 0)) != currVid) ? 1u : 0u;
+                }
+            }
+        }
+        useCatmullRom = (mismatch == 0u);
     }
 
     // YCoCg variance clipping.
@@ -237,7 +257,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 clipMin = max(nMin, mean - gRoot.VarianceGamma * stddev);
     float3 clipMax = min(nMax, mean + gRoot.VarianceGamma * stddev);
 
-    float3 histRgb = SampleHistoryCatmullRom(histTex, clampSmp, prevUv, texSize, invTexSize);
+    float3 histRgb = useCatmullRom
+        ? SampleHistoryCatmullRom(histTex, clampSmp, prevUv, texSize, invTexSize)
+        : SanitizeHdr(histTex.Load(int3(prevPx, 0)).rgb);
     float3 histYcc = clamp(RgbToYCoCg(histRgb), clipMin, clipMax);
     float3 clampedHistRgb = SanitizeHdr(YCoCgToRgb(histYcc));
 

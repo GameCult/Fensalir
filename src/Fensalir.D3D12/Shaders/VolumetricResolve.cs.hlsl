@@ -172,7 +172,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        if (hasVerse && matchedVerseW <= 0.0f && isSky)
+        if (hasVerse && matchedVerseW <= 0.0f)
         {
             m = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }

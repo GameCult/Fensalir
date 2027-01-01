@@ -142,6 +142,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
             var compiler = new DxcShaderCompiler();
 
             var apertureVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PortalAperture.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+            var nearCapVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PortalAperture.vs.hlsl"), "NearCapVs", DxcShaderCompiler.DefaultVertexProfile);
             var aperturePs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PortalAperture.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
             var clearCs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PortalAperture.ps.hlsl"), "ClearCs", DxcShaderCompiler.DefaultComputeProfile);
             var nearCapPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "PortalAperture.ps.hlsl"), "NearCapPs", DxcShaderCompiler.DefaultPixelProfile);
@@ -196,10 +197,14 @@ public sealed unsafe class PortalAperturePass : IDisposable
             });
             portalAperturePso.Name = "Fensalir.PortalAperturePso";
 
+            var nearCapDepthState = DepthStencilDescription.Default;
+            nearCapDepthState.DepthWriteMask = DepthWriteMask.Zero;
+            nearCapDepthState.DepthFunc = ComparisonFunction.GreaterEqual;
+
             nearCapPso = device.CreateGraphicsPipelineState(new GraphicsPipelineStateDescription
             {
                 RootSignature = bindless.RootSignature,
-                VertexShader = fullscreenVs.ToArray(),
+                VertexShader = nearCapVs.ToArray(),
                 PixelShader = nearCapPs.ToArray(),
                 BlendState = noBlend,
                 SampleMask = uint.MaxValue,
@@ -209,10 +214,11 @@ public sealed unsafe class PortalAperturePass : IDisposable
                     CullMode = CullMode.None,
                     DepthClipEnable = false,
                 },
-                DepthStencilState = DepthStencilDescription.None,
+                DepthStencilState = nearCapDepthState,
                 InputLayout = new InputLayoutDescription([]),
                 PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
                 RenderTargetFormats = [VerseIdFormat],
+                DepthStencilFormat = PbrMeshPass.DepthFormat,
                 SampleDescription = new SampleDescription(1, 0),
             });
             nearCapPso.Name = "Fensalir.PortalNearCapPso";
@@ -259,7 +265,13 @@ public sealed unsafe class PortalAperturePass : IDisposable
                 DepthStencilState = skyDepthState,
                 InputLayout = new InputLayoutDescription([]),
                 PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-                RenderTargetFormats = [PbrMeshPass.HdrFormat],
+                RenderTargetFormats =
+                [
+                    PbrMeshPass.HdrFormat,
+                    PbrMeshPass.VelocityFormat,
+                    PbrMeshPass.NormalRoughnessFormat,
+                    PbrMeshPass.AlbedoMetallicFormat,
+                ],
                 DepthStencilFormat = PbrMeshPass.DepthFormat,
                 SampleDescription = new SampleDescription(1, 0),
             });
@@ -401,13 +413,28 @@ public sealed unsafe class PortalAperturePass : IDisposable
     /// Computes a world-space clip plane (<c>dot(float4(P, 1), plane) &gt;= 0</c>) pointing away from
     /// <paramref name="cameraPos"/> into the portal interior.
     /// </summary>
-    public static Vector4 ComputeClipPlane(Vector3 center, Vector3 normal, Vector3 cameraPos)
+    public static Vector4 ComputeClipPlane(
+        Vector3 center,
+        Vector3 normal,
+        Vector3 cameraPos,
+        Vector3? cameraForward = null)
     {
         var lenSq = normal.LengthSquared();
         var n = lenSq > 1e-12f ? Vector3.Normalize(normal) : Vector3.UnitZ;
-        if (Vector3.Dot(cameraPos - center, n) > 0.0f)
+        var dist = Vector3.Dot(cameraPos - center, n);
+        if (MathF.Abs(dist) > 1e-6f)
         {
-            n = -n;
+            if (dist > 0.0f)
+            {
+                n = -n;
+            }
+        }
+        else if (cameraForward is { } fwd && fwd.LengthSquared() > 1e-12f)
+        {
+            if (Vector3.Dot(fwd, n) < 0.0f)
+            {
+                n = -n;
+            }
         }
         return new Vector4(n, -Vector3.Dot(n, center));
     }
@@ -422,7 +449,8 @@ public sealed unsafe class PortalAperturePass : IDisposable
         uint currentVerse,
         Vector3 cameraPos,
         out uint targetVerse,
-        out Vector4 clipPlane)
+        out Vector4 clipPlane,
+        Vector3? cameraForward = null)
     {
         if (currentVerse == portal.VerseA && portal.VerseB != currentVerse)
         {
@@ -440,7 +468,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
         }
 
         var normal = Vector3.Cross(portal.Right, portal.Up);
-        clipPlane = ComputeClipPlane(portal.Center, normal, cameraPos);
+        clipPlane = ComputeClipPlane(portal.Center, normal, cameraPos, cameraForward);
         return true;
     }
 
@@ -534,6 +562,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(currentVerse, MaxVerses);
 
         if (!environments.IsEmpty)
         {
@@ -556,6 +585,25 @@ public sealed unsafe class PortalAperturePass : IDisposable
         commandList.SetComputeRoot32BitConstants(0, 26, &clearRc, 0);
         commandList.Dispatch((Width + 7u) / 8u, (Height + 7u) / 8u, 1);
 
+        var hasInv = Matrix4x4.Invert(viewProj, out var invViewProj);
+        Vector3? cameraForward = null;
+        if (hasInv)
+        {
+            var cNear = Vector4.Transform(new Vector4(0f, 0f, 1f, 1f), invViewProj);
+            var cFar = Vector4.Transform(new Vector4(0f, 0f, 0.05f, 1f), invViewProj);
+            var pNear = new Vector3(cNear.X, cNear.Y, cNear.Z) / (MathF.Abs(cNear.W) > 1e-6f ? cNear.W : 1f);
+            var pFar = new Vector3(cFar.X, cFar.Y, cFar.Z) / (MathF.Abs(cFar.W) > 1e-6f ? cFar.W : 1f);
+            var fwd = pFar - pNear;
+            if (fwd.LengthSquared() > 1e-12f)
+            {
+                cameraForward = Vector3.Normalize(fwd);
+            }
+        }
+        else
+        {
+            invViewProj = Matrix4x4.Identity;
+        }
+
         var gpuPortals = new List<PortalQuadGpu>(Math.Min(portals.Length, (int)MaxPortals));
         var visibleVerses = new List<uint>();
         var anyStraddling = false;
@@ -563,7 +611,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
         for (var i = 0; i < portals.Length; i++)
         {
             ref readonly var p = ref portals[i];
-            if (!ResolvePortalDirection(in p, currentVerse, cameraPos, out var targetVerse, out var clipPlane))
+            if (!ResolvePortalDirection(in p, currentVerse, cameraPos, out var targetVerse, out var clipPlane, cameraForward))
             {
                 continue;
             }
@@ -644,11 +692,11 @@ public sealed unsafe class PortalAperturePass : IDisposable
         commandList.SetGraphicsRoot32BitConstants(0, 17, &drawRc, 0);
         commandList.DrawInstanced(6, (uint)gpuPortals.Count, 0, 0);
 
-        // 3. Straddling near-cap pass (fills aperture pixels where portal plane intersects near plane).
+        // 3. Straddling near-cap pass (fills aperture pixels where portal plane intersects near plane,
+        // depth-tested against CurrentVerse read-only DSV so closer CurrentVerse geometry survives).
         if (anyStraddling)
         {
-            var invViewProj = Matrix4x4.Invert(viewProj, out var inv) ? inv : Matrix4x4.Identity;
-            commandList.OMSetRenderTargets([verseRtv], null);
+            commandList.OMSetRenderTargets([verseRtv], pbrPass.DepthReadOnlyDsv);
             commandList.SetPipelineState(nearCapPso!);
 
             var capRc = new PortalApertureRootConstants
@@ -744,9 +792,14 @@ public sealed unsafe class PortalAperturePass : IDisposable
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
 
         pbrPass.HdrColor.Transition(commandList, ResourceStates.RenderTarget);
+        pbrPass.VelocityTarget.Transition(commandList, ResourceStates.RenderTarget);
+        pbrPass.NormalRoughnessTarget.Transition(commandList, ResourceStates.RenderTarget);
+        pbrPass.AlbedoMetallicTarget.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthRead);
 
-        commandList.OMSetRenderTargets(pbrPass.HdrRtv, pbrPass.DepthReadOnlyDsv);
+        commandList.OMSetRenderTargets(
+            [pbrPass.HdrRtv, pbrPass.VelocityRtv, pbrPass.NormalRoughnessRtv, pbrPass.AlbedoMetallicRtv],
+            pbrPass.DepthReadOnlyDsv);
         commandList.RSSetViewport(new Viewport(0, 0, pbrPass.Width, pbrPass.Height, 0f, 1f));
         commandList.RSSetScissorRect(new RectI(0, 0, (int)pbrPass.Width, (int)pbrPass.Height));
         commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);

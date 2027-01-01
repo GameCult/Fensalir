@@ -55,7 +55,15 @@ struct PsIn
     float2 Ndc : TEXCOORD0;
 };
 
-float4 main(PsIn input) : SV_Target0
+struct PsOut
+{
+    float4 Color : SV_Target0;
+    float2 Velocity : SV_Target1;
+    float4 NormalRoughness : SV_Target2;
+    float4 AlbedoMetallic : SV_Target3;
+};
+
+PsOut main(PsIn input)
 {
     float4 pNear = mul(float4(input.Ndc, 1.0f, 1.0f), gRoot.InvViewProj);
     float4 pFar = mul(float4(input.Ndc, 0.01f, 1.0f), gRoot.InvViewProj);
@@ -118,9 +126,14 @@ float4 main(PsIn input) : SV_Target0
     if (env.SkyOverrideBlend > 0.0f)
     {
         float zenithT = saturate(dir.y);
-        float3 overrideSky = lerp(env.SkyOverrideColor, env.SkyZenithColor, pow(zenithT, 0.85f));
+        float3 overrideSky = lerp(env.SkyOverrideColor, env.SkyZenithColor, pow(max(zenithT, 1e-6f), 0.85f));
         sky = lerp(sky, overrideSky, saturate(env.SkyOverrideBlend));
     }
 
-    return float4(max(sky * (bp.SkyExposure * env.SkyExposureScale), 0.0f), 1.0f);
+    PsOut o;
+    o.Color = float4(max(sky * (bp.SkyExposure * env.SkyExposureScale), 0.0f), 1.0f);
+    o.Velocity = float2(0.0f, 0.0f);
+    o.NormalRoughness = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    o.AlbedoMetallic = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return o;
 }

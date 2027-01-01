@@ -21,10 +21,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Fensalir.Audio\Fensalir.Audio.csproj" />
     <ProjectReference Include="..\..\src\Fensalir.Contracts\Fensalir.Contracts.csproj" />
     <ProjectReference Include="..\..\src\Fensalir.D3D12\Fensalir.D3D12.csproj" />
     <ProjectReference Include="..\..\src\Fensalir.Host\Fensalir.Host.csproj" />
     <ProjectReference Include="..\..\src\Fensalir.Sample.Minimal\Fensalir.Sample.Minimal.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\Audio\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

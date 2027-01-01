@@ -1020,10 +1020,12 @@ void SampleBrickmapMedium(
         heightFrac = saturate(cProbe.r);
 
         // Fast conservative empty-space skip inside allocated bricks before any Tri3D ALU:
-        // guarantees zero wasted curl evaluations on outer air corners.
+        // guarantees zero wasted curl evaluations on outer air corners while never clipping
+        // slender curling tips or upper-left smoke wisps.
         float distApprox = dProbe.a * emitterRadius;
         float baseR = max(emitterRadius, 0.12f);
-        if (distApprox > baseR * 1.18f + 0.24f)
+        float skipPad = (heightFrac > 0.24f) ? (baseR * 1.52f + 0.32f) : (baseR * 1.24f + 0.28f);
+        if (distApprox > skipPad)
         {
             return;
         }
@@ -1037,25 +1039,25 @@ void SampleBrickmapMedium(
         // 2-stage iterative semi-Lagrangian Tri3D domain folding (pure 3D vector warp into smooth SDF).
         // Zero raw Tri3D scalar ever enters density, distance, color, or heat.
         // Stage 1: Buoyant billow & dramatic asymmetric tongue curls anchored at the base.
-        float whip1 = pow(max(heightFrac, 0.02f), 1.15f);
-        float3 q1 = worldPos * float3(1.85f, 0.95f, 1.85f) - float3(0.0f, elapsed * 1.45f, 0.0f);
+        float whip1 = pow(max(heightFrac, 0.02f), 1.10f);
+        float3 q1 = worldPos * float3(1.90f, 0.95f, 1.90f) - float3(0.0f, elapsed * 1.45f, 0.0f);
         flameCurl1 = Tri3D(q1, q1 * 1.61803398875f + float3(2.3f, -elapsed * 0.89f, 1.7f));
-        float amp1 = lerp(0.025f, 0.145f, whip1);
-        float3 warp1 = float3(flameCurl1.x, flameCurl1.y * 0.38f, flameCurl1.z) * amp1;
-        warp1.xz += bulkSway * lerp(0.006f, 0.036f, whip1);
+        float amp1 = lerp(0.032f, 0.145f, whip1);
+        float3 warp1 = float3(flameCurl1.x, flameCurl1.y * 0.36f, flameCurl1.z) * amp1;
+        warp1.xz += bulkSway * lerp(0.008f, 0.042f, whip1);
         p1 = worldPos - warp1;
 
-        // Stage 2: Clean medium vortex-sheet folds evaluated at p1 (advected by Stage 1!),
-        // Gabor-attenuated by coneWidth and kept Jacobian-safe so sheets stay liquid-smooth (zero specks).
-        float wF2 = coneWidth * 3.6f;
+        // Stage 2: Crisp vortex-sheet wrinkling starting strong right at the roaring fuel bed,
+        // Gabor-attenuated by coneWidth and kept Jacobian-safe so ribbons stay razor-clean (zero specks).
+        float wF2 = coneWidth * 3.1f;
         float g2 = exp(-4.934802f * wF2 * wF2);
         float3 p2 = p1;
         if (g2 > 0.05f)
         {
-            float3 q2 = p1 * float3(3.6f, 1.95f, 3.6f) - float3(0.0f, elapsed * 2.35f, 0.0f);
+            float3 q2 = p1 * float3(3.25f, 1.90f, 3.25f) - float3(0.0f, elapsed * 2.35f, 0.0f);
             flameCurl2 = Tri3D(q2, q2 * 1.61803398875f + float3(-1.9f, -elapsed * 1.45f, 3.1f));
-            float amp2 = lerp(0.048f, 0.072f, heightFrac) * g2;
-            p2 = p1 - float3(flameCurl2.x, flameCurl2.y * 0.50f, flameCurl2.z) * amp2;
+            float amp2 = lerp(0.068f, 0.058f, heightFrac) * g2;
+            p2 = p1 - float3(flameCurl2.x, flameCurl2.y * 0.42f, flameCurl2.z) * amp2;
         }
 
         evalPos = p2;
@@ -1098,81 +1100,83 @@ void SampleBrickmapMedium(
 
             // Pure warped-SDF geometry ONLY: Tri3D was used strictly as the 3D vector domain warp on evalPos.
             // Zero raw Tri3D/noise scalar values ever enter density, distance, color, or heat.
-            float taperBias = lerp(-0.04f, 0.12f, heightFrac * heightFrac);
+            float taperBias = lerp(-0.04f, 0.22f, heightFrac * heightFrac);
             float warpedDist = clamp(smoothDist + taperBias, 0.0f, 1.5f);
 
-            // Razor-crisp 5% flame front sheet boundary.
-            flameMask = smoothstep(0.87f, 0.82f, warpedDist);
+            // Razor-crisp 5% flame front sheet boundary (zero speckly red noise flakes).
+            flameMask = smoothstep(0.88f, 0.83f, warpedDist);
             if (flameMask > 0.005f)
             {
-                // Physically ordered ridge contrast from base to tip:
-                // outer curled rims always cool to blazing fiery orange (innerFoldMask tapers
-                // foldCrest to 0 at warpedDist = 0.86), while inner folded crests blaze lemon-white
-                // against vivid fiery orange-red recessed pockets — even inside the roaring basin!
-                float innerFoldMask = smoothstep(0.86f, 0.62f, warpedDist);
-                float foldCrest = clamp((dProbe.a - dSample.a) * 1.35f, -0.42f, 0.48f) * innerFoldMask;
-                float sdfCore = saturate((0.86f - warpedDist) / 0.50f);
-                float baseLift = lerp(0.10f, 0.0f, smoothstep(0.08f, 0.42f, heightFrac)) * innerFoldMask;
-                float heightCool = smoothstep(0.16f, 0.88f, heightFrac);
-                float heat = saturate((sdfCore * 0.80f + baseLift + foldCrest) * lerp(1.12f, 0.58f, heightCool));
+                // Physically ordered ridge contrast from roaring fuel bed to delicate curling tips:
+                // outer curled rims always cool to deep fiery orange-red (innerFoldMask tapers
+                // foldCrest to 0 at warpedDist = 0.86), mid body displays rich golden-yellow ribbons,
+                // and ONLY the tight inner core & hottest lower ridge crests ignite lemon-white.
+                float innerFoldMask = smoothstep(0.84f, 0.58f, warpedDist);
+                float foldCrest = clamp((dProbe.a - dSample.a) * 1.80f, -0.46f, 0.48f) * innerFoldMask;
+                float sdfCore = saturate((0.86f - warpedDist) / 0.48f);
+                float baseLift = lerp(0.24f, 0.0f, smoothstep(0.14f, 0.42f, heightFrac)) * innerFoldMask;
+                float heightCool = smoothstep(0.22f, 0.88f, heightFrac);
+                float heat = saturate((sdfCore * 0.86f + baseLift + foldCrest) * lerp(1.12f, 0.54f, heightCool));
 
                 // 5-stop incandescent wood-fire ramp calibrated INSIDE Blender 5.1 OCIO ACES 2.0's
-                // high-chroma sweet spot (at Exposure 1.25): pushing R > 3.5 triggers JMh ChromaCompress
-                // which invents B=92..182 (salmon/peach!). Keeping stops in 0.70..4.10 with B=0 preserves
-                // pure blazing fiery orange (255,86,30) -> gold (255,167,48) -> electric yellow-white!
-                float3 emberCol      = float3(0.70f, 0.045f, 0.0f);
-                float3 orangeCol     = float3(1.45f, 0.145f, 0.0f);
-                float3 goldOrangeCol = float3(2.05f, 0.480f, 0.0f);
-                float3 yellowCol     = float3(2.65f, 1.480f, 0.0f);
-                float3 coreCol       = float3(4.10f, 3.250f, 0.04f);
+                // high-chroma yellow/orange sweet spot (at Exposure 1.35 + Cut 18 bloom):
+                // keeps fiery red-orange rims (B=0, near-zero salmon), electric canary-gold midbands,
+                // and luminous incandescent lemon-white core crests!
+                float3 emberCol      = float3(0.50f, 0.020f, 0.0f);
+                float3 orangeCol     = float3(1.15f, 0.145f, 0.0f);
+                float3 goldOrangeCol = float3(1.72f, 0.620f, 0.0f);
+                float3 yellowCol     = float3(2.25f, 1.720f, 0.0f);
+                float3 coreCol       = float3(3.45f, 3.250f, 0.0f);
                 float3 flameRgb;
-                if (heat < 0.24f)
-                    flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.24f, heat));
-                else if (heat < 0.50f)
-                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.24f, 0.50f, heat));
-                else if (heat < 0.76f)
-                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.50f, 0.76f, heat));
+                if (heat < 0.22f)
+                    flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.22f, heat));
+                else if (heat < 0.45f)
+                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.22f, 0.45f, heat));
+                else if (heat < 0.70f)
+                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.45f, 0.70f, heat));
                 else
-                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.76f, 0.98f, heat));
+                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.70f, 0.96f, heat));
 
-                // Truly opaque curling plasma sheets (optExt = 42.0):
-                // even a 6 cm upper flame tongue has T = exp(-42 * 0.06) = 0.08 (92% opaque!).
+                // Truly opaque curling plasma sheets (optExt = 52.0):
+                // even a delicate 4 cm curling upper tip stays genuinely opaque (exp(-52*0.04) = 0.125).
                 // Multiply emission by optExt so Frostbite IntegrateStep (S / sigmaT) stays energy-invariant.
-                optExt = flameMask * 42.0f;
+                optExt = flameMask * 52.0f;
                 float sourceScale = max(dSample.r, 0.2f) * (flameBoost * 0.125f);
                 flameEmission = flameRgb * (sourceScale * optExt);
             }
         }
 
-        // Decoupled smooth translucent upper smoke wisp using ONLY Stage-1 warp (silky, zero grain).
-        // Gate tightly on outer upper flanks so deep flame cores and empty air skip the 3rd atlas fetch.
+        // Decoupled smooth translucent upper smoke wisp using ONLY Stage-1 warp (silky, zero grain),
+        // gently biased toward the upper-left leeward shoulder so it reads against dark twilight stone.
         float sExt = 0.0f;
         float3 smokeEm = 0.0f;
-        if (flameMask < 0.85f && probeHeight > 0.38f)
+        if (flameMask < 0.85f && probeHeight > 0.26f)
         {
             float baseRSmoke = max(emitterRadius, 0.12f);
             float distSmoke = dProbe.a * emitterRadius;
-            if (distSmoke > baseRSmoke * 0.72f && distSmoke < baseRSmoke * 1.24f + 0.16f)
+            if (distSmoke > baseRSmoke * 0.62f && distSmoke < baseRSmoke * 1.52f + 0.30f)
             {
                 float4 dS1;
                 float4 cS1;
                 uint hS1;
-                if (SampleMultiresBrickAtlas(p1, params, dS1, cS1, hS1) && dS1.a < 1.49f && cS1.a > 0.65f)
+                float smokeLean = saturate((probeHeight - 0.22f) / 0.55f);
+                float3 smokePos = p1 + float3(0.03f, -0.07f, -0.20f * smokeLean);
+                if (SampleMultiresBrickAtlas(smokePos, params, dS1, cS1, hS1) && dS1.a < 1.49f && cS1.a > 0.65f)
                 {
                     float heightFracS1 = saturate(cS1.r);
-                    if (heightFracS1 > 0.35f)
+                    if (heightFracS1 > 0.24f)
                     {
-                        float taperBiasS1 = lerp(-0.04f, 0.12f, heightFracS1 * heightFracS1);
+                        float taperBiasS1 = lerp(-0.04f, 0.14f, heightFracS1 * heightFracS1);
                         float warpedDistS1 = clamp(dS1.a + taperBiasS1, 0.0f, 1.5f);
-                        if (warpedDistS1 > 0.85f && warpedDistS1 < 1.30f)
+                        if (warpedDistS1 > 0.80f && warpedDistS1 < 1.46f)
                         {
-                            float smokeBand = smoothstep(0.85f, 0.94f, warpedDistS1) * smoothstep(1.30f, 0.98f, warpedDistS1);
-                            float smokeHeight = smoothstep(0.35f, 0.62f, heightFracS1);
+                            float smokeBand = smoothstep(0.80f, 0.94f, warpedDistS1) * smoothstep(1.46f, 0.98f, warpedDistS1);
+                            float smokeHeight = smoothstep(0.24f, 0.48f, heightFracS1) * smoothstep(1.0f, 0.76f, heightFracS1);
                             float smokeMask = smokeBand * smokeHeight * (1.0f - flameMask);
                             if (smokeMask > 0.005f)
                             {
-                                sExt = smokeMask * 0.95f;
-                                smokeEm = float3(0.28f, 0.13f, 0.04f) * sExt;
+                                sExt = smokeMask * 2.95f;
+                                smokeEm = float3(1.20f, 0.46f, 0.08f) * sExt;
                             }
                         }
                     }

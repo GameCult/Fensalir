@@ -1293,55 +1293,55 @@ public static class SponzaShowcaseRunner
                 up,
                 -right * cosY + depth * sinY);
 
-            // 1. Core fuel-bed & tall twisted main tongue (slightly off-center left).
+            // 1. Wide roaring fuel-bed & tall S-curving main flame ribbon (sweeps right-of-center -> left tip).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.06f, 0.00f, 0.03f),
-                basePos + Local(-0.06f, 0.92f, -0.02f),
-                baseRadius: 0.19f,
-                tipRadius: 0.068f,
-                tempK: 2650f,
-                density: 1.15f,
-                emissiveBoost: 7.4f));
+                basePos + Local(-0.02f, 0.00f, 0.02f),
+                basePos + Local(-0.10f, 1.00f, -0.02f),
+                baseRadius: 0.21f,
+                tipRadius: 0.036f,
+                tempK: 2680f,
+                density: 1.18f,
+                emissiveBoost: 7.6f));
 
-            // 2. Dramatic leaning right-hand curling side tongue (organic forked notch from main tongue).
+            // 2. Right-hand curling flare kicking outward from the roaring basin.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.12f, 0.01f, -0.04f),
-                basePos + Local(0.28f, 0.74f, 0.04f),
+                basePos + Local(0.09f, 0.00f, -0.02f),
+                basePos + Local(0.24f, 0.40f, 0.02f),
                 baseRadius: 0.15f,
-                tipRadius: 0.044f,
-                tempK: 2550f,
+                tipRadius: 0.048f,
+                tempK: 2560f,
                 density: 1.12f,
-                emissiveBoost: 7.2f));
-
-            // 3. Lower/mid fuel-bed tongue (front-left churn).
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.15f, -0.01f, -0.07f),
-                basePos + Local(-0.19f, 0.56f, -0.04f),
-                baseRadius: 0.16f,
-                tipRadius: 0.052f,
-                tempK: 2600f,
-                density: 1.10f,
-                emissiveBoost: 7.2f));
-
-            // 4. Mid-core bridging plume (fills center-rear furnace body so tongues unite at the base).
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.02f, -0.02f, 0.14f),
-                basePos + Local(0.04f, 0.60f, 0.11f),
-                baseRadius: 0.16f,
-                tipRadius: 0.052f,
-                tempK: 2600f,
-                density: 1.10f,
                 emissiveBoost: 7.1f));
 
-            // 5. Lower/mid fuel-bed tongue (front-right base jet).
+            // 3. Right-hand curling hook rising from inside the basin to a sharp outward-leaning point.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.14f, -0.02f, 0.09f),
-                basePos + Local(0.21f, 0.46f, 0.07f),
-                baseRadius: 0.13f,
+                basePos + Local(0.14f, 0.00f, 0.03f),
+                basePos + Local(0.26f, 0.72f, 0.04f),
+                baseRadius: 0.11f,
+                tipRadius: 0.030f,
+                tempK: 2500f,
+                density: 1.10f,
+                emissiveBoost: 6.9f));
+
+            // 4. Left lower fuel-bed churning crown packed tightly around the basin base.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(-0.13f, -0.01f, -0.05f),
+                basePos + Local(-0.22f, 0.46f, -0.02f),
+                baseRadius: 0.17f,
+                tipRadius: 0.040f,
+                tempK: 2620f,
+                density: 1.14f,
+                emissiveBoost: 7.4f));
+
+            // 5. Center-rear roaring furnace bridge unifying all tongues into one luminous hearth.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.01f, -0.02f, 0.09f),
+                basePos + Local(0.00f, 0.60f, 0.05f),
+                baseRadius: 0.19f,
                 tipRadius: 0.044f,
-                tempK: 2550f,
-                density: 1.08f,
-                emissiveBoost: 7.0f));
+                tempK: 2640f,
+                density: 1.15f,
+                emissiveBoost: 7.4f));
         }
 
         foreach (var center in distantCourtyardBowls)

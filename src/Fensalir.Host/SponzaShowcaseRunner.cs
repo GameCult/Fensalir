@@ -1295,56 +1295,55 @@ public static class SponzaShowcaseRunner
                 up,
                 -right * cosY + depth * sinY);
 
-            // 1. Sharply necked-in tall sinuous curling main flame ribbon (wide bed at bottom -> narrow curling upper tip).
+            // 1. Commanding tall asymmetric S-curving main flame plume (wide bed -> slender curling crest).
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.02f, 0.00f, 0.02f),
-                basePos + Local(-0.10f, 0.96f, -0.02f),
-                baseRadius: 0.145f,
-                tipRadius: 0.036f,
-                tempK: 2700f,
+                basePos + Local(-0.04f, 0.02f, 0.01f),
+                basePos + Local(-0.06f, 1.12f, -0.01f),
+                baseRadius: 0.175f,
+                tipRadius: 0.042f,
+                tempK: 2740f,
                 density: 1.22f,
-                emissiveBoost: 7.8f));
+                emissiveBoost: 8.2f));
 
-            // 2. Low wide left churning fuel-bed tongue filling the basin rim.
+            // 2. Wide roaring left fuel-bed crown filling the stone basin cavity.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(-0.18f, -0.02f, -0.03f),
-                basePos + Local(-0.31f, 0.24f, 0.00f),
+                basePos + Local(-0.18f, -0.02f, -0.04f),
+                basePos + Local(-0.29f, 0.27f, 0.00f),
+                baseRadius: 0.20f,
+                tipRadius: 0.052f,
+                tempK: 2760f,
+                density: 1.24f,
+                emissiveBoost: 8.4f));
+
+            // 3. Wide roaring center-front incandescent combustion core.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.00f, -0.02f, -0.07f),
+                basePos + Local(0.04f, 0.31f, -0.02f),
+                baseRadius: 0.22f,
+                tipRadius: 0.066f,
+                tempK: 2800f,
+                density: 1.26f,
+                emissiveBoost: 8.6f));
+
+            // 4. Wide roaring right fuel-bed crown anchoring the curved right fork.
+            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
+                basePos + Local(0.17f, -0.02f, 0.01f),
+                basePos + Local(0.29f, 0.28f, 0.03f),
                 baseRadius: 0.19f,
                 tipRadius: 0.048f,
                 tempK: 2720f,
-                density: 1.24f,
-                emissiveBoost: 8.0f));
-
-            // 3. Low wide center-front roaring combustion bed.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.00f, -0.02f, -0.06f),
-                basePos + Local(0.03f, 0.27f, -0.03f),
-                baseRadius: 0.20f,
-                tipRadius: 0.056f,
-                tempK: 2750f,
-                density: 1.26f,
+                density: 1.22f,
                 emissiveBoost: 8.2f));
 
-            // 4. Low wide right churning fuel-bed tongue anchoring the separated right flame.
+            // 5. Distinct sweeping curved right-hand flame fork curling outward and upward across an open cleft.
             emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.17f, -0.02f, 0.02f),
-                basePos + Local(0.30f, 0.25f, 0.02f),
-                baseRadius: 0.18f,
-                tipRadius: 0.046f,
-                tempK: 2680f,
-                density: 1.22f,
-                emissiveBoost: 7.8f));
-
-            // 5. Distinct outward-curling right-hand flame horn anchored inside the stone rim (<= 1.064m)
-            //    and separated by a REAL dark air cleft from the main stem.
-            emitters.Add(VolumetricEmitterGpu.CreateBrazierFlame(
-                basePos + Local(0.15f, 0.02f, 0.02f),
-                basePos + Local(0.33f, 0.78f, 0.04f),
-                baseRadius: 0.105f,
-                tipRadius: 0.030f,
-                tempK: 2540f,
+                basePos + Local(0.15f, 0.04f, 0.02f),
+                basePos + Local(0.36f, 0.86f, 0.04f),
+                baseRadius: 0.135f,
+                tipRadius: 0.042f,
+                tempK: 2560f,
                 density: 1.20f,
-                emissiveBoost: 7.3f));
+                emissiveBoost: 7.5f));
         }
 
         foreach (var center in distantCourtyardBowls)
@@ -1371,26 +1370,28 @@ public static class SponzaShowcaseRunner
         var animPhase = timeSeconds * 10.5f;
 
         // 4 octagonal stone corner basins: 12 VPLs each = 48 VPLs.
+        // Lifted into the flame body (+0.34m) and softened so the stone rim glows warm golden-orange
+        // instead of clipping to chalk white brighter than the fire's incandescent core.
         for (var b = 0; b < cornerBasins.Length; b++)
         {
-            var c = cornerBasins[b] + new Vector3(0f, 0.16f, 0f);
+            var c = cornerBasins[b] + new Vector3(0f, 0.34f, 0f);
             for (var k = 0; k < 12; k++)
             {
                 var phase = animPhase + idx * 1.37f;
                 var angle = k * (MathF.Tau / 12.0f) + MathF.Sin(phase) * 0.25f;
-                var r = 0.08f + (k % 3) * 0.08f;
-                var hOff = 0.06f + (k % 4) * 0.14f + MathF.Cos(phase * 1.3f) * 0.04f;
+                var r = 0.07f + (k % 3) * 0.06f;
+                var hOff = 0.12f + (k % 4) * 0.16f + MathF.Cos(phase * 1.3f) * 0.04f;
                 var flicker = 0.85f + 0.30f * MathF.Sin(phase * 1.7f);
                 var warmColor = Vector3.Lerp(
-                    new Vector3(1.0f, 0.38f, 0.06f),
-                    new Vector3(1.0f, 0.76f, 0.28f),
+                    new Vector3(1.0f, 0.30f, 0.03f),
+                    new Vector3(1.0f, 0.62f, 0.16f),
                     (k % 4) / 3.0f);
                 vpls[idx++] = RestirLightGpu.CreatePoint(
                     c + new Vector3(MathF.Cos(angle) * r, hOff, MathF.Sin(angle) * r),
                     range: 16.0f,
                     color: warmColor,
-                    intensity: 3.1f * flicker,
-                    radius: 0.18f);
+                    intensity: 1.15f * flicker,
+                    radius: 0.32f);
             }
         }
 

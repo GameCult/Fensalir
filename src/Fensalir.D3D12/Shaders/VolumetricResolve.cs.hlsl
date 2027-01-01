@@ -277,20 +277,23 @@ void MarchFullResBricks(
             {
                 float emitterRadius = max(dProbe.b, 0.25f);
                 float hProbe = saturate(cProbe.r);
-                float skipPad = (hProbe > 0.26f) ? (emitterRadius * 1.50f + 0.30f) : (emitterRadius * 1.24f + 0.22f);
+                float skipPad = (hProbe > 0.24f) ? (emitterRadius * 1.48f + 0.28f) : (emitterRadius + 0.14f);
                 if (dProbe.a * emitterRadius > skipPad)
                 {
                     // Fast empty-air skip inside occupied L0 flame brick (zero Tri3D ALU).
                     hasPrev = false;
                     hasPrevWarped = false;
-                    dCur = min(dCur + 0.055f, dBrickExit);
+                    dCur = min(dCur + 0.075f, dBrickExit);
                     continue;
                 }
 
-                // SDF-guided adaptive stepping: zero random frame-to-frame jitter, zero phase-jumping.
+                // Adaptive height-aware step: coarse empty-space skip outside max warp reach (zero clipping),
+                // fast smoke-only stepping in upper-left plume halo, crisp pre-integrated steps inside flame.
                 bool untouched = max(T_brick.x, max(T_brick.y, T_brick.z)) > 0.999f;
-                isCoarseSkip = (dProbe.a > 1.05f && untouched);
-                ds = isCoarseSkip ? 0.036f : 0.018f;
+                float distM = dProbe.a * emitterRadius;
+                float warpReach = emitterRadius + lerp(0.09f, 0.21f, hProbe);
+                isCoarseSkip = (distM > warpReach && untouched && hProbe <= 0.24f);
+                ds = isCoarseSkip ? 0.058f : (untouched ? ((distM > warpReach) ? 0.068f : 0.042f) : 0.030f);
             }
             else
             {
@@ -336,7 +339,7 @@ void MarchFullResBricks(
         prevWarpedDist = curWarpedDist;
         hasPrevWarped = curHasWarped;
 
-        if (max(T_brick.x, max(T_brick.y, T_brick.z)) < 0.032f)
+        if (max(T_brick.x, max(T_brick.y, T_brick.z)) < 0.065f)
         {
             break;
         }

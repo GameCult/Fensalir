@@ -1068,62 +1068,73 @@ void SampleBrickmapMediumFromProbe(
     [branch]
     if (isWoodFlame)
     {
+        // Two fixed orthonormal 3D rotation matrices (Euler 37/53/29 deg and -41/23/67 deg)
+        // so Tri3D's underlying lattice axes never align with world X/Y/Z.
+        static const float3x3 ROT3_A = float3x3(
+            0.526359f, 0.033183f, 0.849614f,
+            0.291766f, 0.931517f, -0.217139f,
+            -0.798636f, 0.362181f, 0.480631f);
+        static const float3x3 ROT3_B = float3x3(
+            0.359670f, -0.794875f, -0.488683f,
+            0.847329f, 0.058924f, 0.527789f,
+            -0.390731f, -0.603906f, 0.694714f);
+
         heightFrac = saturate(cProbe.r);
 
-        // Fast conservative empty-space skip inside allocated bricks before any Tri3D ALU:
-        // guarantees zero wasted curl evaluations on outer air corners while never clipping
-        // slender curling tips or upper-left smoke wisps.
+        // Fast conservative empty-space skip inside allocated bricks before any Tri3D ALU.
         float distApprox = dProbe.a * emitterRadius;
         float baseR = max(emitterRadius, 0.12f);
-        float skipPad = (heightFrac > 0.26f) ? (baseR * 1.50f + 0.30f) : (baseR * 1.24f + 0.22f);
+        float skipPad = (heightFrac > 0.24f) ? (baseR * 1.48f + 0.28f) : (baseR + 0.14f);
         if (distApprox > skipPad)
         {
             return;
         }
 
-        // Gentle buoyant sway anchored at the fuel bed so flames never pinch off into floating pills.
-        float swayPhase = elapsed * 1.85f - worldPos.y * 2.1f;
+        // Graceful asymmetric S-curve plume bend anchored at the fuel bed + buoyant sway.
+        float swayPhase = elapsed * 1.75f - worldPos.y * 2.0f;
         float2 bulkSway = float2(
             sin(swayPhase) * 0.55f + sin(swayPhase * 1.618f + 1.4f) * 0.45f,
             cos(swayPhase * 1.13f + 0.7f) * 0.55f + sin(swayPhase * 1.91f) * 0.45f);
+        float sCurve = sin(heightFrac * 4.4f + 0.35f) * smoothstep(0.06f, 0.42f, heightFrac);
 
-        // 3-octave upward-advected 3D Tri3D vector domain warp into smooth SDF.
+        // Iterative (chained) 3D-rotated Tri3D vector domain warp into smooth SDF.
         // Zero raw Tri3D scalar ever enters density, distance, color, or heat.
-        // Amplitudes bounded to fit comfortably inside allocated L0 brick apron (zero vertical box clipping).
-        // Octave 1: Macro buoyancy plumes & large asymmetric sway/forks.
-        float whip1 = pow(max(heightFrac, 0.02f), 1.05f);
-        float3 q1 = worldPos * float3(1.90f, 1.00f, 1.90f) - float3(0.0f, elapsed * 1.15f, 0.0f);
-        flameCurl1 = Tri3D(q1, q1 * 1.61803398875f + float3(2.3f, -elapsed * 0.71f, 1.7f));
-        float amp1 = lerp(0.045f, 0.148f, whip1);
-        float3 warp1 = float3(flameCurl1.x, flameCurl1.y * 0.36f, flameCurl1.z) * amp1;
-        warp1.xz += bulkSway * lerp(0.006f, 0.036f, whip1);
+        // Octave 1: Macro buoyancy plumes & billowing S-bend curls.
+        float whip1 = pow(max(heightFrac, 0.02f), 0.92f);
+        float3 q1 = worldPos * float3(2.05f, 1.25f, 2.05f) - float3(0.0f, elapsed * 1.22f, 0.0f);
+        flameCurl1 = Tri3D(q1, q1 * 1.61803398875f + float3(2.3f, -elapsed * 0.75f, 1.7f));
+        float amp1 = lerp(0.068f, 0.175f, whip1);
+        float3 warp1 = float3(flameCurl1.x, flameCurl1.y * 0.62f, flameCurl1.z) * amp1;
+        warp1.xz += bulkSway * lerp(0.010f, 0.040f, whip1);
+        warp1.z += sCurve * 0.080f;
         p1 = worldPos - warp1;
 
-        // Octave 2: Meso Kelvin-Helmholtz curls carving deep tongue hooks & side licks.
-        float wF2 = coneWidth * 3.4f;
+        // Octave 2: Meso Kelvin-Helmholtz folds evaluated at already-warped + 3D-rotated coord.
+        float wF2 = coneWidth * 3.5f;
         float g2 = exp(-4.934802f * wF2 * wF2);
         p2 = p1;
-        if (g2 > 0.05f)
+        if (g2 > 0.06f)
         {
-            float3 q2 = p1 * float3(3.80f, 2.20f, 3.80f) - float3(0.0f, elapsed * 1.85f, 0.0f);
-            flameCurl2 = Tri3D(q2, q2 * 1.61803398875f + float3(-1.9f, -elapsed * 1.14f, 3.1f));
-            float amp2 = lerp(0.070f, 0.064f, heightFrac) * g2;
-            p2 = p1 - float3(flameCurl2.x, flameCurl2.y * 0.42f, flameCurl2.z) * amp2;
+            float3 coord2 = mul(ROT3_A, p1) * 3.50f - float3(0.0f, elapsed * 1.95f, 0.0f);
+            float3 rawCurl2 = Tri3D(coord2, coord2 * 1.61803398875f + float3(-1.9f, -elapsed * 1.20f, 3.1f));
+            flameCurl2 = mul(rawCurl2, ROT3_A);
+            float amp2 = lerp(0.084f, 0.088f, heightFrac) * g2;
+            p2 = p1 - float3(flameCurl2.x, flameCurl2.y * 0.62f, flameCurl2.z) * amp2;
         }
 
-        // Octave 3: Micro turbulent flame-sheet eddies weighted strongest in the roaring lower
-        // fuel bed & outer folded sheet edges (Gabor-attenuated by coneWidth to prevent stipple).
-        float wF3 = coneWidth * 6.2f;
+        // Octave 3: Cohesive silky turbulent eddies (attenuated at upper tips to avoid pinched shards).
+        float wF3 = coneWidth * 5.2f;
         float g3 = exp(-4.934802f * wF3 * wF3);
         float3 p3 = p2;
-        if (g3 > 0.06f)
+        if (g3 > 0.08f && distApprox < baseR + 0.14f)
         {
-            float3 q3 = p2 * float3(7.80f, 4.80f, 7.80f) - float3(0.0f, elapsed * 2.65f, 0.0f);
-            flameCurl3 = Tri3D(q3, q3 * 1.61803398875f + float3(3.7f, -elapsed * 1.64f, -2.1f));
-            float sheetWeight = lerp(1.0f, 0.65f, smoothstep(0.0f, 0.65f, heightFrac));
-            float edgeWeight = lerp(0.80f, 1.15f, smoothstep(0.30f, 0.85f, dProbe.a));
-            float amp3 = 0.040f * sheetWeight * edgeWeight * g3;
-            p3 = p2 - float3(flameCurl3.x, flameCurl3.y * 0.46f, flameCurl3.z) * amp3;
+            float3 coord3 = mul(ROT3_B, p2) * 5.40f - float3(0.0f, elapsed * 2.55f, 0.0f);
+            float3 rawCurl3 = Tri3D(coord3, coord3 * 1.61803398875f + float3(3.7f, -elapsed * 1.58f, -2.1f));
+            flameCurl3 = mul(rawCurl3, ROT3_B);
+            float sheetWeight = lerp(0.92f, 0.36f, smoothstep(0.0f, 0.60f, heightFrac));
+            float edgeWeight = lerp(0.80f, 1.12f, smoothstep(0.28f, 0.85f, dProbe.a));
+            float amp3 = 0.036f * sheetWeight * edgeWeight * g3;
+            p3 = p2 - float3(flameCurl3.x, flameCurl3.y * 0.62f, flameCurl3.z) * amp3;
         }
 
         evalPos = p3;
@@ -1166,104 +1177,95 @@ void SampleBrickmapMediumFromProbe(
 
             // Pure warped-SDF geometry ONLY: Tri3D was used strictly as the 3D vector domain warp on evalPos.
             // Zero raw Tri3D/noise scalar values ever enter density, distance, color, or heat.
-            float taperBias = lerp(-0.04f, 0.22f, heightFrac * heightFrac);
+            float taperBias = lerp(-0.04f, 0.24f, heightFrac * heightFrac);
             float warpedDist = clamp(smoothDist + taperBias, 0.0f, 1.5f);
             outWarpedDist = warpedDist;
             outHasWarped = true;
 
-            // Analytic 1D pre-integrated flame front sheet boundary over [prevWarpedDist, warpedDist]
-            // (Engel, Kraus & Ertl 2001; Rottger et al. 2000) — eliminates Nyquist contour slicing.
+            // Crisp 0.032 analytic 1D pre-integrated laminar flame front over [prevWarpedDist, warpedDist]
+            // (Engel, Kraus & Ertl 2001; Rottger et al. 2000) — silky-sharp edges, zero slicing or specks.
             flameMask = hasPrevWarped
-                ? PreIntegratedSmoothstep(0.870f, 0.835f, prevWarpedDist, warpedDist)
-                : smoothstep(0.870f, 0.835f, warpedDist);
+                ? PreIntegratedSmoothstep(0.868f, 0.836f, prevWarpedDist, warpedDist)
+                : smoothstep(0.868f, 0.836f, warpedDist);
             if (flameMask > 0.005f)
             {
                 // Diffusion-flame sheet structure (Nguyen, Fedkiw & Jensen 2002):
-                // Derive folded reaction-sheet crests & deep fiery orange-red crevices purely from
-                // the 3-octave warped SDF (zero raw Tri3D scalar ever enters density, color, or heat).
-                float maxHeat = lerp(1.0f, 0.30f, pow(max(heightFrac, 0.0f), 0.70f));
+                // Outer mantle & upper curling tongues ALWAYS burn pure saturated fiery orange-red;
+                // inner core & roaring fuel bed blaze electric canary-yellow -> white-hot incandescence,
+                // carved by deep fiery orange-gold warped-SDF crevices (zero peach/cream washout).
+                float maxHeat = lerp(1.0f, 0.42f, pow(max(heightFrac, 0.0f), 0.78f));
+                float coreDist = smoothstep(0.865f, 0.220f, warpedDist);
+                float innerMantle = smoothstep(0.868f, 0.580f, warpedDist);
                 float foldRaw = dProbe.a - dSample.a;
-                // Sharply centered fold crest: outward folds glow incandescent yellow-white;
-                // interior pockets/troughs drop sharply into deep saturated fiery orange-red veins.
-                float foldCrest = smoothstep(-0.02f, 0.18f, foldRaw);
-                float sheetBand = smoothstep(0.24f, 0.62f, warpedDist) * smoothstep(0.875f, 0.68f, warpedDist);
-                float crestSignal = saturate(foldCrest * 0.88f + sheetBand * 0.18f - 0.10f);
-                // Cool the outermost diffusion-flame shell so every curling tongue & right horn
-                // wraps itself in blazing fiery orange-red instead of pale yellow against the wall.
-                float edgeCool = lerp(0.45f, 1.0f, smoothstep(0.870f, 0.730f, warpedDist));
-                // Keep lower fuel bed roaring with vivid white-yellow ridges & deep orange-red crevices.
-                float lowerBoost = lerp(0.24f, 0.0f, smoothstep(0.06f, 0.32f, heightFrac)) * foldCrest;
-                float rawHeat = saturate((crestSignal * 0.90f + lowerBoost) * edgeCool);
+                float foldMod = smoothstep(-0.12f, 0.22f, foldRaw);
+                float bedHeat = lerp(0.24f, 0.0f, smoothstep(0.05f, 0.36f, heightFrac));
+                float rawHeat = saturate((coreDist * 0.76f + bedHeat) * lerp(0.42f, 1.18f, foldMod) * lerp(0.14f, 1.0f, innerMantle));
                 float heat = min(rawHeat, maxHeat);
 
-                // 5-stop ACES 2.0 EV+1.35 EMPIRICALLY CALIBRATED wood-fire ramp:
-                // Measured against fire_ref.jpg through D3D12Aces2.hlsl (EV+1.35 = 2.55x):
-                //   R ~ 1.18, G ~ 0.145, B = 0 -> (226, 110, 40) matching fire_ref (223, 113, 41)!
-                // ZERO blue on ALL 5 stops — ACES 2.0 highlight desaturation creates the white-yellow
-                // incandescent core naturally while eliminating coral-pink/salmon blowout on orange-red.
-                float3 emberCol      = float3(0.62f, 0.028f, 0.0f);
-                float3 orangeCol     = float3(1.28f, 0.145f, 0.0f);
-                float3 goldOrangeCol = float3(1.88f, 0.640f, 0.0f);
-                float3 yellowCol     = float3(2.45f, 1.820f, 0.0f);
-                float3 coreCol       = float3(3.85f, 3.550f, 0.0f);
+                // 5-stop ACES 2.0 canary-yellow/orange wood-fire ramp calibrated to fire_ref.jpg
+                // (meanRGB ~ 248,183,74; peak ~ 255,255,194): ZERO blue eliminates peach/cream desaturation.
+                float3 emberCol      = float3(0.95f, 0.025f, 0.0f);
+                float3 orangeCol     = float3(1.95f, 0.210f, 0.0f);
+                float3 goldCol       = float3(2.85f, 0.900f, 0.0f);
+                float3 yellowCol     = float3(3.60f, 2.750f, 0.0f);
+                float3 coreCol       = float3(5.40f, 4.950f, 0.0f);
                 float3 flameRgb;
                 if (heat < 0.24f)
                     flameRgb = lerp(emberCol, orangeCol, smoothstep(0.0f, 0.24f, heat));
-                else if (heat < 0.50f)
-                    flameRgb = lerp(orangeCol, goldOrangeCol, smoothstep(0.24f, 0.50f, heat));
-                else if (heat < 0.78f)
-                    flameRgb = lerp(goldOrangeCol, yellowCol, smoothstep(0.50f, 0.78f, heat));
+                else if (heat < 0.52f)
+                    flameRgb = lerp(orangeCol, goldCol, smoothstep(0.24f, 0.52f, heat));
+                else if (heat < 0.80f)
+                    flameRgb = lerp(goldCol, yellowCol, smoothstep(0.52f, 0.80f, heat));
                 else
-                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.78f, 0.98f, heat));
+                    flameRgb = lerp(yellowCol, coreCol, smoothstep(0.80f, 0.98f, heat));
 
-                // Sweet-spot optical depth (optExt = 15.0 m^-1, decoupled from radiance):
-                // blocks tan Sponza brick mortar bleed on thin upper tongues while letting
-                // overlapping lower-basin crests integrate into blazing incandescent yellow-white.
-                optExt = flameMask * 15.0f;
-                // Modulate emission intensity by folded sheet structure so crevices stay deep
-                // fiery orange-red (246,117,48) while crests blaze incandescent yellow-white!
-                float sheetIntensity = lerp(0.84f, 1.28f, crestSignal);
-                float emissionScale = 15.0f * clamp(dSample.r, 0.80f, 1.22f) * sheetIntensity;
+                // Decoupled optical depth (19.5-23 m^-1): blocks muddy terracotta brick bleed
+                // on thin upper curling tongues while keeping inner folds deeply luminous.
+                float sigmaExt = lerp(23.0f, 19.5f, heightFrac);
+                optExt = flameMask * sigmaExt;
+                float sheetIntensity = lerp(0.76f, 1.16f, saturate(coreDist * 0.55f + foldMod * 0.45f));
+                float emissionScale = sigmaExt * clamp(dSample.r, 0.85f, 1.20f) * sheetIntensity;
                 flameEmission = flameRgb * (emissionScale * flameMask);
             }
         }
 
-        // Decoupled curled upper-left wispy smoke filaments advected by ALL 3 curl octaves,
-        // fading from warm amber-gold near the flame to soft grey-amber away from the flame.
+        // Decoupled curled upper-left wispy smoke filament advected by ALL 3 rotated curl octaves,
+        // fading from warm amber-gold near the flame to soft translucent warm smoke-brown (zero grey/purple).
         float sExt = 0.0f;
         float3 smokeEm = 0.0f;
-        if (flameMask < 0.65f && probeHeight > 0.26f)
+        if (flameMask < 0.65f && probeHeight > 0.20f)
         {
             float baseRSmoke = max(emitterRadius, 0.12f);
             float distSmoke = dProbe.a * emitterRadius;
-            if (distSmoke > baseRSmoke * 0.60f && distSmoke < baseRSmoke * 1.48f + 0.28f)
+            if (distSmoke > baseRSmoke * 0.52f && distSmoke < baseRSmoke * 1.68f + 0.34f)
             {
                 float4 dS1;
                 float4 cS1;
                 uint hS1;
-                float smokeLean = saturate((probeHeight - 0.24f) / 0.56f);
-                float wave = sin(probeHeight * 8.0f - elapsed * 2.1f) * 0.068f + cos(probeHeight * 12.1f - elapsed * 3.0f) * 0.030f;
-                float3 stage2Curl = float3(flameCurl2.x, flameCurl2.y * 0.45f, flameCurl2.z) * lerp(0.068f, 0.155f, smokeLean);
-                float3 stage3Curl = float3(flameCurl3.x, flameCurl3.y * 0.45f, flameCurl3.z) * lerp(0.025f, 0.055f, smokeLean);
-                float3 smokePos = p1 - stage2Curl - stage3Curl + float3(0.03f, -0.05f, -(0.20f * smokeLean + wave));
+                float smokeLean = saturate((probeHeight - 0.20f) / 0.58f);
+                float wave = sin(probeHeight * 7.5f - elapsed * 2.0f) * 0.080f + cos(probeHeight * 11.4f - elapsed * 2.9f) * 0.036f;
+                float3 stage2Curl = float3(flameCurl2.x, flameCurl2.y * 0.62f, flameCurl2.z) * lerp(0.085f, 0.185f, smokeLean);
+                float3 stage3Curl = float3(flameCurl3.x, flameCurl3.y * 0.62f, flameCurl3.z) * lerp(0.034f, 0.072f, smokeLean);
+                // Basin 0 views from +X -> -X, so screen-left is +Z; shifting lookup toward -Z renders smoke on upper-left.
+                float3 smokePos = p1 - stage2Curl - stage3Curl + float3(0.02f, -0.06f, -(0.28f * smokeLean + wave));
                 if (SampleMultiresBrickAtlas(smokePos, params, dS1, cS1, hS1) && dS1.a < 1.49f && cS1.a > 0.65f)
                 {
                     float heightFracS1 = saturate(cS1.r);
-                    if (heightFracS1 > 0.26f)
+                    if (heightFracS1 > 0.22f)
                     {
-                        float taperBiasS1 = lerp(-0.02f, 0.15f, heightFracS1 * heightFracS1);
+                        float taperBiasS1 = lerp(-0.02f, 0.14f, heightFracS1 * heightFracS1);
                         float warpedDistS1 = clamp(dS1.a + taperBiasS1, 0.0f, 1.5f);
-                        if (warpedDistS1 > 0.78f && warpedDistS1 < 1.48f)
+                        if (warpedDistS1 > 0.74f && warpedDistS1 < 1.48f)
                         {
-                            float smokeBand = smoothstep(0.78f, 0.94f, warpedDistS1) * smoothstep(1.48f, 0.98f, warpedDistS1);
-                            float smokeHeight = smoothstep(0.26f, 0.48f, heightFracS1) * smoothstep(1.0f, 0.70f, heightFracS1);
-                            float smokeFold = smoothstep(-0.12f, 0.18f, dProbe.a - dS1.a);
-                            float smokeMask = smokeBand * smokeHeight * lerp(0.70f, 1.0f, smokeFold) * (1.0f - flameMask);
+                            float smokeBand = smoothstep(0.74f, 0.90f, warpedDistS1) * smoothstep(1.48f, 1.00f, warpedDistS1);
+                            float smokeHeight = smoothstep(0.22f, 0.44f, heightFracS1) * smoothstep(1.0f, 0.74f, heightFracS1);
+                            float smokeFold = smoothstep(-0.14f, 0.16f, dProbe.a - dS1.a);
+                            float smokeMask = smokeBand * smokeHeight * lerp(0.68f, 1.0f, smokeFold) * (1.0f - flameMask);
                             if (smokeMask > 0.005f)
                             {
-                                float awayFade = saturate((warpedDistS1 - 0.80f) / 0.54f);
-                                float3 smokeCol = lerp(float3(0.75f, 0.24f, 0.02f), float3(0.24f, 0.17f, 0.11f), awayFade);
-                                sExt = smokeMask * 6.50f;
+                                float awayFade = saturate((warpedDistS1 - 0.76f) / 0.56f);
+                                float3 smokeCol = lerp(float3(1.10f, 0.44f, 0.04f), float3(0.30f, 0.18f, 0.08f), awayFade);
+                                sExt = smokeMask * 6.80f;
                                 smokeEm = smokeCol * sExt;
                             }
                         }

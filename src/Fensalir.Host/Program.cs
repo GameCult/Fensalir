@@ -176,50 +176,56 @@ public static class FensalirHost
         var lastSeconds = clock.Elapsed.TotalSeconds;
         ulong frameIndex = 0;
 
-        while (window.PumpMessages())
+        try
         {
-            var now = clock.Elapsed.TotalSeconds;
-            var dt = Math.Clamp((float)(now - lastSeconds), 0.0f, 0.1f);
-            lastSeconds = now;
-
-            if (window.IsMinimized)
+            while (window.PumpMessages())
             {
-                window.SetPointerLock(false);
+                var now = clock.Elapsed.TotalSeconds;
+                var dt = Math.Clamp((float)(now - lastSeconds), 0.0f, 0.1f);
+                lastSeconds = now;
+
+                if (window.IsMinimized)
+                {
+                    window.SetPointerLock(false);
+                    input.BeginFrame();
+                    Thread.Sleep(16);
+                    continue;
+                }
+
+                var clientWidth = (uint)Math.Max(1, window.ClientWidth);
+                var clientHeight = (uint)Math.Max(1, window.ClientHeight);
+                if (clientWidth != device.Width || clientHeight != device.Height)
+                {
+                    device.Resize(clientWidth, clientHeight);
+                }
+
+                loader.Update(dt, input);
+                window.SetPointerLock(loader.WantsPointerLock);
                 input.BeginFrame();
-                Thread.Sleep(16);
-                continue;
+
+                var slot = frameRing.BeginFrame();
+                var context = new FrameContext(
+                    FrameIndex: frameIndex++,
+                    SlotIndex: slot.Index,
+                    Width: device.Width,
+                    Height: device.Height,
+                    TimeSeconds: (float)now,
+                    DeltaSeconds: dt,
+                    Headless: false);
+                encoder.BeginFrame(slot, context);
+                loader.EncodeFrame(encoder);
+                encoder.EndFrame();
+
+                device.Present(1);
+                frameRing.EndFrame(device.DirectQueue);
             }
-
-            var clientWidth = (uint)Math.Max(1, window.ClientWidth);
-            var clientHeight = (uint)Math.Max(1, window.ClientHeight);
-            if (clientWidth != device.Width || clientHeight != device.Height)
-            {
-                device.Resize(clientWidth, clientHeight);
-            }
-
-            loader.Update(dt, input);
-            window.SetPointerLock(loader.WantsPointerLock);
-            input.BeginFrame();
-
-            var slot = frameRing.BeginFrame();
-            var context = new FrameContext(
-                FrameIndex: frameIndex++,
-                SlotIndex: slot.Index,
-                Width: device.Width,
-                Height: device.Height,
-                TimeSeconds: (float)now,
-                DeltaSeconds: dt,
-                Headless: false);
-            encoder.BeginFrame(slot, context);
-            loader.EncodeFrame(encoder);
-            encoder.EndFrame();
-
-            device.Present(1);
-            frameRing.EndFrame(device.DirectQueue);
+        }
+        finally
+        {
+            window.SetPointerLock(false);
+            device.WaitForIdle();
         }
 
-        window.SetPointerLock(false);
-        device.WaitForIdle();
         return 0;
     }
 
@@ -254,30 +260,35 @@ public static class FensalirHost
         var input = new InputState();
         const float dt = 1.0f / 60.0f;
         var timeSeconds = 0.0f;
-        for (ulong frameIndex = 0; frameIndex < frames; frameIndex++)
+        try
         {
-            input.BeginFrame();
-            loader.Update(dt, input);
+            for (ulong frameIndex = 0; frameIndex < frames; frameIndex++)
+            {
+                input.BeginFrame();
+                loader.Update(dt, input);
 
-            var slot = frameRing.BeginFrame();
-            var context = new FrameContext(
-                FrameIndex: frameIndex,
-                SlotIndex: slot.Index,
-                Width: device.Width,
-                Height: device.Height,
-                TimeSeconds: timeSeconds,
-                DeltaSeconds: dt,
-                Headless: true);
-            encoder.BeginFrame(slot, context);
-            loader.EncodeFrame(encoder);
+                var slot = frameRing.BeginFrame();
+                var context = new FrameContext(
+                    FrameIndex: frameIndex,
+                    SlotIndex: slot.Index,
+                    Width: device.Width,
+                    Height: device.Height,
+                    TimeSeconds: timeSeconds,
+                    DeltaSeconds: dt,
+                    Headless: true);
+                encoder.BeginFrame(slot, context);
+                loader.EncodeFrame(encoder);
 
-            var captureThisFrame = !string.IsNullOrWhiteSpace(capturePath) && frameIndex == frames - 1;
-            encoder.EndFrame(captureThisFrame ? cmd => device.RecordCopyHeadlessToReadback(cmd) : null);
-            frameRing.EndFrame(device.DirectQueue);
-            timeSeconds += dt;
+                var captureThisFrame = !string.IsNullOrWhiteSpace(capturePath) && frameIndex == frames - 1;
+                encoder.EndFrame(captureThisFrame ? cmd => device.RecordCopyHeadlessToReadback(cmd) : null);
+                frameRing.EndFrame(device.DirectQueue);
+                timeSeconds += dt;
+            }
         }
-
-        device.WaitForIdle();
+        finally
+        {
+            device.WaitForIdle();
+        }
 
         if (!string.IsNullOrWhiteSpace(capturePath) && frames > 0)
         {

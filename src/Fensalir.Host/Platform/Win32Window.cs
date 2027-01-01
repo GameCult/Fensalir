@@ -177,8 +177,38 @@ public sealed class Win32Window : IDisposable
         SyncPointerLockState();
     }
 
+    internal readonly record struct PolledWindowFocusUpdate(
+        bool IsFocused,
+        bool IsMinimized,
+        bool ShouldSyncInputFocus,
+        bool ShouldReleasePointerLock);
+
     internal static bool ShouldEngagePointerLock(bool requested, bool isFocused, bool isMinimized, bool isInSizeMove) =>
         requested && isFocused && !isMinimized && !isInSizeMove;
+
+    internal static PolledWindowFocusUpdate EvaluatePolledWindowFocus(
+        bool foregroundFocused,
+        bool iconic,
+        bool currentFocused,
+        bool currentMinimized,
+        bool currentPointerLocked,
+        bool inputFocused,
+        bool inputPointerLocked)
+    {
+        var nextFocused = foregroundFocused && !iconic;
+        if (!nextFocused)
+        {
+            var needsRelease = currentFocused
+                || currentMinimized != iconic
+                || currentPointerLocked
+                || inputFocused
+                || inputPointerLocked;
+            return new PolledWindowFocusUpdate(false, iconic, needsRelease, needsRelease);
+        }
+
+        var syncInputFocus = !currentFocused || !inputFocused;
+        return new PolledWindowFocusUpdate(true, false, syncInputFocus, false);
+    }
 
     internal static bool TryExtractRelativeRawMouseDelta(ushort flags, int lastX, int lastY, out Vector2 delta)
     {
@@ -584,23 +614,32 @@ public sealed class Win32Window : IDisposable
 
         var foregroundFocused = Handle != IntPtr.Zero && GetForegroundWindow() == Handle;
         var iconic = Handle != IntPtr.Zero && IsIconic(Handle);
-        if (!foregroundFocused || iconic)
+        var focusUpdate = EvaluatePolledWindowFocus(
+            foregroundFocused,
+            iconic,
+            isFocused,
+            isMinimized,
+            isPointerLocked,
+            input.IsFocused,
+            input.IsPointerLocked);
+        if (focusUpdate.ShouldReleasePointerLock)
         {
-            if (isFocused || isMinimized != iconic || isPointerLocked || input.IsFocused || input.IsPointerLocked)
+            isFocused = focusUpdate.IsFocused;
+            isMinimized = focusUpdate.IsMinimized;
+            if (focusUpdate.ShouldSyncInputFocus)
             {
-                isFocused = foregroundFocused;
-                isMinimized = iconic;
-                input.SetFocused(false);
-                ReleasePointerLock();
+                input.SetFocused(focusUpdate.IsFocused);
             }
+
+            ReleasePointerLock();
         }
-        else
+        else if (focusUpdate.IsFocused)
         {
-            isMinimized = false;
-            if (!isFocused)
+            isMinimized = focusUpdate.IsMinimized;
+            if (focusUpdate.ShouldSyncInputFocus)
             {
-                isFocused = true;
-                input.SetFocused(true);
+                isFocused = focusUpdate.IsFocused;
+                input.SetFocused(focusUpdate.IsFocused);
             }
 
             SyncPointerLockState();
@@ -1256,7 +1295,12 @@ public sealed class Win32Window : IDisposable
         var wasLocked = isPointerLocked;
         if (!wasLocked || !hasClipRect || !RectsEqual(clipRect, lastClipRect))
         {
-            ClipCursor(ref clipRect);
+            if (!ClipCursor(ref clipRect))
+            {
+                ReleasePointerLock();
+                return;
+            }
+
             lastClipRect = clipRect;
             hasClipRect = true;
         }

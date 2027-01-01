@@ -107,6 +107,60 @@ public sealed class ClientFpsHookTests : IDisposable
     }
 
     [Fact]
+    public void EvaluatePolledWindowFocus_ForegroundAndIconic_ClearsBothFocusAndReleasesLock()
+    {
+        var input = new InputState();
+        input.SetFocused(true);
+        input.SetPointerLocked(true);
+
+        var whileFocused = Win32Window.EvaluatePolledWindowFocus(
+            foregroundFocused: true,
+            iconic: true,
+            currentFocused: true,
+            currentMinimized: false,
+            currentPointerLocked: true,
+            inputFocused: input.IsFocused,
+            inputPointerLocked: input.IsPointerLocked);
+
+        Assert.False(whileFocused.IsFocused);
+        Assert.True(whileFocused.IsMinimized);
+        Assert.True(whileFocused.ShouldSyncInputFocus);
+        Assert.True(whileFocused.ShouldReleasePointerLock);
+
+        input.SetFocused(whileFocused.IsFocused);
+        Assert.Equal(whileFocused.IsFocused, input.IsFocused);
+        Assert.False(input.IsPointerLocked);
+
+        var whileAlreadyMinimizedAndUnfocused = Win32Window.EvaluatePolledWindowFocus(
+            foregroundFocused: true,
+            iconic: true,
+            currentFocused: false,
+            currentMinimized: true,
+            currentPointerLocked: false,
+            inputFocused: input.IsFocused,
+            inputPointerLocked: input.IsPointerLocked);
+
+        Assert.False(whileAlreadyMinimizedAndUnfocused.IsFocused);
+        Assert.True(whileAlreadyMinimizedAndUnfocused.IsMinimized);
+        Assert.False(whileAlreadyMinimizedAndUnfocused.ShouldSyncInputFocus);
+        Assert.False(whileAlreadyMinimizedAndUnfocused.ShouldReleasePointerLock);
+
+        var restoredForeground = Win32Window.EvaluatePolledWindowFocus(
+            foregroundFocused: true,
+            iconic: false,
+            currentFocused: false,
+            currentMinimized: true,
+            currentPointerLocked: false,
+            inputFocused: input.IsFocused,
+            inputPointerLocked: input.IsPointerLocked);
+
+        Assert.True(restoredForeground.IsFocused);
+        Assert.False(restoredForeground.IsMinimized);
+        Assert.True(restoredForeground.ShouldSyncInputFocus);
+        Assert.False(restoredForeground.ShouldReleasePointerLock);
+    }
+
+    [Fact]
     public void TryExtractRelativeRawMouseDelta_IgnoresAbsoluteAndKeepsRelative()
     {
         var okRelative = Win32Window.TryExtractRelativeRawMouseDelta(0, 15, -9, out var relDelta);

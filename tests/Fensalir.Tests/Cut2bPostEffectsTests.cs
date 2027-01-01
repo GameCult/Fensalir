@@ -275,7 +275,7 @@ public sealed class Cut2bPostEffectsTests
         return diff;
     }
 
-    private sealed unsafe class PostTestHarness : IDisposable
+    private sealed class PostTestHarness : IDisposable
     {
         private readonly FrameRing frameRing;
         private readonly PostPass postPass;

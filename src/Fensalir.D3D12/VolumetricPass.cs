@@ -436,7 +436,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         uint lightCount = 0,
         uint frameIndex = 0,
         float timeSeconds = 0f,
-        Vector3? cameraPos = null)
+        Vector3? cameraPos = null,
+        SparseFluidPass? fluidPass = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(atmospherePass);
@@ -479,6 +480,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         var currHistory = historyWriteIndex;
         var prevHistory = 1 - currHistory;
         var useHistory = hasMarchHistory;
+        var hasFluid = fluidPass is not null && fluidPass.ActiveBrickCount > 0u;
 
         var frameParams = new VolumetricFrameParamsGpu
         {
@@ -538,6 +540,14 @@ public sealed unsafe class VolumetricPass : IDisposable
             ResolvedMarchSrv = marchHistorySrvs[currHistory].Index,
             ShadowDataSrv = shadowDataSrv?.Index ?? BindlessSrv.Invalid.Index,
             LightBufferSrv = lightBufferSrv?.Index ?? BindlessSrv.Invalid.Index,
+            FluidParamsSrv = hasFluid ? fluidPass!.GetParamsSrv(frameSlotIndex).Index : BindlessSrv.InvalidIndex,
+            FluidBrickMetaSrv = hasFluid ? fluidPass!.GetBrickMetaSrv(frameSlotIndex).Index : BindlessSrv.InvalidIndex,
+            FluidScalarAtlasSrv = hasFluid ? fluidPass!.ScalarAtlasSrv.Index : BindlessSrv.InvalidIndex,
+            FluidMacroMaskSrv = hasFluid ? fluidPass!.MacroMaskSrv.Index : BindlessSrv.InvalidIndex,
+            FluidIndirSrv0 = hasFluid ? fluidPass!.GetIndirSrv(0).Index : BindlessSrv.InvalidIndex,
+            FluidIndirSrv1 = hasFluid ? fluidPass!.GetIndirSrv(1).Index : BindlessSrv.InvalidIndex,
+            FluidIndirSrv2 = hasFluid ? fluidPass!.GetIndirSrv(2).Index : BindlessSrv.InvalidIndex,
+            FluidIndirSrv3 = hasFluid ? fluidPass!.GetIndirSrv(3).Index : BindlessSrv.InvalidIndex,
         };
 
         void* pMapped = null;
@@ -686,6 +696,10 @@ public sealed unsafe class VolumetricPass : IDisposable
         atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
         marchResultTex!.Transition(commandList, ResourceStates.UnorderedAccess);
         marchDepthTex[currHistory]!.Transition(commandList, ResourceStates.UnorderedAccess);
+        if (hasFluid)
+        {
+            fluidPass!.TransitionForVolumeRead(commandList);
+        }
 
         commandList.SetPipelineState(marchPso!);
         var rcMarch = new FourUints
@@ -722,6 +736,10 @@ public sealed unsafe class VolumetricPass : IDisposable
         hasMarchHistory = true;
 
         // Restore all cross-queue resources to Common.
+        if (hasFluid)
+        {
+            fluidPass!.RestoreFromVolumeRead(commandList);
+        }
         marchHistoryTex[currHistory]!.Transition(commandList, ResourceStates.Common);
         marchDepthTex[prevHistory]!.Transition(commandList, ResourceStates.Common);
         marchHistoryTex[prevHistory]!.Transition(commandList, ResourceStates.Common);

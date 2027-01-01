@@ -371,7 +371,10 @@ public sealed unsafe class RestirDiPass : IDisposable
         float zNear = 0.25f,
         float zFar = 500.0f,
         BindlessUav? outputRadianceUav = null,
-        bool demodulateAlbedo = false)
+        bool demodulateAlbedo = false,
+        BindlessSrv? gpuLightBufferSrv = null,
+        BindlessSrv? gpuLightCountSrv = null,
+        uint gpuLightCapacity = 0u)
     {
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(pbrPass);
@@ -397,6 +400,12 @@ public sealed unsafe class RestirDiPass : IDisposable
                 lb.Unmap(0, null);
             }
         }
+
+        var gpuLightBufIdx = gpuLightBufferSrv is { IsValid: true } glb ? glb.Index : BindlessSrv.InvalidIndex;
+        var gpuLightCntIdx = gpuLightCountSrv is { IsValid: true } glc ? glc.Index : BindlessSrv.InvalidIndex;
+        var hasGpuLights = gpuLightBufIdx != BindlessSrv.InvalidIndex
+            && gpuLightCntIdx != BindlessSrv.InvalidIndex
+            && gpuLightCapacity > 0u;
 
         var prevIdx = 1 - currIdx;
         var p = new RestirParamsGpu
@@ -425,6 +434,10 @@ public sealed unsafe class RestirDiPass : IDisposable
             FullWidth = FullWidth,
             FullHeight = FullHeight,
             Scale = (uint)Scale,
+            GpuLightBufSrv = hasGpuLights ? gpuLightBufIdx : BindlessSrv.InvalidIndex,
+            GpuLightCountSrv = hasGpuLights ? gpuLightCntIdx : BindlessSrv.InvalidIndex,
+            GpuLightCapacity = hasGpuLights ? gpuLightCapacity : 0u,
+            PadGpuLight = 0u,
         };
 
         var pb = paramsBuffers[frameSlotIndex]!;
@@ -550,7 +563,7 @@ public sealed unsafe class RestirDiPass : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct RestirParamsGpu
+    internal struct RestirParamsGpu
     {
         public uint DepthSrv;
         public uint NormalRoughnessSrv;
@@ -581,5 +594,10 @@ public sealed unsafe class RestirDiPass : IDisposable
         public uint FullWidth;
         public uint FullHeight;
         public uint Scale;
+
+        public uint GpuLightBufSrv;
+        public uint GpuLightCountSrv;
+        public uint GpuLightCapacity;
+        public uint PadGpuLight;
     }
 }

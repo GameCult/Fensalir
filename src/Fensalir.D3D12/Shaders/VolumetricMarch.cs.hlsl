@@ -305,6 +305,184 @@ void MarchCoarseFogSegment(
     }
 }
 
+void MarchNearBrickmapSegment(
+    float3 camPos,
+    float3 rayDir,
+    float cosFwd,
+    float pixelAngle,
+    float jitter,
+    float dBrickEnter,
+    float dBrickExit,
+    bool hasFog,
+    bool hasShadow,
+    ShadowDataGpu sd,
+    uint lightBufferSrv,
+    VolumetricFrameParams params,
+    inout float3 L_near,
+    inout float3 T_near)
+{
+    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+    {
+        return;
+    }
+
+    float l0Step = clamp(params.CascadeOriginSize0.w * 0.056f, 0.026f, 0.032f);
+    float l1Step = clamp(params.CascadeOriginSize1.w * 0.16f, 0.15f, 0.25f);
+    float l2Step = clamp(params.CascadeOriginSize2.w * 0.14f, 0.75f, 1.25f);
+
+    // Hoist pool saturation check once per ray instead of per DDA iteration.
+    bool poolSaturated = false;
+    if (params.BrickAllocSrv != INVALID_VOL_SRV)
+    {
+        ByteAddressBuffer allocBuf = ResourceDescriptorHeap[params.BrickAllocSrv];
+        poolSaturated = allocBuf.Load(0u) >= BRICK_MAX_COUNT;
+    }
+
+    float dFogPrev = dBrickEnter;
+    float fogStride = max((dBrickExit - dBrickEnter) / 6.0f, 1.5f);
+    bool wasOccupied = false;
+
+    MediumSample prevBrickSample;
+    prevBrickSample.SigmaS = 0.0f;
+    prevBrickSample.SigmaT = 0.0f;
+    prevBrickSample.InScatter = 0.0f;
+    prevBrickSample.Emission = 0.0f;
+    float dPrevBrick = dBrickEnter;
+    float prevWarpedDist = 1.5f;
+    bool hasPrevBrick = false;
+    bool hasPrevWarped = false;
+    uint prevBrickCascade = INVALID_VOL_SRV;
+
+    float dCur = dBrickEnter;
+    for (uint i = 0u; i < 192u && dCur < dBrickExit; i++)
+    {
+        float3 probePos = camPos + rayDir * dCur;
+        uint hitCascade;
+        float3 cellOrigin;
+        float cellBrickSize;
+        bool occupied = IsBrickOccupied(probePos, params, poolSaturated, hitCascade, cellOrigin, cellBrickSize);
+
+        if (!occupied)
+        {
+            wasOccupied = false;
+            hasPrevBrick = false;
+            hasPrevWarped = false;
+            float dJump = min(AdvanceToNextBrickCell(camPos, rayDir, dCur, cellOrigin, cellBrickSize), dBrickExit);
+            if (hasFog && (dJump - dFogPrev) >= fogStride)
+            {
+                float fogDs = dJump - dFogPrev;
+                float dFogMid = dFogPrev + jitter * fogDs;
+                bool fogInRange = params.HeightFog.MaxDistance <= 0.0f || dFogMid <= params.HeightFog.MaxDistance;
+                if (fogInRange)
+                {
+                    AccumulateNearStep(camPos + rayDir * dFogMid, dFogMid * cosFwd, rayDir, fogDs, dFogMid * pixelAngle,
+                        false, true, hasShadow, sd, lightBufferSrv, params, L_near, T_near);
+                }
+                dFogPrev = dJump;
+                if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+                {
+                    break;
+                }
+            }
+            dCur = dJump;
+            continue;
+        }
+
+        // Flush foreground fog only on entry into an occupied span, or once fogStride has elapsed.
+        if (hasFog && (!wasOccupied ? (dCur > dFogPrev + 1e-3f) : ((dCur - dFogPrev) >= fogStride)))
+        {
+            float fogDs = dCur - dFogPrev;
+            float dFogMid = dFogPrev + jitter * fogDs;
+            bool fogInRange = params.HeightFog.MaxDistance <= 0.0f || dFogMid <= params.HeightFog.MaxDistance;
+            if (fogInRange)
+            {
+                AccumulateNearStep(camPos + rayDir * dFogMid, dFogMid * cosFwd, rayDir, fogDs, dFogMid * pixelAngle,
+                    false, true, hasShadow, sd, lightBufferSrv, params, L_near, T_near);
+            }
+            dFogPrev = dCur;
+            if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
+            {
+                break;
+            }
+        }
+
+        if (hitCascade != prevBrickCascade)
+        {
+            hasPrevBrick = false;
+            hasPrevWarped = false;
+        }
+
+        wasOccupied = true;
+        float ds = (hitCascade == 0u) ? l0Step : ((hitCascade == 1u) ? l1Step : l2Step);
+        float4 dProbe;
+        float4 cProbe;
+        uint probeCascade;
+        if (!SampleMultiresBrickAtlas(probePos, params, dProbe, cProbe, probeCascade))
+        {
+            hasPrevBrick = false;
+            hasPrevWarped = false;
+            dCur = min(dCur + ds, dBrickExit);
+            continue;
+        }
+
+        if (hitCascade == 1u && cProbe.a > 0.65f)
+        {
+            // Mirror VolumetricResolve L1 wood-flame harmonic stepping (0.132m skip, 0.066m active step)
+            // so VOL: FULL and VOL: HALF match at distant L1 basins.
+            float emitterRadius = max(dProbe.b, 0.25f);
+            float skipPad = emitterRadius * 1.42f + 0.22f;
+            if (dProbe.a * emitterRadius > skipPad)
+            {
+                hasPrevBrick = false;
+                hasPrevWarped = false;
+                dCur = min(dCur + 0.132f, dBrickExit);
+                continue;
+            }
+            ds = 0.066f;
+        }
+
+        float dNext = min(dCur + ds, dBrickExit);
+        float curWarpedDist;
+        bool curHasWarped;
+        MediumSample curBrickSample = EvaluateBrickOnlyStep(
+            probePos, dProbe, cProbe, dCur * cosFwd, rayDir, dCur * pixelAngle,
+            hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
+            hasShadow, sd, lightBufferSrv, params);
+
+        if (hasPrevBrick)
+        {
+            float segDs = max(dCur - dPrevBrick, 1e-4f);
+            IntegrateSegmentLinear(prevBrickSample, curBrickSample, segDs, L_near, T_near);
+        }
+
+        prevBrickSample = curBrickSample;
+        dPrevBrick = dCur;
+        prevBrickCascade = hitCascade;
+        hasPrevBrick = true;
+        prevWarpedDist = curWarpedDist;
+        hasPrevWarped = curHasWarped;
+
+        if (max(T_near.x, max(T_near.y, T_near.z)) < 0.035f)
+        {
+            break;
+        }
+        dCur = dNext;
+    }
+
+    // Flush trailing background fog inside [dFogPrev, dBrickExit].
+    if (hasFog && dBrickExit > dFogPrev + 1e-3f && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
+    {
+        float fogDs = dBrickExit - dFogPrev;
+        float dFogMid = dFogPrev + jitter * fogDs;
+        bool fogInRange = params.HeightFog.MaxDistance <= 0.0f || dFogMid <= params.HeightFog.MaxDistance;
+        if (fogInRange)
+        {
+            AccumulateNearStep(camPos + rayDir * dFogMid, dFogMid * cosFwd, rayDir, fogDs, dFogMid * pixelAngle,
+                false, true, hasShadow, sd, lightBufferSrv, params, L_near, T_near);
+        }
+    }
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -392,14 +570,22 @@ void main(uint3 dtid : SV_DispatchThreadID)
         (params.HeightFog.Density > 0.0f || params.HeightFog.FillDensity > 0.0f || params.HeightFog.PatchDensity > 0.0f);
     // Half-res mode skips brickmap here so VolumetricResolve marches fire/bricks at 1:1 full resolution.
     bool hasBricks = (params.MarchScale <= 1u) && params.BrickEnabled != 0u && params.IndirectionSrv2 != INVALID_VOL_SRV;
+    bool hasFluid = params.FluidParamsSrv != INVALID_VOL_SRV &&
+        params.FluidBrickMetaSrv != INVALID_VOL_SRV &&
+        params.FluidScalarAtlasSrv != INVALID_VOL_SRV &&
+        params.FluidMacroMaskSrv != INVALID_VOL_SRV &&
+        params.FluidIndirSrv0 != INVALID_VOL_SRV &&
+        params.FluidIndirSrv1 != INVALID_VOL_SRV &&
+        params.FluidIndirSrv2 != INVALID_VOL_SRV &&
+        params.FluidIndirSrv3 != INVALID_VOL_SRV;
 
-    if (hasFog || hasBricks)
+    if (hasFog || hasBricks || hasFluid)
     {
         float dNearStart = params.ZNear * invCos;
         float dNearEnd = min(viewZ, params.ZFar) * invCos;
 
         bool hasShadow = gRoot.ShadowDataSrv != INVALID_VOL_SRV;
-        ShadowDataGpu sd;
+        ShadowDataGpu sd = (ShadowDataGpu)0;
         if (hasShadow)
         {
             StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[gRoot.ShadowDataSrv];
@@ -425,7 +611,30 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        if (hitBrickAabb)
+        // Intersect ray with sparse fluid AABB clamped to world domain.
+        float dFluidEnter = 0.0f;
+        float dFluidExit = 0.0f;
+        bool hitFluidAabb = false;
+        if (hasFluid)
+        {
+            StructuredBuffer<FluidParams> fpBuf = ResourceDescriptorHeap[params.FluidParamsSrv];
+            FluidParams fp = fpBuf[0];
+            if (fp.Counts0.x > 0u && fp.FluidAabbMin.w >= 0.5f)
+            {
+                float3 fWorldOrigin = fp.WorldOriginAndTime.xyz;
+                float3 fWorldMax = fWorldOrigin + float3(fp.MacroDimAndFrame.xyz) * 32.0f;
+                float3 fBoxMin = max(fp.FluidAabbMin.xyz, fWorldOrigin);
+                float3 fBoxMax = min(fp.FluidAabbMax.xyz, fWorldMax);
+                if (all(fBoxMax >= fBoxMin) && RayAabbIntersect(cam.CameraPos, rayDir, fBoxMin, fBoxMax, dFluidEnter, dFluidExit))
+                {
+                    dFluidEnter = max(dFluidEnter, max(dNearStart, 0.35f));
+                    dFluidExit = min(dFluidExit, dNearEnd);
+                    hitFluidAabb = dFluidExit > dFluidEnter + 1e-4f;
+                }
+            }
+        }
+
+        if (hitBrickAabb && !hitFluidAabb)
         {
             // (a) Coarse height fog + PSSM godrays BEFORE active emitter bounds (<= 3 steps).
             if (hasFog && dBrickEnter > dNearStart)
@@ -434,166 +643,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     dNearStart, dBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
             }
 
-            // (b) Single monotonic front-to-back march across [dBrickEnter, dBrickExit]:
-            // 3D DDA empty-space-skipping brickmap interleaved in exact depth order with coarse height fog.
-            if (max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
-            {
-                float l0Step = clamp(params.CascadeOriginSize0.w * 0.056f, 0.026f, 0.032f);
-                float l1Step = clamp(params.CascadeOriginSize1.w * 0.16f, 0.15f, 0.25f);
-                float l2Step = clamp(params.CascadeOriginSize2.w * 0.14f, 0.75f, 1.25f);
-
-                // Hoist pool saturation check once per ray instead of per DDA iteration.
-                bool poolSaturated = false;
-                if (params.BrickAllocSrv != INVALID_VOL_SRV)
-                {
-                    ByteAddressBuffer allocBuf = ResourceDescriptorHeap[params.BrickAllocSrv];
-                    poolSaturated = allocBuf.Load(0u) >= BRICK_MAX_COUNT;
-                }
-
-                float dFogPrev = dBrickEnter;
-                float fogStride = max((dBrickExit - dBrickEnter) / 6.0f, 1.5f);
-                bool wasOccupied = false;
-
-                MediumSample prevBrickSample;
-                prevBrickSample.SigmaS = 0.0f;
-                prevBrickSample.SigmaT = 0.0f;
-                prevBrickSample.InScatter = 0.0f;
-                prevBrickSample.Emission = 0.0f;
-                float dPrevBrick = dBrickEnter;
-                float prevWarpedDist = 1.5f;
-                bool hasPrevBrick = false;
-                bool hasPrevWarped = false;
-                uint prevBrickCascade = INVALID_VOL_SRV;
-
-                float dCur = dBrickEnter;
-                for (uint i = 0u; i < 192u && dCur < dBrickExit; i++)
-                {
-                    float3 probePos = cam.CameraPos + rayDir * dCur;
-                    uint hitCascade;
-                    float3 cellOrigin;
-                    float cellBrickSize;
-                    bool occupied = IsBrickOccupied(probePos, params, poolSaturated, hitCascade, cellOrigin, cellBrickSize);
-
-                    if (!occupied)
-                    {
-                        wasOccupied = false;
-                        hasPrevBrick = false;
-                        hasPrevWarped = false;
-                        float dJump = min(AdvanceToNextBrickCell(cam.CameraPos, rayDir, dCur, cellOrigin, cellBrickSize), dBrickExit);
-                        if (hasFog && (dJump - dFogPrev) >= fogStride)
-                        {
-                            float fogDs = dJump - dFogPrev;
-                            float dFogMid = dFogPrev + jitter * fogDs;
-                            bool fogInRange = params.HeightFog.MaxDistance <= 0.0f || dFogMid <= params.HeightFog.MaxDistance;
-                            if (fogInRange)
-                            {
-                                AccumulateNearStep(cam.CameraPos + rayDir * dFogMid, dFogMid * cosFwd, rayDir, fogDs, dFogMid * pixelAngle,
-                                    false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                            }
-                            dFogPrev = dJump;
-                            if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
-                            {
-                                break;
-                            }
-                        }
-                        dCur = dJump;
-                        continue;
-                    }
-
-                    // Flush foreground fog only on entry into an occupied span, or once fogStride has elapsed.
-                    if (hasFog && (!wasOccupied ? (dCur > dFogPrev + 1e-3f) : ((dCur - dFogPrev) >= fogStride)))
-                    {
-                        float fogDs = dCur - dFogPrev;
-                        float dFogMid = dFogPrev + jitter * fogDs;
-                        bool fogInRange = params.HeightFog.MaxDistance <= 0.0f || dFogMid <= params.HeightFog.MaxDistance;
-                        if (fogInRange)
-                        {
-                            AccumulateNearStep(cam.CameraPos + rayDir * dFogMid, dFogMid * cosFwd, rayDir, fogDs, dFogMid * pixelAngle,
-                                false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                        }
-                        dFogPrev = dCur;
-                        if (max(T_near.x, max(T_near.y, T_near.z)) < 0.02f)
-                        {
-                            break;
-                        }
-                    }
-
-                    if (hitCascade != prevBrickCascade)
-                    {
-                        hasPrevBrick = false;
-                        hasPrevWarped = false;
-                    }
-
-                    wasOccupied = true;
-                    float ds = (hitCascade == 0u) ? l0Step : ((hitCascade == 1u) ? l1Step : l2Step);
-                    float4 dProbe;
-                    float4 cProbe;
-                    uint probeCascade;
-                    if (!SampleMultiresBrickAtlas(probePos, params, dProbe, cProbe, probeCascade))
-                    {
-                        hasPrevBrick = false;
-                        hasPrevWarped = false;
-                        dCur = min(dCur + ds, dBrickExit);
-                        continue;
-                    }
-
-                    if (hitCascade == 1u && cProbe.a > 0.65f)
-                    {
-                        // Mirror VolumetricResolve L1 wood-flame harmonic stepping (0.132m skip, 0.066m active step)
-                        // so VOL: FULL and VOL: HALF match at distant L1 basins.
-                        float emitterRadius = max(dProbe.b, 0.25f);
-                        float skipPad = emitterRadius * 1.42f + 0.22f;
-                        if (dProbe.a * emitterRadius > skipPad)
-                        {
-                            hasPrevBrick = false;
-                            hasPrevWarped = false;
-                            dCur = min(dCur + 0.132f, dBrickExit);
-                            continue;
-                        }
-                        ds = 0.066f;
-                    }
-
-                    float dNext = min(dCur + ds, dBrickExit);
-                    float curWarpedDist;
-                    bool curHasWarped;
-                    MediumSample curBrickSample = EvaluateBrickOnlyStep(
-                        probePos, dProbe, cProbe, dCur * cosFwd, rayDir, dCur * pixelAngle,
-                        hasPrevWarped, prevWarpedDist, curWarpedDist, curHasWarped,
-                        hasShadow, sd, gRoot.LightBufferSrv, params);
-
-                    if (hasPrevBrick)
-                    {
-                        float segDs = max(dCur - dPrevBrick, 1e-4f);
-                        IntegrateSegmentLinear(prevBrickSample, curBrickSample, segDs, L_near, T_near);
-                    }
-
-                    prevBrickSample = curBrickSample;
-                    dPrevBrick = dCur;
-                    prevBrickCascade = hitCascade;
-                    hasPrevBrick = true;
-                    prevWarpedDist = curWarpedDist;
-                    hasPrevWarped = curHasWarped;
-
-                    if (max(T_near.x, max(T_near.y, T_near.z)) < 0.035f)
-                    {
-                        break;
-                    }
-                    dCur = dNext;
-                }
-
-                // Flush trailing background fog inside [dFogPrev, dBrickExit].
-                if (hasFog && dBrickExit > dFogPrev + 1e-3f && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
-                {
-                    float fogDs = dBrickExit - dFogPrev;
-                    float dFogMid = dFogPrev + jitter * fogDs;
-                    bool fogInRange = params.HeightFog.MaxDistance <= 0.0f || dFogMid <= params.HeightFog.MaxDistance;
-                    if (fogInRange)
-                    {
-                        AccumulateNearStep(cam.CameraPos + rayDir * dFogMid, dFogMid * cosFwd, rayDir, fogDs, dFogMid * pixelAngle,
-                            false, true, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
-                    }
-                }
-            }
+            // (b) Single monotonic front-to-back march across [dBrickEnter, dBrickExit].
+            MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
 
             // (c) Coarse height fog + PSSM godrays AFTER active emitter bounds (<= 3 steps).
             if (hasFog && dNearEnd > dBrickExit)
@@ -602,9 +654,76 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     dBrickExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
             }
         }
+        else if (!hitBrickAabb && hitFluidAabb)
+        {
+            if (hasFog && dFluidEnter > dNearStart)
+            {
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dNearStart, dFluidEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+
+            MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
+
+            if (hasFog && dNearEnd > dFluidExit)
+            {
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dFluidExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+        }
+        else if (hitBrickAabb && hitFluidAabb)
+        {
+            float dFirstEnter = min(dBrickEnter, dFluidEnter);
+            float dLastExit = max(dBrickExit, dFluidExit);
+            if (hasFog && dFirstEnter > dNearStart)
+            {
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dNearStart, dFirstEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+
+            if (dFluidExit <= dBrickEnter)
+            {
+                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
+                if (hasFog && dBrickEnter > dFluidExit)
+                {
+                    MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                        dFluidExit, dBrickEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                }
+                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+            else if (dBrickExit <= dFluidEnter)
+            {
+                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                if (hasFog && dFluidEnter > dBrickExit)
+                {
+                    MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                        dBrickExit, dFluidEnter, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                }
+                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
+            }
+            else if (dFluidEnter < dBrickEnter)
+            {
+                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
+                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+            else
+            {
+                MarchNearBrickmapSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dBrickEnter, dBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                MarchSparseFluid(cam.CameraPos, rayDir, dFluidEnter, dFluidExit, jitter, pixelAngle, params, L_near, T_near);
+            }
+
+            if (hasFog && dNearEnd > dLastExit)
+            {
+                MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                    dLastExit, dNearEnd, 3, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+            }
+        }
         else if (hasFog)
         {
-            // No active brickmap overlap: fast 8-step logarithmic coarse height fog + PSSM godray march.
+            // No active brickmap/fluid overlap: fast 8-step logarithmic coarse height fog + PSSM godray march.
             MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
                 dNearStart, dNearEnd, 8, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
         }

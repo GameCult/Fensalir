@@ -623,4 +623,26 @@ public struct VolumetricFrameParamsGpu
     public uint ResolvedMarchSrv;
     public uint ShadowDataSrv;
     public uint LightBufferSrv;
+
+    public uint FluidParamsSrv;
+    public uint FluidBrickMetaSrv;
+    public uint FluidScalarAtlasSrv;
+    public uint FluidMacroMaskSrv;
+
+    public uint FluidIndirSrv0;
+    public uint FluidIndirSrv1;
+    public uint FluidIndirSrv2;
+    public uint FluidIndirSrv3;
+
+    public VolumetricFrameParamsGpu()
+    {
+        FluidParamsSrv = BindlessSrv.InvalidIndex;
+        FluidBrickMetaSrv = BindlessSrv.InvalidIndex;
+        FluidScalarAtlasSrv = BindlessSrv.InvalidIndex;
+        FluidMacroMaskSrv = BindlessSrv.InvalidIndex;
+        FluidIndirSrv0 = BindlessSrv.InvalidIndex;
+        FluidIndirSrv1 = BindlessSrv.InvalidIndex;
+        FluidIndirSrv2 = BindlessSrv.InvalidIndex;
+        FluidIndirSrv3 = BindlessSrv.InvalidIndex;
+    }
 }

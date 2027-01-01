@@ -376,6 +376,120 @@ public sealed class ThingAbiV7GpuTests
         Assert.Empty(device.DrainValidationErrors());
     }
 
+    [Fact]
+    public void ThingOverlayPass_RegisterSchemaDeleteRecordOutboundAndClearSurface_RoundTrip()
+    {
+        using var device = FensalirDevice.CreateHeadless(Width, Height, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var thingPass = new ThingOverlayPass(device, bindless, Width, Height, clientName: "fensalir.outbound", frameCount: frameRing.FrameCount);
+
+        const string provider = "fensalir.outbound";
+        const string stateSchema = "rtd.test.state";
+
+        thingPass.RegisterSchema(
+            stateSchema,
+            [
+                new ThingStateMemberSpec("Title", 0u, "System.String", IsName: true),
+                new ThingStateMemberSpec("Count", 1u, "System.Int64", TargetSchema: "rtd.test.ref", IndexAlias: "by_count"),
+            ]);
+
+        // 2-element MessagePack array: ["ok", 42]
+        byte[] statePayload = [0x92, 0xA2, (byte)'o', (byte)'k', 0x2A];
+        thingPass.AdmitState(provider, stateSchema, "item-1", statePayload);
+        thingPass.DeleteRecord(provider, stateSchema, "item-1");
+
+        var root = new ThingSurfaceBuilder.BoxSpec
+        {
+            Id = "out-root",
+            Display = ThingSurfaceBuilder.Display.Block,
+            Width = Width,
+            Height = Height,
+        };
+        var btn = new ThingSurfaceBuilder.ButtonSpec
+        {
+            Id = "go-btn",
+            CommandId = "go",
+            Arg = "clicked",
+        };
+        btn.Content.Add(new ThingSurfaceBuilder.BoxSpec
+        {
+            Id = "go-btn-fill",
+            Width = 100.0,
+            Height = 32.0,
+            Background = ThingSurfaceBuilder.FillPaint.Solid(40, 160, 240, 255),
+        });
+        root.Children.Add(ThingSurfaceBuilder.PlaceAbsolute("go-wrap", 20.0, 20.0, 120.0, 40.0, btn));
+
+        var surfBytes = ThingSurfaceBuilder.BuildSurface(
+            provider,
+            "hud",
+            1,
+            "Outbound Test",
+            root,
+            commands: [new ThingSurfaceBuilder.CommandDeclSpec("go", "rtd.test.go.v1")]);
+        thingPass.AdmitAndShowSurface(provider, $"thing:surface:{provider}.hud", surfBytes);
+
+        void StepFrame(ulong frameId, ulong completed)
+        {
+            var slot = frameRing.BeginFrame();
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+            {
+                var rtv = device.GetCurrentRtv();
+                cmd.ClearRenderTargetView(rtv, new Color4(0f, 0f, 0f, 1f));
+                thingPass.StepCompileAndRecord(cmd, slot.Index, nowMs: (long)(frameId * 16), frameId: frameId, completedFrameId: completed, dstRtv: rtv);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+        }
+
+        // Frame 1 establishes layout rects for button hit-testing.
+        StepFrame(1, 0);
+        Assert.Empty(thingPass.LastOutboundPayloads);
+        Assert.Empty(thingPass.DrainOutboundFrames());
+        Assert.True(thingPass.LastBatchCount > 0u && thingPass.LastInstanceCount > 0u);
+        Assert.Empty(thingPass.LastDiagnostics);
+
+        // Frame 2: click the button -> outbound CommandInvocation frame captured & queued.
+        var input = new InputState();
+        input.BeginFrame();
+        input.SetFocused(true);
+        input.SetCursorInside(true);
+        input.SetMousePosition(new Vector2(60f, 40f));
+        input.SetMouseButton(MouseButton.Left, true);
+        input.SetMouseButton(MouseButton.Left, false);
+        thingPass.PushInputState(input, scale: 1.0f);
+
+        StepFrame(2, 1);
+        Assert.NotEmpty(thingPass.LastOutboundPayloads);
+        var lastCount = thingPass.LastOutboundPayloads.Count;
+        var drained = thingPass.DrainOutboundFrames();
+        Assert.Equal(lastCount, drained.Length);
+        for (var i = 0; i < lastCount; i++)
+        {
+            Assert.NotEmpty(drained[i]);
+            Assert.Equal(thingPass.LastOutboundPayloads[i], drained[i]);
+        }
+
+        Assert.Empty(thingPass.DrainOutboundFrames());
+        Assert.Empty(thingPass.LastDiagnostics);
+
+        // Frame 3: ClearFocus + ClearSurface(purgeDrafts: true) -> empty GPU frame, 0 diagnostics, 0 GBV errors.
+        thingPass.ClearFocus();
+        thingPass.ClearSurface(purgeDrafts: true);
+        StepFrame(3, 2);
+
+        Assert.Equal(0u, thingPass.LastBatchCount);
+        Assert.Equal(0u, thingPass.LastInstanceCount);
+        Assert.Empty(thingPass.LastOutboundPayloads);
+        Assert.Empty(thingPass.DrainOutboundFrames());
+        Assert.Empty(thingPass.LastDiagnostics);
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
     private static int CountPixels(byte[] bgra, int x0, int y0, int x1, int y1, Func<int, int, int, bool> predicate)
     {
         var count = 0;

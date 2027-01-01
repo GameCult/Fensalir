@@ -75,6 +75,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     private readonly Dictionary<int, List<ID3D12Resource>> slotAtlasUploads = [];
     private readonly Dictionary<int, List<BitmapTextureEntry>> slotRetiredBitmaps = [];
     private readonly Dictionary<uint, BitmapTextureEntry> bitmapTextures = [];
+    private readonly List<byte[]> lastOutboundPayloads = [];
+    private readonly Queue<byte[]> pendingOutboundFrames = new();
 
     private string? pendingClipboardText;
     private bool imeActive;
@@ -206,6 +208,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public uint SkippedEmbedCount { get; private set; }
     public uint SkippedImageCount { get; private set; }
     public List<string> LastDiagnostics { get; } = [];
+    public IReadOnlyList<byte[]> LastOutboundPayloads => lastOutboundPayloads;
     public ThingFrameMetadata LastFrameView { get; private set; }
     public bool HasNextWake => LastFrameView.HasNextWake;
     public long NextWakeMs => LastFrameView.NextWakeMs;
@@ -314,6 +317,62 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         }
     }
 
+    public void RegisterSchema(string schema, ReadOnlySpan<ThingStateMemberSpec> members)
+    {
+        EnsureAlive();
+        ArgumentException.ThrowIfNullOrEmpty(schema);
+
+        var schemaBytes = Encoding.UTF8.GetBytes(schema);
+        var handles = new List<GCHandle>(members.Length * 4);
+        var nativeMembers = new ThingStateMember[members.Length];
+        try
+        {
+            for (var i = 0; i < members.Length; i++)
+            {
+                ref readonly var spec = ref members[i];
+                PinUtf8(spec.Name, handles, out var namePtr, out var nameLen);
+                PinUtf8(spec.TypeName, handles, out var typeNamePtr, out var typeNameLen);
+                PinUtf8(spec.TargetSchema, handles, out var targetSchemaPtr, out var targetSchemaLen);
+                PinUtf8(spec.IndexAlias, handles, out var indexAliasPtr, out var indexAliasLen);
+
+                nativeMembers[i] = new ThingStateMember
+                {
+                    name_ptr = namePtr,
+                    type_name_ptr = typeNamePtr,
+                    target_schema_ptr = targetSchemaPtr,
+                    index_alias_ptr = indexAliasPtr,
+                    name_len = nameLen,
+                    type_name_len = typeNameLen,
+                    target_schema_len = targetSchemaLen,
+                    index_alias_len = indexAliasLen,
+                    slot = spec.Slot,
+                    is_reference = spec.IsReference ? 1u : 0u,
+                    is_many = spec.IsMany ? 1u : 0u,
+                    is_name = spec.IsName ? 1u : 0u,
+                };
+            }
+
+            fixed (byte* schemaPtr = schemaBytes)
+            fixed (ThingStateMember* membersPtr = nativeMembers)
+            {
+                var rc = ThingNative.thing_host_register_schema(
+                    host,
+                    schemaPtr,
+                    (uint)schemaBytes.Length,
+                    nativeMembers.Length > 0 ? membersPtr : null,
+                    (uint)nativeMembers.Length);
+                ThrowOnError(rc, "thing_host_register_schema");
+            }
+        }
+        finally
+        {
+            foreach (var h in handles)
+            {
+                if (h.IsAllocated) h.Free();
+            }
+        }
+    }
+
     public void AdmitContract(
         string providerId,
         string schema,
@@ -364,6 +423,57 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 payload, (uint)messagePackPayload.Length);
             ThrowOnError(rc, "thing_host_admit_state");
         }
+    }
+
+    public void DeleteRecord(string providerId, string schema, string key)
+    {
+        EnsureAlive();
+        var providerBytes = Encoding.UTF8.GetBytes(providerId);
+        var schemaBytes = Encoding.UTF8.GetBytes(schema);
+        var keyBytes = Encoding.UTF8.GetBytes(key);
+
+        fixed (byte* p = providerBytes)
+        fixed (byte* s = schemaBytes)
+        fixed (byte* k = keyBytes)
+        {
+            var rc = ThingNative.thing_host_delete_record(
+                host,
+                p, (uint)providerBytes.Length,
+                s, (uint)schemaBytes.Length,
+                k, (uint)keyBytes.Length);
+            ThrowOnError(rc, "thing_host_delete_record");
+        }
+    }
+
+    public void ClearSurface(bool purgeDrafts = false)
+    {
+        EnsureAlive();
+        var rc = ThingNative.thing_host_clear_surface(host, purgeDrafts ? 1u : 0u);
+        ThrowOnError(rc, "thing_host_clear_surface");
+    }
+
+    public void ClearFocus()
+    {
+        EnsureAlive();
+        var rc = ThingNative.thing_host_clear_focus(host);
+        ThrowOnError(rc, "thing_host_clear_focus");
+    }
+
+    public byte[][] DrainOutboundFrames()
+    {
+        if (pendingOutboundFrames.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new byte[pendingOutboundFrames.Count][];
+        var index = 0;
+        while (pendingOutboundFrames.Count > 0)
+        {
+            result[index++] = pendingOutboundFrames.Dequeue();
+        }
+
+        return result;
     }
 
     public void AdmitAndShowSurface(
@@ -1028,11 +1138,33 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     private void CaptureFrameViewMetadata(ThingFrameView* fv)
     {
         LastDiagnostics.Clear();
+        lastOutboundPayloads.Clear();
         if (fv == null)
         {
             LastFrameView = default;
             imeActive = false;
             return;
+        }
+
+        if (fv->outbound_len > 0u && fv->outbound_ptr != null && fv->bytes_ptr != null)
+        {
+            for (uint i = 0; i < fv->outbound_len; i++)
+            {
+                var span = fv->outbound_ptr[i];
+                if ((ulong)span.off + span.len > fv->bytes_len)
+                {
+                    continue;
+                }
+
+                var payload = new byte[span.len];
+                if (span.len > 0u)
+                {
+                    new ReadOnlySpan<byte>(fv->bytes_ptr + span.off, checked((int)span.len)).CopyTo(payload);
+                }
+
+                lastOutboundPayloads.Add(payload);
+                pendingOutboundFrames.Enqueue(payload);
+            }
         }
 
         if (fv->diagnostics_len > 0u && fv->diagnostics_ptr != null)
@@ -1645,6 +1777,22 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         });
         pso.Name = name;
         return pso;
+    }
+
+    private static void PinUtf8(string? value, List<GCHandle> handles, out byte* ptr, out uint len)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            ptr = null;
+            len = 0u;
+            return;
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(value);
+        var handle = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+        handles.Add(handle);
+        ptr = (byte*)handle.AddrOfPinnedObject();
+        len = (uint)bytes.Length;
     }
 
     private void ThrowOnError(int rc, string call)

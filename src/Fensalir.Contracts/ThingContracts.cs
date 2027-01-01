@@ -50,3 +50,30 @@ public readonly record struct ThingActiveDragSnapshot(
     string Payload,
     string SourceNode,
     Vector2 Position);
+
+/// <summary>
+/// Declarative schema member descriptor forwarded to Thing 3.0 <c>thing_host_register_schema</c>
+/// (<c>ThingStateMember</c> / <c>SchemaCatalogMember</c>).
+/// </summary>
+/// <param name="Name">Required non-empty UTF-8 member name.</param>
+/// <param name="Slot">Unique 0-based MessagePack array slot index within the state record.</param>
+/// <param name="TypeName">
+/// CultCache / .NET type name (for example <c>"System.String"</c>, <c>"System.Int64"</c>,
+/// <c>"System.Double"</c>, <c>"System.Boolean"</c>, <c>"System.Byte[]"</c>, <c>"System.Object"</c>,
+/// or a target schema ID for references). When empty, <c>thing_host_register_schema</c> defaults to
+/// <c>"System.Object"</c>.
+/// </param>
+/// <param name="TargetSchema">Optional target schema ID when <paramref name="IsReference"/> is true.</param>
+/// <param name="IndexAlias">Optional index alias name.</param>
+/// <param name="IsReference">Whether this member holds a reference to <paramref name="TargetSchema"/>.</param>
+/// <param name="IsMany">Whether this member is a multi-valued collection.</param>
+/// <param name="IsName">Whether this member acts as the record's display name.</param>
+public readonly record struct ThingStateMemberSpec(
+    string Name,
+    uint Slot,
+    string TypeName,
+    string? TargetSchema = null,
+    string? IndexAlias = null,
+    bool IsReference = false,
+    bool IsMany = false,
+    bool IsName = false);

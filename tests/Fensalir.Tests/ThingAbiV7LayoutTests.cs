@@ -361,6 +361,68 @@ public sealed class ThingAbiV7LayoutTests
         Assert.Equal(9u, clamped.EndByteOffset);
     }
 
+    [Fact]
+    public void ThingSurfaceBuilder_ButtonSpecAndCommands_EmitThing3ContractV1MessagePack()
+    {
+        var root = new ThingSurfaceBuilder.BoxSpec
+        {
+            Id = "root-box",
+            Display = ThingSurfaceBuilder.Display.Block,
+            Width = 320.0,
+            Height = 200.0,
+        };
+        var btn = new ThingSurfaceBuilder.ButtonSpec
+        {
+            Id = "go-btn",
+            CommandId = "go",
+            Enabled = true,
+            Arg = "payload-arg",
+        };
+        btn.Content.Add(new ThingSurfaceBuilder.BoxSpec
+        {
+            Id = "btn-fill",
+            Width = 80.0,
+            Height = 30.0,
+        });
+        root.Children.Add(btn);
+
+        var bytes = ThingSurfaceBuilder.BuildSurface(
+            "test.provider",
+            "btn",
+            1,
+            "Button Test",
+            root,
+            commands: [new ThingSurfaceBuilder.CommandDeclSpec("go", "rtd.test.go.v1")]);
+        var doc = AsArr(DecodeMsgPack(bytes));
+
+        var cmds = AsArr(doc[5]);
+        Assert.Single(cmds);
+        var cmd = AsArr(cmds[0]);
+        Assert.Equal(4, cmd.Length);
+        Assert.Equal("go", Assert.IsType<string>(cmd[0]?.Value));
+        Assert.Equal("rtd.test.go.v1", Assert.IsType<string>(cmd[1]?.Value));
+        Assert.Empty(AsArr(cmd[2]));
+        Assert.Null(cmd[3]);
+
+        var rootPair = AsArr(doc[4]);
+        var rootChildren = AsArr(AsArr(rootPair[1])[4]);
+        var btnPair = AsArr(rootChildren[0]);
+        Assert.Equal(3UL, AsUInt(btnPair[0])); // Node::Button
+        var btnSlots = AsArr(btnPair[1]);
+        Assert.Equal(7, btnSlots.Length);
+        Assert.Single(AsArr(btnSlots[1])); // content
+
+        var cmdRef = AsArr(btnSlots[2]);
+        Assert.Equal(0UL, AsUInt(cmdRef[0])); // CommandRef::Id
+        Assert.Equal("go", Assert.IsType<string>(AsArr(cmdRef[1])[0]?.Value));
+        AssertValConst(btnSlots[3], true); // enabled
+        Assert.Null(btnSlots[4]); // active
+        Assert.Null(btnSlots[5]); // tooltip_node
+        var arg = AsArr(btnSlots[6]);
+        Assert.Equal(0UL, AsUInt(arg[0])); // ValString::Const
+        Assert.Equal("payload-arg", Assert.IsType<string>(AsArr(arg[1])[0]?.Value));
+    }
+
     private static MsgNode?[] AsArr(MsgNode? node)
     {
         Assert.NotNull(node);

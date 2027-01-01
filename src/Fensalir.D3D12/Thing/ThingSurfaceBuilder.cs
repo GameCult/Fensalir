@@ -290,6 +290,21 @@ public sealed class ThingSurfaceBuilder
         public double Height { get; init; }
     }
 
+    public sealed class ButtonSpec : NodeSpec
+    {
+        public string CommandId { get; init; } = string.Empty;
+        public bool Enabled { get; init; } = true;
+        public bool? Active { get; init; }
+        public string? Arg { get; init; }
+        public List<NodeSpec> Content { get; } = [];
+    }
+
+    public readonly record struct CommandDeclSpec(
+        string Id,
+        string PayloadSchema,
+        IReadOnlyList<string>? Captures = null,
+        string? Confirm = null);
+
     /// <summary>
     /// Helper for building a standard Fensalir HUD card surface document (Thing 3.0).
     /// </summary>
@@ -345,7 +360,13 @@ public sealed class ThingSurfaceBuilder
         return BuildSurface(providerId, label, version, title, root);
     }
 
-    public static byte[] BuildSurface(string providerId, string label, long version, string title, NodeSpec root)
+    public static byte[] BuildSurface(
+        string providerId,
+        string label,
+        long version,
+        string title,
+        NodeSpec root,
+        IReadOnlyList<CommandDeclSpec>? commands = null)
     {
         var w = new MsgPackWriter();
         // SurfaceDocument (8 slots)
@@ -355,7 +376,35 @@ public sealed class ThingSurfaceBuilder
         w.Int(version);
         w.Str(title);
         WriteNode(w, root);
-        w.Array(0); // commands
+        if (commands is { Count: > 0 })
+        {
+            w.Array(commands.Count);
+            foreach (var cmd in commands)
+            {
+                // CommandDecl (4 slots)
+                w.Array(4);
+                w.Str(cmd.Id);
+                w.Str(cmd.PayloadSchema);
+                if (cmd.Captures is { Count: > 0 } caps)
+                {
+                    w.Array(caps.Count);
+                    foreach (var cap in caps)
+                    {
+                        w.Str(cap);
+                    }
+                }
+                else
+                {
+                    w.Array(0);
+                }
+
+                if (cmd.Confirm is not null) w.Str(cmd.Confirm); else w.Nil();
+            }
+        }
+        else
+        {
+            w.Array(0); // commands
+        }
         w.Array(0); // shortcuts
         w.Nil();    // styles
         return w.ToArray();
@@ -420,6 +469,9 @@ public sealed class ThingSurfaceBuilder
                 break;
             case ImageSpec img:
                 WriteImageNode(w, img);
+                break;
+            case ButtonSpec btn:
+                WriteButtonNode(w, btn);
                 break;
             case EmbedSpec emb:
                 WriteEmbedNode(w, emb);
@@ -499,6 +551,31 @@ public sealed class ThingSurfaceBuilder
         WriteUnitUnion(w, (uint)img.Fit);
         w.Array(2); w.UInt(0); w.Array(1); w.Str(img.Alt); // ValString::Const
         w.Nil(); // tooltip_node
+    }
+
+    private static void WriteButtonNode(MsgPackWriter w, ButtonSpec btn)
+    {
+        w.Array(2);
+        w.UInt(3); // Node::Button
+        w.Array(7);
+        WriteCommon(w, btn);
+        w.Array(btn.Content.Count);
+        foreach (var child in btn.Content)
+        {
+            WriteNode(w, child);
+        }
+        w.Array(2); w.UInt(0); w.Array(1); w.Str(btn.CommandId); // CommandRef::Id(CommandIdRef)
+        WriteBoolLiteral(w, btn.Enabled);
+        if (btn.Active is { } active) WriteBoolLiteral(w, active); else w.Nil();
+        w.Nil(); // tooltip_node
+        if (btn.Arg is not null)
+        {
+            w.Array(2); w.UInt(0); w.Array(1); w.Str(btn.Arg); // ValString::Const
+        }
+        else
+        {
+            w.Nil();
+        }
     }
 
     private static void WriteEmbedNode(MsgPackWriter w, EmbedSpec emb)

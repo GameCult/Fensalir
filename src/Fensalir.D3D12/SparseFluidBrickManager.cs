@@ -969,7 +969,7 @@ public sealed class SparseFluidBrickManager
                         {
                             continue;
                         }
-                        if (ObbConservativelyIntersectsAabb(in movingSolids[j], padMin, padMax))
+                        if (ObbConservativelyIntersectsAabb(in movingSolids[j], padMin, padMax, dx))
                         {
                             solidDirty = true;
                             break;
@@ -1060,10 +1060,10 @@ public sealed class SparseFluidBrickManager
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ObbConservativelyIntersectsAabb(in RigidDebrisObbColliderGpu obb, Vector3 aabbMin, Vector3 aabbMax)
+    private static bool ObbConservativelyIntersectsAabb(in RigidDebrisObbColliderGpu obb, Vector3 aabbMin, Vector3 aabbMax, float dx)
     {
         var he = obb.HalfExtents;
-        var r = MathF.Sqrt(he.X * he.X + he.Y * he.Y + he.Z * he.Z);
+        var r = MathF.Sqrt(he.X * he.X + he.Y * he.Y + he.Z * he.Z) + 0.5f * dx;
         return obb.Center.X + r >= aabbMin.X && obb.Center.X - r <= aabbMax.X &&
                obb.Center.Y + r >= aabbMin.Y && obb.Center.Y - r <= aabbMax.Y &&
                obb.Center.Z + r >= aabbMin.Z && obb.Center.Z - r <= aabbMax.Z;

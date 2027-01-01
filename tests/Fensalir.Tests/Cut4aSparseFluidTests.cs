@@ -503,11 +503,13 @@ public sealed class Cut4aSparseFluidTests
         using var frameRing = new FrameRing(device.Device);
         using var fluidPass = new SparseFluidPass(device, bindless, SparseFluidQualityTier.Low, frameRing.FrameCount);
 
-        // Sloped R32_Float DEM: h(x, z) = 2.0 + 0.1 * x over 64m map
+        // Normalized R32_Float DEM: h(x, z) = 2.0 + 0.1 * x, stored normalized in [minY=-5, span=20]
         const uint demRes = 32;
         const float mapSizeM = 64f;
+        const float demMinY = -5f;
+        const float demSpan = 20f;
         var (demTex, demSrv, demUpload, demFp) = CreateRawDemTexture(
-            device.Device, bindless, demRes, (x, _) => 2.0f + 0.1f * x, mapSizeM);
+            device.Device, bindless, demRes, (x, _) => ((2.0f + 0.1f * x) - demMinY) / demSpan, mapSizeM);
         using var _demTex = demTex;
         using var _demUpload = demUpload;
 
@@ -523,43 +525,26 @@ public sealed class Cut4aSparseFluidTests
         }
         device.WaitForIdle();
 
-        var demCfg = SparseFluidDemConfig.FromRawDem(demSrv, demRes, mapSizeM, fallbackGroundY: -10f);
+        var demCfg = SparseFluidDemConfig.FromNormalizedDem(demSrv, demMinY, demSpan, mapSizeM, demRes, fallbackGroundY: -10f);
         var mgr = new SparseFluidBrickManager(SparseFluidQualityTier.Low);
         var actScratch = new SparseFluidActivityGpu[mgr.Capacity];
         var camPos = new Vector3(2f, 4f, 16f);
         const float pixelAngle = 0.001f;
         const float dt = 1f / 60f;
 
-        // Blocking wall OBB across Z = 2.5m (Flags = 0), and an IgnoreFluid OBB on the opposite side Z = 0.9m
-        var obbs = new[]
-        {
-            RigidDebrisObbColliderGpu.Create(
-                new Vector3(2.0f, 3.2f, 2.6f),
-                new Vector3(1.5f, 1.0f, 0.45f),
-                Quaternion.Identity,
-                Vector3.Zero,
-                flags: 0u),
-            RigidDebrisObbColliderGpu.Create(
-                new Vector3(2.0f, 3.2f, 0.9f),
-                new Vector3(0.45f, 0.45f, 0.45f),
-                Quaternion.Identity,
-                Vector3.Zero,
-                flags: SparseFluidObbFlags.IgnoreFluid),
-        };
-
-        // Inject fast jet along +Z toward the blocking wall AND overlapping the IgnoreFluid OBB
+        // Directional Capsule jet along +Z (zero isotropic curl noise, so baseline |vel.x| is minimal)
         var injectors = new[]
         {
             SparseFluidInjectorGpu.Create(
-                SparseFluidInjectorMode.Sphere,
-                new Vector3(2.0f, 3.2f, 1.4f),
-                new Vector3(2.0f, 3.2f, 1.4f),
-                radius: 0.9f,
+                SparseFluidInjectorMode.Capsule,
+                new Vector3(2.0f, 3.2f, 0.8f),
+                new Vector3(2.0f, 3.2f, 2.0f),
+                radius: 0.7f,
                 velDir: Vector3.UnitZ,
-                speed: 14f,
+                speed: 16f,
                 soot: 2.0f,
                 dust: 0f,
-                temp: 0.2f,
+                temp: 0.1f,
                 fuel: 0f,
                 dustTint: Vector3.One,
                 minLod: 0,
@@ -577,9 +562,90 @@ public sealed class Cut4aSparseFluidTests
             (uint)budget.AtlasTexelX, (uint)budget.AtlasTexelY, (uint)budget.AtlasTexelZ,
             out var rgBytes);
 
+        using var baseVelRb = CreateReadback(device.Device, rgbaBytes);
         using var scalarRb = CreateReadback(device.Device, rgbaBytes);
         using var velRb = CreateReadback(device.Device, rgbaBytes);
         using var divSolidRb = CreateReadback(device.Device, rgBytes);
+
+        // 1. No-OBB baseline run
+        for (var f = 0; f < 10; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            var hasAct = fluidPass.TryConsumeActivity(slot.Index, actScratch, out var actCnt);
+            var activeAct = hasAct ? actScratch.AsSpan(0, actCnt) : ReadOnlySpan<SparseFluidActivityGpu>.Empty;
+
+            mgr.StepLifecycle(camPos, pixelAngle, dt, injectors, activeAct);
+            var p = SparseFluidParamsGpu.Default(dt, (f + 1) * dt, dem: demCfg);
+
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in p, injectors, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, demSrv);
+            if (f == 9)
+            {
+                CopyTexture3DToReadback(cmd, fluidPass.VelocityAtlas, baseVelRb, rgbaFp);
+            }
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+        device.WaitForIdle();
+
+        var baseVels = ReadRgba16f3D(baseVelRb, rgbaFp, budget.AtlasTexelX, budget.AtlasTexelY, budget.AtlasTexelZ);
+        var noWallMaxSidewaysVx = 0f;
+        var noWallDownwindVzSum = 0f;
+        var noWallDownwindCount = 0;
+        foreach (var s in mgr.ActiveBrickIds)
+        {
+            var meta = mgr.BrickMetas[(int)s];
+            var dx = meta.VoxelSize;
+            var origin = new Vector3(meta.WorldOriginX, meta.WorldOriginY, meta.WorldOriginZ);
+            for (var lz = 0; lz < 16; lz++)
+            {
+                for (var ly = 0; ly < 16; ly++)
+                {
+                    for (var lx = 0; lx < 16; lx++)
+                    {
+                        var tx = (int)meta.AtlasX + 1 + lx;
+                        var ty = (int)meta.AtlasY + 1 + ly;
+                        var tz = (int)meta.AtlasZ + 1 + lz;
+                        var idx = (tz * budget.AtlasTexelY + ty) * budget.AtlasTexelX + tx;
+                        var worldP = origin + new Vector3(lx + 0.5f, ly + 0.5f, lz + 0.5f) * dx;
+                        var v = baseVels[idx];
+
+                        if (worldP.Z is >= 1.6f and <= 2.3f && MathF.Abs(worldP.Y - 3.2f) <= 0.8f && MathF.Abs(worldP.X - 2.0f) <= 1.2f)
+                        {
+                            noWallMaxSidewaysVx = MathF.Max(noWallMaxSidewaysVx, MathF.Abs(v.X));
+                        }
+                        if (worldP.Z is >= 3.1f and <= 3.7f && MathF.Abs(worldP.Y - 3.2f) <= 0.5f && MathF.Abs(worldP.X - 2.0f) <= 0.5f)
+                        {
+                            noWallDownwindVzSum += v.Z;
+                            noWallDownwindCount++;
+                        }
+                    }
+                }
+            }
+        }
+        var noWallDownwindMeanVz = noWallDownwindVzSum / Math.Max(1, noWallDownwindCount);
+
+        // 2. Rotated blocking wall OBB (20 deg yaw around Y) + IgnoreFluid OBB
+        mgr.Reset();
+        var wallCenter = new Vector3(2.0f, 3.2f, 2.65f);
+        var wallHalf = new Vector3(1.5f, 1.0f, 0.35f);
+        var wallRot = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.35f);
+        var obbs = new[]
+        {
+            RigidDebrisObbColliderGpu.Create(
+                wallCenter,
+                wallHalf,
+                wallRot,
+                Vector3.Zero,
+                flags: 0u),
+            RigidDebrisObbColliderGpu.Create(
+                new Vector3(2.0f, 3.2f, 1.0f),
+                new Vector3(0.45f, 0.45f, 0.45f),
+                Quaternion.Identity,
+                Vector3.Zero,
+                flags: SparseFluidObbFlags.IgnoreFluid),
+        };
 
         for (var f = 0; f < 10; f++)
         {
@@ -617,7 +683,10 @@ public sealed class Cut4aSparseFluidTests
         var demGroundSolids = 0;
         var ignoreObbSolids = 0;
         var ignoreObbNonZeroScalar = 0;
-        var maxSidewaysVx = 0f;
+        var wallMaxSidewaysVx = 0f;
+        var wallDownwindVzSum = 0f;
+        var wallDownwindCount = 0;
+        var invWallRot = Quaternion.Conjugate(wallRot);
 
         foreach (var s in mgr.ActiveBrickIds)
         {
@@ -641,10 +710,11 @@ public sealed class Cut4aSparseFluidTests
                         var v = vels[idx];
                         var ds = divSolids[idx];
 
+                        var localWall = Vector3.Transform(worldP - wallCenter, invWallRot);
                         var insideBlockingWall =
-                            MathF.Abs(worldP.X - 2.0f) <= 1.3f &&
-                            MathF.Abs(worldP.Y - 3.2f) <= 0.8f &&
-                            MathF.Abs(worldP.Z - 2.6f) <= 0.35f;
+                            MathF.Abs(localWall.X) <= wallHalf.X - 0.15f &&
+                            MathF.Abs(localWall.Y) <= wallHalf.Y - 0.15f &&
+                            MathF.Abs(localWall.Z) <= wallHalf.Z - 0.1f;
 
                         if (insideBlockingWall)
                         {
@@ -662,7 +732,7 @@ public sealed class Cut4aSparseFluidTests
                         var insideIgnoreObb =
                             MathF.Abs(worldP.X - 2.0f) <= 0.35f &&
                             MathF.Abs(worldP.Y - 3.2f) <= 0.35f &&
-                            MathF.Abs(worldP.Z - 0.9f) <= 0.35f;
+                            MathF.Abs(worldP.Z - 1.0f) <= 0.35f;
 
                         if (insideIgnoreObb)
                         {
@@ -670,21 +740,30 @@ public sealed class Cut4aSparseFluidTests
                             if (sc.X > 0.05f) ignoreObbNonZeroScalar++;
                         }
 
-                        if (ds.Y < 63.5f && worldP.Z is >= 1.5f and <= 2.3f && MathF.Abs(worldP.Y - 3.2f) <= 1.0f)
+                        if (ds.Y < 63.5f && worldP.Z is >= 1.6f and <= 2.3f && MathF.Abs(worldP.Y - 3.2f) <= 0.8f && MathF.Abs(worldP.X - 2.0f) <= 1.2f)
                         {
-                            maxSidewaysVx = MathF.Max(maxSidewaysVx, MathF.Abs(v.X));
+                            wallMaxSidewaysVx = MathF.Max(wallMaxSidewaysVx, MathF.Abs(v.X));
+                        }
+                        if (ds.Y < 63.5f && worldP.Z is >= 3.1f and <= 3.7f && MathF.Abs(worldP.Y - 3.2f) <= 0.5f && MathF.Abs(worldP.X - 2.0f) <= 0.5f)
+                        {
+                            wallDownwindVzSum += v.Z;
+                            wallDownwindCount++;
                         }
                     }
                 }
             }
         }
+        var wallDownwindMeanVz = wallDownwindVzSum / Math.Max(1, wallDownwindCount);
 
-        Assert.True(blockingWallSolids > 0, "Expected blocking OBB interior cells to have divSolid.g >= 63.5.");
+        Assert.True(blockingWallSolids > 0, "Expected rotated blocking OBB interior cells to have divSolid.g >= 63.5.");
         Assert.Equal(0, blockingWallNonZeroScalar);
-        Assert.True(demGroundSolids > 0, "Expected sloped DEM terrain cells below h(x,z) to be voxelized solid.");
+        Assert.True(demGroundSolids > 0, "Expected normalized sloped DEM terrain cells below h(x,z) to be voxelized solid.");
         Assert.Equal(0, ignoreObbSolids);
         Assert.True(ignoreObbNonZeroScalar > 0, "Expected IgnoreFluid OBB not to erase overlapping fluid scalars.");
-        Assert.True(maxSidewaysVx > 0.2f, $"Expected blocking OBB to deflect fluid sideways (|vel.x| > 0.2), got {maxSidewaysVx:F4}");
+        Assert.True(wallMaxSidewaysVx > noWallMaxSidewaysVx + 0.5f,
+            $"Expected rotated blocking OBB to deflect fluid sideways vs no-wall baseline (wall={wallMaxSidewaysVx:F4}, baseline={noWallMaxSidewaysVx:F4}).");
+        Assert.True(noWallDownwindMeanVz > 1.0f && wallDownwindMeanVz < noWallDownwindMeanVz * 0.5f,
+            $"Expected blocking OBB to attenuate downwind jet velocity (wall={wallDownwindMeanVz:F4}, baseline={noWallDownwindMeanVz:F4}).");
 
         AssertNoDebugErrors(device);
     }
@@ -963,6 +1042,9 @@ public sealed class Cut4aSparseFluidTests
             {
                 var l = vplSpan[i];
                 Assert.True(float.IsFinite(l.Position.X) && float.IsFinite(l.Position.Y) && float.IsFinite(l.Position.Z));
+                Assert.True(float.IsFinite(l.Color.X) && float.IsFinite(l.Color.Y) && float.IsFinite(l.Color.Z));
+                Assert.True(float.IsFinite(l.Direction.X) && float.IsFinite(l.Direction.Y) && float.IsFinite(l.Direction.Z));
+                Assert.True(float.IsFinite(l.Intensity) && float.IsFinite(l.Range) && float.IsFinite(l.Radius));
                 Assert.InRange(l.Position.X, aabbMin.X - 0.01f, aabbMax.X + 0.01f);
                 Assert.InRange(l.Position.Y, aabbMin.Y - 0.01f, aabbMax.Y + 0.01f);
                 Assert.InRange(l.Position.Z, aabbMin.Z - 0.01f, aabbMax.Z + 0.01f);
@@ -1024,6 +1106,246 @@ public sealed class Cut4aSparseFluidTests
 
         var coldCount = ReadStruct<uint>(coldCountRb);
         Assert.Equal(0u, coldCount);
+
+        AssertNoDebugErrors(device);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void SparseFluidPass_PauseVpls_ResetActivity_MovingObbClear_Reconfigure_AndVplCap()
+    {
+        using var device = FensalirDevice.CreateHeadless(128, 128, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var fluidPass = new SparseFluidPass(device, bindless, SparseFluidQualityTier.Medium, frameRing.FrameCount, maxVpls: 2);
+
+        var mgr = new SparseFluidBrickManager(SparseFluidQualityTier.Medium);
+        var actScratch = new SparseFluidActivityGpu[mgr.Capacity];
+        var camPos = new Vector3(2f, 6f, 16f);
+        const float pixelAngle = 0.001f;
+        const float dt = 1f / 60f;
+
+        // Large hot fire overlapping multiple 8^3 sub-bricks (> 2) to test MaxVpls=2 cap
+        var fireInj = new[]
+        {
+            SparseFluidInjectorGpu.Create(
+                SparseFluidInjectorMode.Sphere,
+                new Vector3(2f, 6f, 2f),
+                new Vector3(2f, 6f, 2f),
+                radius: 1.5f,
+                velDir: Vector3.UnitY,
+                speed: 4f,
+                soot: 1.5f,
+                dust: 0f,
+                temp: 4.0f,
+                fuel: 2.0f,
+                dustTint: Vector3.One,
+                minLod: 0,
+                maxLod: 0,
+                priority: 220),
+        };
+
+        using var capCountRb = CreateReadback(device.Device, 4);
+        using var pausedCountRb = CreateReadback(device.Device, 4);
+        using var capVplsRb = CreateReadback(device.Device, (ulong)Unsafe.SizeOf<RestirLightGpu>() * 2);
+
+        var lastSolvedSlot = 0;
+        for (var f = 0; f < 4; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            var hasAct = fluidPass.TryConsumeActivity(slot.Index, actScratch, out var actCnt);
+            var activeAct = hasAct ? actScratch.AsSpan(0, actCnt) : ReadOnlySpan<SparseFluidActivityGpu>.Empty;
+            mgr.StepLifecycle(camPos, pixelAngle, dt, fireInj, activeAct);
+
+            var p = SparseFluidParamsGpu.Default(dt, (f + 1) * dt, maxVpls: 2u);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in p, fireInj);
+            lastSolvedSlot = slot.Index;
+
+            if (f == 3)
+            {
+                fluidPass.VplCountBuffer.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyBufferRegion(capCountRb, 0, fluidPass.VplCountBuffer.Resource, 0, 4);
+                fluidPass.VplCountBuffer.Transition(cmd, ResourceStates.Common);
+
+                fluidPass.VplBuffer.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyBufferRegion(capVplsRb, 0, fluidPass.VplBuffer.Resource, 0, (ulong)Unsafe.SizeOf<RestirLightGpu>() * 2);
+                fluidPass.VplBuffer.Transition(cmd, ResourceStates.Common);
+            }
+
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // (a) simDt == 0f paused frame preserves active fire VPLs
+        {
+            var slot = frameRing.BeginFrame();
+            mgr.StepLifecycle(camPos, pixelAngle, simDt: 0f, fireInj, ReadOnlySpan<SparseFluidActivityGpu>.Empty);
+            var p = SparseFluidParamsGpu.Default(simDt: 0f, elapsedSec: 4f * dt, maxVpls: 2u);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in p, fireInj);
+            fluidPass.VplCountBuffer.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(pausedCountRb, 0, fluidPass.VplCountBuffer.Resource, 0, 4);
+            fluidPass.VplCountBuffer.Transition(cmd, ResourceStates.Common);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+        device.WaitForIdle();
+
+        // (e) MaxVpls=2 cap + finiteness + (a) paused preservation
+        Assert.Equal(2u, ReadStruct<uint>(capCountRb));
+        Assert.Equal(2u, ReadStruct<uint>(pausedCountRb));
+        var cappedVpls = capVplsRb.Map<RestirLightGpu>(0, 2);
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var l = cappedVpls[i];
+                Assert.True(float.IsFinite(l.Position.X) && float.IsFinite(l.Position.Y) && float.IsFinite(l.Position.Z));
+                Assert.True(float.IsFinite(l.Color.X) && float.IsFinite(l.Color.Y) && float.IsFinite(l.Color.Z));
+                Assert.True(float.IsFinite(l.Intensity) && float.IsFinite(l.Range) && float.IsFinite(l.Radius));
+                Assert.True(l.Color.X > l.Color.Z);
+                Assert.True(l.Intensity > 0f && l.Range > 0f);
+            }
+        }
+        finally
+        {
+            capVplsRb.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
+        }
+
+        // Verify TryConsumeActivity with empty destination does NOT discard the valid slot
+        Assert.False(fluidPass.TryConsumeActivity(lastSolvedSlot, Span<SparseFluidActivityGpu>.Empty, out var emptyDstCnt));
+        Assert.Equal(0, emptyDstCnt);
+        Assert.True(fluidPass.TryConsumeActivity(lastSolvedSlot, actScratch, out var keptCnt) && keptCnt > 0);
+
+        // (b) manager.Reset() invalidates any remaining unconsumed pre-reset activity slots on next RecordStep
+        var otherUnconsumedSlot = (lastSolvedSlot + 1) % frameRing.FrameCount;
+        mgr.Reset();
+        {
+            var slot = frameRing.BeginFrame();
+            mgr.StepLifecycle(camPos, pixelAngle, dt, ReadOnlySpan<SparseFluidInjectorGpu>.Empty, ReadOnlySpan<SparseFluidActivityGpu>.Empty);
+            var p = SparseFluidParamsGpu.Default(dt, 5f * dt, maxVpls: 2u);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in p, ReadOnlySpan<SparseFluidInjectorGpu>.Empty);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+        device.WaitForIdle();
+        Assert.False(fluidPass.TryConsumeActivity(otherUnconsumedSlot, actScratch, out var postResetCnt));
+        Assert.Equal(0, postResetCnt);
+
+        // (c) Moving an OBB away clears vacated voxels (divSolid.g < 1 AND vel == 0)
+        // Reconfigure to Low first for compact readback, verifying (d) Reconfigure as well
+        mgr.Reconfigure(SparseFluidQualityTier.Low);
+        fluidPass.Reconfigure(SparseFluidQualityTier.Low);
+        Assert.Equal(SparseFluidQualityTier.Low, fluidPass.CurrentTier);
+        Assert.Equal(0u, fluidPass.ActiveBrickCount);
+        Assert.Equal(0, mgr.ActiveBrickCount);
+
+        var lowBudget = fluidPass.CurrentBudget;
+        var rgbaFp = GetPlacedFootprint3D(
+            Format.R16G16B16A16_Float, 8,
+            (uint)lowBudget.AtlasTexelX, (uint)lowBudget.AtlasTexelY, (uint)lowBudget.AtlasTexelZ,
+            out var rgbaBytes);
+        var rgFp = GetPlacedFootprint3D(
+            Format.R16G16_Float, 4,
+            (uint)lowBudget.AtlasTexelX, (uint)lowBudget.AtlasTexelY, (uint)lowBudget.AtlasTexelZ,
+            out var rgBytes);
+
+        using var beforeMoveVelRb = CreateReadback(device.Device, rgbaBytes);
+        using var beforeMoveDivRb = CreateReadback(device.Device, rgBytes);
+        using var afterMoveVelRb = CreateReadback(device.Device, rgbaBytes);
+        using var afterMoveDivRb = CreateReadback(device.Device, rgBytes);
+
+        var moverCenter = new Vector3(2.0f, 6.0f, 2.0f);
+        var moverHalf = new Vector3(0.6f, 0.6f, 0.6f);
+        var moverVel = new Vector3(5.0f, 0.0f, 0.0f);
+        var movingObbPresent = new[]
+        {
+            RigidDebrisObbColliderGpu.Create(moverCenter, moverHalf, Quaternion.Identity, moverVel, flags: 0u),
+        };
+        var movingObbGone = new[]
+        {
+            RigidDebrisObbColliderGpu.Create(new Vector3(500f, 6f, 500f), moverHalf, Quaternion.Identity, Vector3.Zero, flags: 0u),
+        };
+
+        // Step with moving OBB present (use simDt=0.001 so advection is minimal while solid voxelize stamps wallVel)
+        {
+            var slot = frameRing.BeginFrame();
+            mgr.StepLifecycle(camPos, pixelAngle, dt, fireInj, ReadOnlySpan<SparseFluidActivityGpu>.Empty, movingObbPresent);
+            var p = SparseFluidParamsGpu.Default(dt, 6f * dt, maxVpls: 2u);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in p, fireInj, movingObbPresent);
+            CopyTexture3DToReadback(cmd, fluidPass.VelocityAtlas, beforeMoveVelRb, rgbaFp);
+            CopyTexture3DToReadback(cmd, fluidPass.DivSolidAtlas, beforeMoveDivRb, rgFp);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Now move OBB far away and mark zone invalidated; step with empty injectors & simDt=1e-4?
+        // Wait: SolidVoxelize runs before AdvectForces, and with simDt=1e-4 + no injectors, AdvectForces writes velOut.a=0,
+        // and Project writes vel[0] = velOut. Checking immediately after RecordStep verifies vacated cells are cleared!
+        var invalidated = new[] { new FluidBounds3D(new Vector3(-10f, -10f, -10f), new Vector3(20f, 20f, 20f)) };
+        {
+            var slot = frameRing.BeginFrame();
+            var hasAct = fluidPass.TryConsumeActivity(slot.Index, actScratch, out var actCnt);
+            var activeAct = hasAct ? actScratch.AsSpan(0, actCnt) : ReadOnlySpan<SparseFluidActivityGpu>.Empty;
+            mgr.StepLifecycle(camPos, pixelAngle, 1e-4f, ReadOnlySpan<SparseFluidInjectorGpu>.Empty, activeAct, movingObbGone, invalidated);
+            var p = SparseFluidParamsGpu.Default(1e-4f, 6.0001f * dt, maxVpls: 2u);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in p, ReadOnlySpan<SparseFluidInjectorGpu>.Empty, movingObbGone);
+            CopyTexture3DToReadback(cmd, fluidPass.VelocityAtlas, afterMoveVelRb, rgbaFp);
+            CopyTexture3DToReadback(cmd, fluidPass.DivSolidAtlas, afterMoveDivRb, rgFp);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+        device.WaitForIdle();
+
+        var beforeVels = ReadRgba16f3D(beforeMoveVelRb, rgbaFp, lowBudget.AtlasTexelX, lowBudget.AtlasTexelY, lowBudget.AtlasTexelZ);
+        var beforeDivs = ReadRg16f3D(beforeMoveDivRb, rgFp, lowBudget.AtlasTexelX, lowBudget.AtlasTexelY, lowBudget.AtlasTexelZ);
+        var afterVels = ReadRgba16f3D(afterMoveVelRb, rgbaFp, lowBudget.AtlasTexelX, lowBudget.AtlasTexelY, lowBudget.AtlasTexelZ);
+        var afterDivs = ReadRg16f3D(afterMoveDivRb, rgFp, lowBudget.AtlasTexelX, lowBudget.AtlasTexelY, lowBudget.AtlasTexelZ);
+
+        var checkedVacated = 0;
+        foreach (var s in mgr.ActiveBrickIds)
+        {
+            var meta = mgr.BrickMetas[(int)s];
+            var dx = meta.VoxelSize;
+            var origin = new Vector3(meta.WorldOriginX, meta.WorldOriginY, meta.WorldOriginZ);
+            for (var lz = 0; lz < 16; lz++)
+            {
+                for (var ly = 0; ly < 16; ly++)
+                {
+                    for (var lx = 0; lx < 16; lx++)
+                    {
+                        var worldP = origin + new Vector3(lx + 0.5f, ly + 0.5f, lz + 0.5f) * dx;
+                        if (MathF.Abs(worldP.X - moverCenter.X) <= 0.4f &&
+                            MathF.Abs(worldP.Y - moverCenter.Y) <= 0.4f &&
+                            MathF.Abs(worldP.Z - moverCenter.Z) <= 0.4f)
+                        {
+                            var tx = (int)meta.AtlasX + 1 + lx;
+                            var ty = (int)meta.AtlasY + 1 + ly;
+                            var tz = (int)meta.AtlasZ + 1 + lz;
+                            var idx = (tz * lowBudget.AtlasTexelY + ty) * lowBudget.AtlasTexelX + tx;
+
+                            Assert.True(beforeDivs[idx].Y >= 63.5f, "Expected OBB interior solid before moving away.");
+                            Assert.True(beforeVels[idx].X > 1.0f, $"Expected wallVel.x > 1.0 before moving away, got {beforeVels[idx]}");
+
+                            Assert.True(afterDivs[idx].Y < 1.0f, $"Expected vacated cell divSolid.g < 1 after OBB moved away, got {afterDivs[idx].Y}");
+                            Assert.True(MathF.Abs(afterVels[idx].X) < 0.25f && MathF.Abs(afterVels[idx].W) < 0.01f,
+                                $"Expected vacated cell ghost wallVel & solidAlpha cleared, got {afterVels[idx]}");
+                            checkedVacated++;
+                        }
+                    }
+                }
+            }
+        }
+        Assert.True(checkedVacated > 0, "Expected at least one vacated OBB cell checked.");
 
         AssertNoDebugErrors(device);
     }

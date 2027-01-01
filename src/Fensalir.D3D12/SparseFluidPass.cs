@@ -361,6 +361,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
         AllocateTierAtlases(sanitized);
         Array.Clear(activityValidInSlot);
         Array.Clear(activityCountInSlot);
+        lastActiveBrickCount = 0u;
         needsGpuReset = true;
         flowCacheHasFluid = true;
     }
@@ -376,7 +377,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        if (!activityValidInSlot[frameSlotIndex] || activityCountInSlot[frameSlotIndex] <= 0)
+        if (!activityValidInSlot[frameSlotIndex] || activityCountInSlot[frameSlotIndex] <= 0 || destination.IsEmpty)
         {
             count = 0;
             return false;
@@ -394,7 +395,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
             }
             finally
             {
-                rb.Unmap(0, null);
+                rb.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
             }
         }
 
@@ -492,6 +493,8 @@ public sealed unsafe class SparseFluidPass : IDisposable
         else if (manager.ResetEpoch != lastResetEpoch)
         {
             lastResetEpoch = manager.ResetEpoch;
+            Array.Clear(activityValidInSlot);
+            Array.Clear(activityCountInSlot);
             needsGpuReset = true;
             flowCacheHasFluid = true;
         }
@@ -550,9 +553,12 @@ public sealed unsafe class SparseFluidPass : IDisposable
         bindless.Bind(commandList);
         commandList.SetComputeRootSignature(bindless.RootSignature);
 
-        // Pre-pass: ALWAYS zero VPL count (4 B) even when activeBricks == 0
-        vplCountBuffer!.Transition(commandList, ResourceStates.CopyDest);
-        commandList.CopyBufferRegion(vplCountBuffer.Resource, 0, zeroCountUpload!, 0, 4);
+        // Pre-pass: zero VPL count on active solves, empty drains, or resets; preserve on simDt==0 pause
+        if (willSolve || activeBricks <= 0 || needsGpuReset)
+        {
+            vplCountBuffer!.Transition(commandList, ResourceStates.CopyDest);
+            commandList.CopyBufferRegion(vplCountBuffer.Resource, 0, zeroCountUpload!, 0, 4);
+        }
 
         if (willSolve)
         {

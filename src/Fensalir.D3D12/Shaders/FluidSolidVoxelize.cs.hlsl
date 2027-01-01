@@ -156,6 +156,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
     int3 texel = int3(meta.AtlasOriginAndFlags.xyz) + local;
 
     RWTexture3D<float2> divSolidTex = ResourceDescriptorHeap[gRoot.DivSolidUav];
+    bool wasSolid = divSolidTex[texel].g >= 63.5f;
     divSolidTex[texel] = float2(0.0f, isSolid ? 64.0f : 0.0f);
 
     if (isSolid)
@@ -164,5 +165,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
         RWTexture3D<float4> scalarTex = ResourceDescriptorHeap[gRoot.ScalarUav];
         velTex[texel] = float4(wallVel, 1.0f);
         scalarTex[texel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    else if (wasSolid)
+    {
+        RWTexture3D<float4> velTex = ResourceDescriptorHeap[gRoot.VelUav];
+        velTex[texel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 }

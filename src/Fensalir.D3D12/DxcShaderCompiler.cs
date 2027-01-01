@@ -106,7 +106,8 @@ public sealed partial class DxcShaderCompiler
         string entryPoint,
         string profile,
         string? includeDirectory = null,
-        IReadOnlyList<string>? defines = null)
+        IReadOnlyList<string>? defines = null,
+        IReadOnlyList<string>? extraArgs = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hlslSource);
         ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
@@ -136,6 +137,17 @@ public sealed partial class DxcShaderCompiler
                 {
                     args.Add("-D");
                     args.Add(define);
+                }
+            }
+        }
+
+        if (extraArgs is not null)
+        {
+            foreach (var arg in extraArgs)
+            {
+                if (!string.IsNullOrWhiteSpace(arg))
+                {
+                    args.Add(arg);
                 }
             }
         }

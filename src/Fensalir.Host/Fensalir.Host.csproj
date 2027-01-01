@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Fensalir.Audio\Fensalir.Audio.csproj" />
     <ProjectReference Include="..\Fensalir.Contracts\Fensalir.Contracts.csproj" />
     <ProjectReference Include="..\Fensalir.D3D12\Fensalir.D3D12.csproj" />
     <PackageReference Include="AquaSynth.Faust" Version="0.1.0-alpha.4" />

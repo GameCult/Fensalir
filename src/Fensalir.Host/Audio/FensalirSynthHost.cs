@@ -1,4 +1,5 @@
 using AquaSynth.Faust;
+using Fensalir.Audio;
 using Fensalir.Contracts.Audio;
 
 namespace Fensalir.Host.Audio;
@@ -12,13 +13,15 @@ internal sealed class FensalirSynthHost : IDisposable
     private readonly Dictionary<string, FensalirAudioControlFrame> latestControlFrames = new(StringComparer.Ordinal);
     private readonly FensalirStreamingDspHost streamingDsp = new();
     private readonly IFensalirAudioStemBus audioStemBus;
-    private readonly WasapiAudioDevice audioDevice = new();
+    private readonly AudioMixer audioMixer = new();
+    private readonly WasapiAudioOutput audioOutput;
     private readonly AquaSynthPatchCompiler patchCompiler = new(new AquaSynthNativeOptions(DspSourceDirectory: Path.Combine(AppContext.BaseDirectory, "Synth")));
     private float timeSeconds;
 
     public FensalirSynthHost(IFensalirAudioStemBus? audioStemBus = null)
     {
         this.audioStemBus = audioStemBus ?? new FensalirAudioStemBus();
+        audioOutput = new WasapiAudioOutput(audioMixer);
     }
 
     public void Update(FensalirSynthDocument synth, FensalirAudioDocument audio, float deltaSeconds)
@@ -32,7 +35,10 @@ internal sealed class FensalirSynthHost : IDisposable
                     $"Aquarium audio drain: frames={chunk.MonoSamples.Length} sampleRate={chunk.SampleRate} leftGain={chunk.LeftGain:0.###} rightGain={chunk.RightGain:0.###}");
             }
 
-            audioDevice.Play(chunk.MonoSamples, chunk.SampleRate, chunk.LeftGain, chunk.RightGain);
+            audioMixer.PlayOneShotStereoGain(
+                AudioClip.FromMono(chunk.MonoSamples, chunk.SampleRate),
+                chunk.LeftGain,
+                chunk.RightGain);
         }
 
         foreach (var program in audio.DrainStreamingDspPrograms())
@@ -148,7 +154,7 @@ internal sealed class FensalirSynthHost : IDisposable
             mono[index] = Math.Clamp(((leftSamples?[index] ?? 0.0f) + (rightSamples?[index] ?? 0.0f)) * 0.5f, -1.0f, 1.0f);
         }
 
-        audioDevice.Play(mono, block.SampleRate);
+        audioMixer.PlayOneShotStereoGain(AudioClip.FromMono(mono, block.SampleRate), 1.0f, 1.0f);
     }
 
     private PatchRuntime GetRuntime(FensalirSynthPatch patch)
@@ -270,17 +276,17 @@ internal sealed class FensalirSynthHost : IDisposable
             var soundKey = gain.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
             if (!runtime.SoundCache.TryGetValue(soundKey, out sound))
             {
-                sound = new CachedSound(runtime.Compiled.Render(gain));
+                sound = new CachedSound(AudioClip.FromMono(runtime.Compiled.Render(gain), sampleRate));
                 runtime.SoundCache[soundKey] = sound;
             }
         }
 
-        if (sound.Samples.Length == 0)
+        if (sound.Clip.FrameCount == 0)
         {
             return;
         }
 
-        audioDevice.Play(sound.Samples, sampleRate);
+        audioMixer.PlayOneShotStereoGain(sound.Clip, 1.0f, 1.0f);
     }
 
     private void PublishStatus(PatchRuntime runtime, FensalirSynthPatch patch)
@@ -342,7 +348,7 @@ internal sealed class FensalirSynthHost : IDisposable
         }
 
         streamingDsp.Dispose();
-        audioDevice.Dispose();
+        audioOutput.Dispose();
         patchCompiler.Dispose();
     }
 
@@ -367,5 +373,5 @@ internal sealed class FensalirSynthHost : IDisposable
         }
     }
 
-    private sealed record CachedSound(float[] Samples);
+    private sealed record CachedSound(AudioClip Clip);
 }

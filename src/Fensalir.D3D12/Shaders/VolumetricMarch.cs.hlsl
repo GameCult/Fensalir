@@ -596,14 +596,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float4 fluidSample = float4(0.0f, 0.0f, 0.0f, 1.0f);
     float dFluidHit = 1e30f;
     bool hasFluidSample = false;
-    if (params.FluidScatterSrv != INVALID_VOL_SRV && params.FluidSpanSrv != INVALID_VOL_SRV)
+    // Half-res mode composites fluid inside VolumetricResolve in exact depth order relative to 1:1 bricks.
+    if (params.MarchScale <= 1u && params.FluidScatterSrv != INVALID_VOL_SRV && params.FluidSpanSrv != INVALID_VOL_SRV)
     {
         Texture2D<float4> fluidScatterTex = ResourceDescriptorHeap[params.FluidScatterSrv];
         Texture2D<float> fluidSpanTex = ResourceDescriptorHeap[params.FluidSpanSrv];
-        fluidSample = fluidScatterTex.Load(int3(dtid.xy, 0));
+        fluidSample = SanitizeVolumetricRgba(fluidScatterTex.Load(int3(dtid.xy, 0)));
         dFluidHit = fluidSpanTex.Load(int3(dtid.xy, 0));
         float dNearEndCheck = min(viewZ, params.ZFar) * invCos;
-        hasFluidSample = (dFluidHit < dNearEndCheck) && (fluidSample.a < 0.9999f || any(fluidSample.rgb > 1e-6f));
+        hasFluidSample = isfinite(dFluidHit) && (dFluidHit < dNearEndCheck) && (fluidSample.a < 0.9999f || any(fluidSample.rgb > 1e-6f));
     }
 
     if (hasFog || hasBricks || hasFluidSample)
@@ -699,7 +700,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    float nearT = (T_near.x + T_near.y + T_near.z) * (1.0f / 3.0f);
+    L_near = SanitizeFp16Rgb(L_near);
+    T_near = select(isfinite(T_near), saturate(T_near), float3(1.0f, 1.0f, 1.0f));
+    float nearT = saturate((T_near.x + T_near.y + T_near.z) * (1.0f / 3.0f));
 
     if (!isSky && viewZ <= params.ZFar)
     {
@@ -800,8 +803,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         // Exact anti-double-counting composite over SkyPass:
         // Clear sky (fog=0, clouds=0, emitters=0) -> L_eff = 0, T_eff = 1.
-        float3 L_eff = L_near + (L_cloud * T_atmo_to_cloud + L_atmo_to_cloud * (1.0f - cloudT)) * nearT;
-        float T_eff = nearT * cloudT;
+        float3 L_eff = SanitizeFp16Rgb(L_near + (L_cloud * T_atmo_to_cloud + L_atmo_to_cloud * (1.0f - cloudT)) * nearT);
+        float T_eff = isfinite(nearT * cloudT) ? saturate(nearT * cloudT) : 1.0f;
         outMarch[dtid.xy] = float4(L_eff, T_eff);
     }
     else
@@ -822,8 +825,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             IntegrateStep(fm, marchDist, L_far, T_far);
         }
         float farT = (T_far.x + T_far.y + T_far.z) * (1.0f / 3.0f);
-        float3 L_eff = L_near + L_far * nearT;
-        float T_eff = nearT * farT;
+        float3 L_eff = SanitizeFp16Rgb(L_near + L_far * nearT);
+        float T_eff = isfinite(nearT * farT) ? saturate(nearT * farT) : 1.0f;
         outMarch[dtid.xy] = float4(L_eff, T_eff);
     }
 }

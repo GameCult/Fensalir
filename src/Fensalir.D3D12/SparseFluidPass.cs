@@ -117,6 +117,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
     private readonly ID3D12Resource?[] activityReadbackBuffers;
     private readonly bool[] activityValidInSlot;
     private readonly int[] activityCountInSlot;
+    private readonly uint[][] activitySlotGens;
 
     private bool needsGpuReset = true;
     private bool hasObservedResetEpoch;
@@ -165,6 +166,11 @@ public sealed unsafe class SparseFluidPass : IDisposable
         activityReadbackBuffers = new ID3D12Resource?[frameCount];
         activityValidInSlot = new bool[frameCount];
         activityCountInSlot = new int[frameCount];
+        activitySlotGens = new uint[frameCount][];
+        for (var i = 0; i < frameCount; i++)
+        {
+            activitySlotGens[i] = new uint[SparseFluidConstants.MaxBrickCap];
+        }
 
         Array.Fill(paramsSrvs, BindlessSrv.Invalid);
         Array.Fill(brickMetaSrvs, BindlessSrv.Invalid);
@@ -348,6 +354,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
 
     public D3D12TrackedResource GetActivityBuffer(int frameSlotIndex) => activityBuffers[frameSlotIndex]!;
     public ID3D12Resource GetActivityReadbackBuffer(int frameSlotIndex) => activityReadbackBuffers[frameSlotIndex]!;
+    public ReadOnlySpan<uint> GetActivitySlotGenerations(int frameSlotIndex) => activitySlotGens[frameSlotIndex].AsSpan(0, activityCountInSlot[frameSlotIndex]);
 
     /// <summary>
     /// Reallocates tier-sized 3D simulation atlases and schedules a clean GPU grid reset.
@@ -371,7 +378,20 @@ public sealed unsafe class SparseFluidPass : IDisposable
     /// <paramref name="destination"/> at most once per completed GPU submission.
     /// Must be called after <c>FrameRing.BeginFrame()</c> confirms <paramref name="frameSlotIndex"/> is idle.
     /// </summary>
-    public bool TryConsumeActivity(int frameSlotIndex, Span<SparseFluidActivityGpu> destination, out int count)
+    public bool TryConsumeActivity(int frameSlotIndex, Span<SparseFluidActivityGpu> destination, out int count) =>
+        TryConsumeActivity(frameSlotIndex, destination, Span<uint>.Empty, out count);
+
+    /// <summary>
+    /// Copies the fence-completed GPU activity readback and snapshotted slot generations for
+    /// <paramref name="frameSlotIndex"/> into <paramref name="destination"/> and <paramref name="slotGenerationsOut"/>
+    /// at most once per completed GPU submission.
+    /// Must be called after <c>FrameRing.BeginFrame()</c> confirms <paramref name="frameSlotIndex"/> is idle.
+    /// </summary>
+    public bool TryConsumeActivity(
+        int frameSlotIndex,
+        Span<SparseFluidActivityGpu> destination,
+        Span<uint> slotGenerationsOut,
+        out int count)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -396,6 +416,12 @@ public sealed unsafe class SparseFluidPass : IDisposable
             finally
             {
                 rb.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
+            }
+
+            if (!slotGenerationsOut.IsEmpty)
+            {
+                var genCount = Math.Min(count, slotGenerationsOut.Length);
+                activitySlotGens[frameSlotIndex].AsSpan(0, genCount).CopyTo(slotGenerationsOut);
             }
         }
 
@@ -867,6 +893,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
             (ulong)budget.BrickCap * SparseFluidActivityGpu.StrideBytes);
         activityValidInSlot[frameSlotIndex] = true;
         activityCountInSlot[frameSlotIndex] = budget.BrickCap;
+        manager.SnapshotSlotGenerations(activitySlotGens[frameSlotIndex]);
 
         RestoreAllToCommon(commandList, frameSlotIndex);
     }

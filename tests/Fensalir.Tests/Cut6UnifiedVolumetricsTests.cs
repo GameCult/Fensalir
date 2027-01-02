@@ -107,14 +107,15 @@ public sealed class Cut6UnifiedVolumetricsTests
 
             CopyTex2D(cmd, pbrPass.HdrColor, hdrEmitters, hdrFootprint);
 
-            volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.CopySource);
-            cmd.CopyBufferRegion(counterReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
-            volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.Common);
+            var allocCounter = volumetricPass.GetBrickAllocCounter(slot.Index);
+            allocCounter.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyBufferRegion(counterReadback, 0, allocCounter.Resource, 0, 4);
+            allocCounter.Transition(cmd, ResourceStates.Common);
 
             var readbacks = new[] { indReadback0, indReadback1, indReadback2 };
             for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
             {
-                var grid = volumetricPass.GetIndirectionGrid(c);
+                var grid = volumetricPass.GetIndirectionGrid(slot.Index, c);
                 grid.Transition(cmd, ResourceStates.CopySource);
                 cmd.CopyTextureRegion(
                     new TextureCopyLocation(readbacks[c], indFootprint),
@@ -502,7 +503,7 @@ public sealed class Cut6UnifiedVolumetricsTests
                 tileLightIndicesSrv: lightClusterPass.TileIndicesSrv,
                 tileCountX: lightClusterPass.TileCountX,
                 lightCount: (uint)lights.Length);
-            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.45f, sunColor);
+            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.45f, sunColor, frameSlotIndex: slot.Index);
             CopyTex2D(cmd, pbrPass.HdrColor, hdrOffReadback, hdrFootprint);
             gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
             contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
@@ -572,7 +573,7 @@ public sealed class Cut6UnifiedVolumetricsTests
                 viewProjJittered: viewProjJittered,
                 jitterNdc: jitterNdc,
                 prevJitterNdc: prevJitterNdc);
-            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.45f, sunColor);
+            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 18f, 1.45f, sunColor, frameSlotIndex: slot.Index);
             volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             if (frameIndex == 7)
@@ -713,7 +714,7 @@ public sealed class Cut6UnifiedVolumetricsTests
             cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
             cmd.ClearRenderTargetView(pbrPass.VelocityRtv, new Color4(0f, 0f, 0f, 0f));
 
-            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 20f, 1.45f, sunColor);
+            skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 20f, 1.45f, sunColor, frameSlotIndex: slot.Index);
             volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
             if (frameIndex == 7)

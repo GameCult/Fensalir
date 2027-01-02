@@ -514,7 +514,7 @@ public sealed class Cut5TaaAndIndirectTests
                 pbrPass.RecordIndirect(cmd, slot.Index, indirectPass, 8, new Color4(0f, 0f, 0f, 1f), usedDepthPrepass: true, clearTargets: true);
                 atmospherePass.SetSunDirection(sunDir);
                 atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
-                skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity: 16f, skyExposure: 1.4f, sunColor: new Vector3(1f, 0.95f, 0.88f));
+                skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity: 16f, skyExposure: 1.4f, sunColor: new Vector3(1f, 0.95f, 0.88f), frameSlotIndex: slot.Index);
 
                 taaPass.Record(
                     cmd, camSrv, pbrPass.HdrColor, pbrPass.HdrColorSrv,
@@ -898,7 +898,7 @@ public sealed class Cut5TaaAndIndirectTests
 
             atmospherePass.SetSunDirection(sunDir);
             atmospherePass.RecordComputeIfDirty(cmdMain, slot.Index);
-            skyPass.Record(cmdMain, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity: 18.0f, skyExposure: 1.55f, sunColor: sunColor);
+            skyPass.Record(cmdMain, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity: 18.0f, skyExposure: 1.55f, sunColor: sunColor, frameSlotIndex: slot.Index);
 
             // Cut 5: Halton-jittered TAA + RCAS sharpening
             taaPass.Record(

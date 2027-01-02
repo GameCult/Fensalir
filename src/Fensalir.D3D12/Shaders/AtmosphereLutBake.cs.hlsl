@@ -57,6 +57,7 @@ void BakeTransmittance(uint3 dtid : SV_DispatchThreadID)
     }
 
     float3 transmittance = exp(-opticalDepth);
+    transmittance = select(isfinite(transmittance), clamp(transmittance, 0.0f, 1.0f), float3(0.0f, 0.0f, 0.0f));
     RWTexture2D<float4> outTex = ResourceDescriptorHeap[gRoot.OutUav];
     outTex[dtid.xy] = float4(transmittance, 1.0f);
 }
@@ -189,10 +190,18 @@ void BakeSkyView(uint3 dtid : SV_DispatchThreadID)
     float observerR = p.PlanetRadiusM + max(p.ObserverAltM, 1.0f);
     float3 origin = float3(0.0f, observerR, 0.0f);
 
-    float tAtmo = RaySphereIntersectNearest(origin, dir, p.AtmosphereRadiusM);
+    float2 atmoHits = RaySphereIntersectDistances(origin, dir, p.AtmosphereRadiusM);
+    if (atmoHits.y <= 0.0f)
+    {
+        RWTexture2D<float4> outTex = ResourceDescriptorHeap[gRoot.OutUav];
+        outTex[dtid.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
     float2 planetHits = RaySphereIntersectDistances(origin, dir, p.PlanetRadiusM);
     bool hitGround = planetHits.x >= 0.0f;
-    float maxDist = hitGround ? planetHits.x : max(tAtmo, 0.0f);
+    float tStart = max(atmoHits.x, 0.0f);
+    float tEnd = max(hitGround ? planetHits.x : atmoHits.y, tStart);
 
     float cosTheta = dot(dir, sunDir);
     float phaseR = RayleighPhase(cosTheta);
@@ -205,11 +214,11 @@ void BakeSkyView(uint3 dtid : SV_DispatchThreadID)
     [loop]
     for (int i = 0; i < kSteps; i++)
     {
-        // Quadratic distribution packs more samples near the observer for crisp horizon scattering.
+        // Quadratic distribution packs more samples near entry/observer for crisp horizon scattering.
         float t0 = (float)i / (float)kSteps;
         float t1 = (float)(i + 1) / (float)kSteps;
-        float s0 = (t0 * t0) * maxDist;
-        float s1 = (t1 * t1) * maxDist;
+        float s0 = lerp(tStart, tEnd, t0 * t0);
+        float s1 = lerp(tStart, tEnd, t1 * t1);
         float dt = s1 - s0;
         float sMid = 0.5f * (s0 + s1);
 

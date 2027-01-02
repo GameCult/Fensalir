@@ -1023,15 +1023,17 @@ public sealed unsafe class PortalAperturePass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        var atmoParams = atmospherePass.Params;
+        var atmoParams = atmospherePass.GetParams(frameSlotIndex);
+        var skyViewTex = atmospherePass.GetSkyViewTex(frameSlotIndex);
+        var transmittanceTex = atmospherePass.GetTransmittanceTex(frameSlotIndex);
         var skyParams = new SkyFrameParamsGpu
         {
             SunDir = Vector3.Normalize(directionToSun),
             SunIntensity = sunIntensity,
             SunColor = sunColor ?? new Vector3(1.0f, 0.98f, 0.94f),
             SkyExposure = skyExposure,
-            SkyViewSrv = atmospherePass.SkyViewSrv.Index,
-            TransmittanceSrv = atmospherePass.TransmittanceSrv.Index,
+            SkyViewSrv = atmospherePass.GetSkyViewSrv(frameSlotIndex).Index,
+            TransmittanceSrv = atmospherePass.GetTransmittanceSrv(frameSlotIndex).Index,
             ClampSamplerIdx = atmospherePass.ClampSamplerIdx,
             SkyViewSamplerIdx = atmospherePass.SkyViewSamplerIdx,
             PlanetRadiusM = atmoParams.PlanetRadiusM,
@@ -1051,10 +1053,10 @@ public sealed unsafe class PortalAperturePass : IDisposable
             sBuf.Unmap(0, null);
         }
 
-        atmospherePass.SkyViewTex.Transition(
+        skyViewTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
-        atmospherePass.TransmittanceTex.Transition(
+        transmittanceTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
         verseIdTex!.Transition(
@@ -1088,8 +1090,8 @@ public sealed unsafe class PortalAperturePass : IDisposable
         commandList.SetGraphicsRoot32BitConstants(0, 19, &rc, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
 
-        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.Common);
-        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.Common);
+        skyViewTex.Transition(commandList, ResourceStates.Common);
+        transmittanceTex.Transition(commandList, ResourceStates.Common);
     }
 
     public void Dispose()

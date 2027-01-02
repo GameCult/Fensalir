@@ -48,7 +48,7 @@ public sealed class CutA2bZoneLightmapTests
 
     [Fact]
     [Trait("Category", "Cpu")]
-    public void ZoneLightmapParams_FromAetheria_MapsWorldCornersAndCenterToFlippedUv()
+    public void ZoneLightmapParams_FromAetheria_MapsWorldCornersAndCenterToAlignedUv()
     {
         var center = new Vector2(12.5f, -34.0f);
         const float gridWorldSize = 64.0f;
@@ -70,10 +70,92 @@ public sealed class CutA2bZoneLightmapTests
 
         Assert.InRange(MathF.Abs(uvCenter.X - 0.5f), 0f, 1e-5f);
         Assert.InRange(MathF.Abs(uvCenter.Y - 0.5f), 0f, 1e-5f);
-        Assert.InRange(MathF.Abs(uvNegHalf.X - 1.0f), 0f, 1e-5f);
-        Assert.InRange(MathF.Abs(uvNegHalf.Y - 1.0f), 0f, 1e-5f);
-        Assert.InRange(MathF.Abs(uvPosHalf.X - 0.0f), 0f, 1e-5f);
-        Assert.InRange(MathF.Abs(uvPosHalf.Y - 0.0f), 0f, 1e-5f);
+        Assert.InRange(MathF.Abs(uvNegHalf.X - 0.0f), 0f, 1e-5f);
+        Assert.InRange(MathF.Abs(uvNegHalf.Y - 0.0f), 0f, 1e-5f);
+        Assert.InRange(MathF.Abs(uvPosHalf.X - 1.0f), 0f, 1e-5f);
+        Assert.InRange(MathF.Abs(uvPosHalf.Y - 1.0f), 0f, 1e-5f);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void ZoneLightmap_FromAetheria_SamplesMatchingWorldQuadrants_ZeroGbvErrors()
+    {
+        var quadPath = WriteHorizontalQuadGltf(facingUp: true, metallic: 0.0f, roughness: 0.5f);
+
+        try
+        {
+            using var device = FensalirDevice.CreateHeadless(Width, Height, enableDebugLayer: true, enableGpuBasedValidation: true);
+            using var bindless = new BindlessHeap(device.Device);
+            using var frameRing = new FrameRing(device.Device);
+            using var shadowPass = new ShadowPass(device, bindless, shadowMapSize: 256, frameCount: frameRing.FrameCount);
+            using var pbrPass = new PbrMeshPass(device, bindless, Width, Height, frameCount: frameRing.FrameCount);
+            using var mesh = GltfMeshLoader.LoadFromFile(device, bindless, quadPath);
+
+            var (quadTex, quadSrv) = CreateFourQuadrantZoneLightmapTexture(device, bindless);
+            try
+            {
+                var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, Width, Height, out var hdrBytes);
+                using var rbNegNeg = CreateReadback(device.Device, hdrBytes);
+                using var rbPosNeg = CreateReadback(device.Device, hdrBytes);
+                using var rbNegPos = CreateReadback(device.Device, hdrBytes);
+                using var rbPosPos = CreateReadback(device.Device, hdrBytes);
+
+                var center = new Vector2(12.0f, -8.0f);
+                const float gridWorldSize = 160.0f;
+                const float qOffset = 40.0f; // +-0.25 * gridWorldSize -> uv (0.25 / 0.75)
+                var zoneParams = ZoneLightmapParams.FromAetheria(
+                    quadSrv,
+                    center,
+                    gridWorldSize,
+                    lodLow: 1.0f,
+                    lodHigh: 2.0f,
+                    skyBoost: 1.0f,
+                    intensity: 1.0f);
+
+                void RenderQuadrant(float dx, float dz, ID3D12Resource rb)
+                {
+                    var target = new Vector3(center.X + dx, 0f, center.Y + dz);
+                    var camPos = new Vector3(target.X, 6f, target.Z + 0.01f);
+                    var world = Matrix4x4.CreateTranslation(target);
+                    RenderFrame(device, frameRing, shadowPass, pbrPass, mesh, camPos, rb, hdrFp, zoneParams, target, world);
+                }
+
+                RenderQuadrant(-qOffset, -qOffset, rbNegNeg); // uv = (0.25, 0.25) -> Red
+                RenderQuadrant(+qOffset, -qOffset, rbPosNeg); // uv = (0.75, 0.25) -> Green
+                RenderQuadrant(-qOffset, +qOffset, rbNegPos); // uv = (0.25, 0.75) -> Blue
+                RenderQuadrant(+qOffset, +qOffset, rbPosPos); // uv = (0.75, 0.75) -> Yellow (R+G)
+
+                var cNegNeg = SampleAverageRgb(rbNegNeg, hdrFp, 48, 80, 48, 80);
+                var cPosNeg = SampleAverageRgb(rbPosNeg, hdrFp, 48, 80, 48, 80);
+                var cNegPos = SampleAverageRgb(rbNegPos, hdrFp, 48, 80, 48, 80);
+                var cPosPos = SampleAverageRgb(rbPosPos, hdrFp, 48, 80, 48, 80);
+
+                Assert.True(
+                    cNegNeg.X > 0.1f && cNegNeg.X > cNegNeg.Y * 3f && cNegNeg.X > cNegNeg.Z * 3f,
+                    $"Expected (-x,-z) -> uv(0.25,0.25) Red, got ({cNegNeg.X:F4},{cNegNeg.Y:F4},{cNegNeg.Z:F4})");
+                Assert.True(
+                    cPosNeg.Y > 0.1f && cPosNeg.Y > cPosNeg.X * 3f && cPosNeg.Y > cPosNeg.Z * 3f,
+                    $"Expected (+x,-z) -> uv(0.75,0.25) Green, got ({cPosNeg.X:F4},{cPosNeg.Y:F4},{cPosNeg.Z:F4})");
+                Assert.True(
+                    cNegPos.Z > 0.1f && cNegPos.Z > cNegPos.X * 3f && cNegPos.Z > cNegPos.Y * 3f,
+                    $"Expected (-x,+z) -> uv(0.25,0.75) Blue, got ({cNegPos.X:F4},{cNegPos.Y:F4},{cNegPos.Z:F4})");
+                Assert.True(
+                    cPosPos.X > 0.1f && cPosPos.Y > 0.1f && cPosPos.X > cPosPos.Z * 3f && cPosPos.Y > cPosPos.Z * 3f,
+                    $"Expected (+x,+z) -> uv(0.75,0.75) Yellow (R+G), got ({cPosPos.X:F4},{cPosPos.Y:F4},{cPosPos.Z:F4})");
+
+                var errors = device.DrainValidationErrors();
+                Assert.True(errors.Count == 0, $"Expected 0 D3D12/GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+            }
+            finally
+            {
+                if (quadSrv.IsValid) bindless.Free(quadSrv);
+                quadTex.Dispose();
+            }
+        }
+        finally
+        {
+            TryDelete(quadPath);
+        }
     }
 
     [Fact]
@@ -233,9 +315,11 @@ public sealed class CutA2bZoneLightmapTests
         Vector3 camPos,
         ID3D12Resource readback,
         PlacedSubresourceFootPrint hdrFp,
-        ZoneLightmapParams? zoneLightmap)
+        ZoneLightmapParams? zoneLightmap,
+        Vector3? targetPos = null,
+        Matrix4x4? world = null)
     {
-        var target = Vector3.Zero;
+        var target = targetPos ?? Vector3.Zero;
         var view = Matrix4x4.CreateLookAt(camPos, target, Vector3.UnitZ);
         var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(
             MathF.PI * 0.45f,
@@ -243,7 +327,7 @@ public sealed class CutA2bZoneLightmapTests
             0.1f,
             100.0f);
         var viewProj = view * proj;
-        var drawItems = new[] { new PbrMeshPass.DrawItem(mesh, Matrix4x4.Identity) };
+        var drawItems = new[] { new PbrMeshPass.DrawItem(mesh, world ?? Matrix4x4.Identity) };
 
         var slot = frameRing.BeginFrame();
         using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
@@ -360,6 +444,120 @@ public sealed class CutA2bZoneLightmapTests
                     var rowStart = dstBase + y * pitch;
                     for (var x = 0; x < dim; x++)
                     {
+                        var px = rowStart + x * 4;
+                        mapped[px + 0] = r;
+                        mapped[px + 1] = g;
+                        mapped[px + 2] = b;
+                        mapped[px + 3] = 255;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            uploadBuf.Unmap(0, null);
+        }
+
+        using var alloc = fensalirDevice.Device.CreateCommandAllocator(CommandListType.Direct);
+        using var cmd = fensalirDevice.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, alloc);
+
+        for (uint mip = 0; mip < mipCount; mip++)
+        {
+            cmd.CopyTextureRegion(
+                new TextureCopyLocation(tex, mip),
+                0, 0, 0,
+                new TextureCopyLocation(uploadBuf, footprints[mip]),
+                null);
+        }
+
+        cmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
+            tex,
+            ResourceStates.CopyDest,
+            ResourceStates.PixelShaderResource));
+        cmd.Close();
+        fensalirDevice.DirectQueue.ExecuteCommandList(cmd);
+        fensalirDevice.WaitForIdle();
+
+        var srv = bindless.AllocateSrv(tex, new ShaderResourceViewDescription
+        {
+            Format = Format.R8G8B8A8_UNorm,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = mipCount },
+        });
+
+        return (tex, srv);
+    }
+
+    private static (ID3D12Resource Texture, BindlessSrv Srv) CreateFourQuadrantZoneLightmapTexture(
+        FensalirDevice fensalirDevice,
+        BindlessHeap bindless)
+    {
+        const uint size = 128;
+        const ushort mipCount = 4;
+
+        var texDesc = ResourceDescription.Texture2D(
+            Format.R8G8B8A8_UNorm,
+            size,
+            size,
+            arraySize: 1,
+            mipLevels: mipCount);
+
+        var tex = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Default,
+            texDesc,
+            ResourceStates.CopyDest);
+        tex.Name = "CutA2b.ZoneQuadrantTex";
+
+        var footprints = new PlacedSubresourceFootPrint[mipCount];
+        var mipSizes = new int[mipCount];
+        ulong uploadCursor = 0;
+
+        for (var mip = 0; mip < mipCount; mip++)
+        {
+            var dim = Math.Max(1, (int)(size >> mip));
+            mipSizes[mip] = dim;
+            var rowBytes = (ulong)dim * 4UL;
+            var alignedPitch = (rowBytes + 255UL) & ~255UL;
+            uploadCursor = (uploadCursor + 511UL) & ~511UL;
+
+            footprints[mip] = new PlacedSubresourceFootPrint
+            {
+                Offset = uploadCursor,
+                Footprint = new SubresourceFootPrint(Format.R8G8B8A8_UNorm, (uint)dim, (uint)dim, 1, (uint)alignedPitch),
+            };
+            uploadCursor += alignedPitch * (ulong)dim;
+        }
+
+        using var uploadBuf = fensalirDevice.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(uploadCursor),
+            ResourceStates.GenericRead);
+
+        var mapped = uploadBuf.Map<byte>(0, (int)uploadCursor);
+        try
+        {
+            for (var mip = 0; mip < mipCount; mip++)
+            {
+                var dim = mipSizes[mip];
+                var half = dim / 2;
+                var fp = footprints[mip];
+                var pitch = (int)fp.Footprint.RowPitch;
+                var dstBase = (int)fp.Offset;
+
+                for (var y = 0; y < dim; y++)
+                {
+                    var rowStart = dstBase + y * pitch;
+                    var hiV = y >= half;
+                    for (var x = 0; x < dim; x++)
+                    {
+                        var hiU = x >= half;
+                        byte r = 0, g = 0, b = 0;
+                        if (!hiU && !hiV) r = 255;                // (u<0.5, v<0.5) Red
+                        else if (hiU && !hiV) g = 255;            // (u>=0.5, v<0.5) Green
+                        else if (!hiU && hiV) b = 255;            // (u<0.5, v>=0.5) Blue
+                        else { r = 255; g = 255; }                // (u>=0.5, v>=0.5) Yellow
+
                         var px = rowStart + x * 4;
                         mapped[px + 0] = r;
                         mapped[px + 1] = g;

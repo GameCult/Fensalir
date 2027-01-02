@@ -5,6 +5,10 @@
 #ifndef FENSALIR_VOLUMETRIC_COMMON_HLSL
 #define FENSALIR_VOLUMETRIC_COMMON_HLSL
 
+#ifndef VOL_ENABLE_BRICKS
+#define VOL_ENABLE_BRICKS 1
+#endif
+
 static const float ATMO_PI = 3.14159265359f;
 
 struct AtmosphereParams
@@ -1290,7 +1294,6 @@ void SampleBrickmapMediumFromProbe(
         if (validFlame)
         {
             heightFrac = saturate(cSample.r);
-            float flameBoost = max(cSample.g * 12.0f, 0.5f);
 
             // Pure warped-SDF geometry ONLY: Tri3D was used strictly as the 3D vector domain warp on evalPos.
             // Zero raw Tri3D/noise scalar values ever enter density, distance, color, or heat.
@@ -1681,6 +1684,7 @@ MediumSample EvaluateUnifiedMedium(
     float3 sunDir = normalize(params.SunDir);
     float cosTheta = dot(viewDir, sunDir);
 
+#if VOL_ENABLE_BRICKS
     if (includeBrickmap)
     {
         float3 bS, bT, bE;
@@ -1701,6 +1705,7 @@ MediumSample EvaluateUnifiedMedium(
             }
         }
     }
+#endif
 
     if (includeHeightFog)
     {

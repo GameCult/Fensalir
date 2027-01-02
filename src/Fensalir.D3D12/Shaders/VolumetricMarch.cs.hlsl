@@ -87,6 +87,7 @@ float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clam
     return (ndc.z <= mapDepth + max(sd.DepthBias, 0.002f)) ? 1.0f : 0.0f;
 }
 
+#if VOL_ENABLE_BRICKS
 MediumSample EvaluateBrickOnlyStep(
     float3 worldPos,
     float4 dProbe,
@@ -165,6 +166,7 @@ MediumSample EvaluateBrickOnlyStep(
     }
     return m;
 }
+#endif
 
 void AccumulateNearStep(
     float3 worldPos,
@@ -187,6 +189,7 @@ void AccumulateNearStep(
     m.InScatter = 0.0f;
     m.Emission = 0.0f;
 
+#if VOL_ENABLE_BRICKS
     if (includeBrickmap && !includeFog)
     {
         // Fast brickmap-only path: pure emissive flames (bS == 0) skip BOTH SamplePssmShadow and SampleBrickShadow.
@@ -212,6 +215,7 @@ void AccumulateNearStep(
         }
     }
     else
+#endif
     {
         float sunVis = (hasShadow && includeFog)
             ? SamplePssmShadow(worldPos, viewZStep, sd, params.ClampSamplerIdx)
@@ -316,6 +320,7 @@ void MarchCoarseFogSegment(
     }
 }
 
+#if VOL_ENABLE_BRICKS
 void MarchNearBrickmapSegment(
     float3 camPos,
     float3 rayDir,
@@ -494,6 +499,7 @@ void MarchNearBrickmapSegment(
         }
     }
 }
+#endif
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -580,8 +586,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     bool hasFog = params.HeightFog.Enabled != 0u &&
         (params.HeightFog.Density > 0.0f || params.HeightFog.FillDensity > 0.0f || params.HeightFog.PatchDensity > 0.0f);
+#if VOL_ENABLE_BRICKS
     // Half-res mode skips brickmap here so VolumetricResolve marches fire/bricks at 1:1 full resolution.
     bool hasBricks = (params.MarchScale <= 1u) && params.BrickEnabled != 0u && params.IndirectionSrv2 != INVALID_VOL_SRV;
+#else
+    bool hasBricks = false;
+#endif
 
     float4 fluidSample = float4(0.0f, 0.0f, 0.0f, 1.0f);
     float dFluidHit = 1e30f;
@@ -609,6 +619,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             sd = sdBuf[0];
         }
 
+#if VOL_ENABLE_BRICKS
         // Intersect ray with tight ActiveBoundsMin..Max clamped to L2 cascade AABB.
         // Pixels whose ray misses all active emitters do ZERO brickmap steps.
         float dBrickEnter = 0.0f;
@@ -630,6 +641,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         bool isNebulaEmissive = (params.HeightFog.Flags & HEIGHT_FOG_FLAG_NEBULA_EMISSIVE) != 0u;
         int fogSteps = isNebulaEmissive ? (hitBrickAabb ? 6 : 32) : (hitBrickAabb ? 3 : 8);
+#else
+        bool isNebulaEmissive = (params.HeightFog.Flags & HEIGHT_FOG_FLAG_NEBULA_EMISSIVE) != 0u;
+        int fogSteps = isNebulaEmissive ? 32 : 8;
+#endif
 
         float dSplit = hasFluidSample ? clamp(dFluidHit, dNearStart, dNearEnd) : dNearEnd;
         uint passCount = hasFluidSample ? 2u : 1u;
@@ -641,6 +656,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             if (segEnd > segStart + 1e-4f && max(T_near.x, max(T_near.y, T_near.z)) >= 0.02f)
             {
+#if VOL_ENABLE_BRICKS
                 float segBrickEnter = max(dBrickEnter, segStart);
                 float segBrickExit = min(dBrickExit, segEnd);
                 bool segHasBrick = hitBrickAabb && (segBrickExit > segBrickEnter + 1e-4f);
@@ -666,6 +682,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
                             segBrickEnter, segBrickExit, hasFog, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
                     }
                 }
+#else
+                if (hasFog)
+                {
+                    MarchCoarseFogSegment(cam.CameraPos, rayDir, cosFwd, pixelAngle, jitter,
+                        segStart, segEnd, fogSteps, isNebulaEmissive, hasShadow, sd, gRoot.LightBufferSrv, params, L_near, T_near);
+                }
+#endif
             }
 
             if (passIdx == 0u && hasFluidSample)

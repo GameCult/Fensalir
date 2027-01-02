@@ -86,6 +86,7 @@ float ReconstructViewZ(float2 ndc, float rawDepth, PbrFrameCameraGpu cam, float3
     return dot(worldPos - cam.CameraPos, camFwd);
 }
 
+#if VOL_ENABLE_BRICKS
 float SamplePssmShadow(float3 worldPos, float viewZ, ShadowDataGpu sd, uint clampSamplerIdx)
 {
     if (sd.ShadowMapSrv == INVALID_VOL_SRV)
@@ -394,6 +395,7 @@ void MarchFullResBricks(
         dCur = dNext;
     }
 }
+#endif
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -542,6 +544,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float3 L_fog = max(fogCloud.rgb, 0.0f);
         float T_fog = saturate(fogCloud.a);
 
+#if VOL_ENABLE_BRICKS
         // 1:1 full-resolution sparse brickmap fire/emitter composite (zero half-res blur, zero temporal smear).
         float3 L_brick;
         float3 T_brick;
@@ -550,6 +553,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float brickT = saturate((T_brick.x + T_brick.y + T_brick.z) * (1.0f / 3.0f));
         L_eff = max(L_brick, 0.0f) + L_fog * brickT;
         T_eff = brickT * T_fog;
+#else
+        L_eff = L_fog;
+        T_eff = T_fog;
+#endif
     }
 
     if (hasVerseEnv)

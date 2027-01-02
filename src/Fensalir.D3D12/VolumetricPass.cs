@@ -38,6 +38,7 @@ public sealed unsafe class VolumetricPass : IDisposable
     public const uint DetailNoiseDim = 32;
     public const uint WeatherMapDim = 256;
 
+    private readonly ID3D12Device device;
     private readonly BindlessHeap bindless;
     private readonly int frameCount;
     private readonly int maxEmitters;
@@ -50,9 +51,15 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly ID3D12PipelineState? allocateBricksPso;
     private readonly ID3D12PipelineState? fillAllocatedBricksPso;
     private readonly ID3D12PipelineState? fluidMarchPso;
-    private readonly ID3D12PipelineState? marchPso;
+    private readonly ID3D12PipelineState? marchNoBricksPso;
+    private readonly byte[] marchBricksBytecode;
+    private readonly Lock marchBricksPsoLock = new();
+    private ID3D12PipelineState? marchBricksPso;
     private readonly ID3D12PipelineState? temporalPso;
-    private readonly ID3D12PipelineState? resolvePso;
+    private readonly ID3D12PipelineState? resolveNoBricksPso;
+    private readonly byte[] resolveBricksBytecode;
+    private readonly Lock resolveBricksPsoLock = new();
+    private ID3D12PipelineState? resolveBricksPso;
     private readonly ID3D12CommandSignature? dispatchIndirectSig;
 
     private BindlessSampler clampSampler = BindlessSampler.Invalid;
@@ -163,6 +170,7 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         this.maxEmitters = maxEmitters;
         this.frameCount = frameCount;
+        device = fensalirDevice.Device;
 
         paramsBuffers = new ID3D12Resource?[frameCount];
         paramsSrvs = new BindlessSrv[frameCount];
@@ -177,7 +185,7 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         try
         {
-            var device = fensalirDevice.Device;
+            var device = this.device;
 
             if (sharedBlueNoise is not null)
             {
@@ -198,9 +206,15 @@ public sealed unsafe class VolumetricPass : IDisposable
             allocateBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "AllocateBricks", "Fensalir.BrickAllocatePso");
             fillAllocatedBricksPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "BrickmapInject.cs.hlsl"), "FillAllocatedBricks", "Fensalir.BrickFillPso");
             fluidMarchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricFluidMarch.cs.hlsl"), "main", "Fensalir.VolumetricFluidMarchPso");
-            marchPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricMarch.cs.hlsl"), "main", "Fensalir.VolumetricMarchPso");
+            var marchShaderPath = Path.Combine(shaderDir, "VolumetricMarch.cs.hlsl");
+            marchNoBricksPso = CreateComputePso(device, compiler, marchShaderPath, "main", "Fensalir.VolumetricMarchNoBricksPso", ["VOL_ENABLE_BRICKS=0"]);
+            marchBricksBytecode = compiler.LoadOrCompile(
+                marchShaderPath, "main", DxcShaderCompiler.DefaultComputeProfile, defines: ["VOL_ENABLE_BRICKS=1"]).ToArray();
             temporalPso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricTemporal.cs.hlsl"), "main", "Fensalir.VolumetricTemporalPso");
-            resolvePso = CreateComputePso(device, compiler, Path.Combine(shaderDir, "VolumetricResolve.cs.hlsl"), "main", "Fensalir.VolumetricResolvePso");
+            var resolveShaderPath = Path.Combine(shaderDir, "VolumetricResolve.cs.hlsl");
+            resolveNoBricksPso = CreateComputePso(device, compiler, resolveShaderPath, "main", "Fensalir.VolumetricResolveNoBricksPso", ["VOL_ENABLE_BRICKS=0"]);
+            resolveBricksBytecode = compiler.LoadOrCompile(
+                resolveShaderPath, "main", DxcShaderCompiler.DefaultComputeProfile, defines: ["VOL_ENABLE_BRICKS=1"]).ToArray();
 
             var indirectArgDesc = new IndirectArgumentDescription { Type = IndirectArgumentType.Dispatch };
             dispatchIndirectSig = device.CreateCommandSignature<ID3D12CommandSignature>(new CommandSignatureDescription(12, new[] { indirectArgDesc }), null);
@@ -750,7 +764,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         marchResultTex!.Transition(commandList, ResourceStates.UnorderedAccess);
         marchDepthTex[currHistory]!.Transition(commandList, ResourceStates.UnorderedAccess);
 
-        commandList.SetPipelineState(marchPso!);
+        var useBricksPso = MarchScale == VolumetricMarchScale.Full && emitterCount > 0;
+        commandList.SetPipelineState(useBricksPso ? GetOrCreateMarchBricksPso() : marchNoBricksPso!);
         var rcMarch = new FourUints
         {
             A = paramsSrvIdx,
@@ -841,7 +856,32 @@ public sealed unsafe class VolumetricPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        var useExternalSrc = srcHdrResource is not null && srcHdrSrv is { IsValid: true };
+        if ((srcHdrResource is null) != (srcHdrSrv is null))
+        {
+            throw new ArgumentException(
+                "srcHdrResource and srcHdrSrv must both be provided or both be null.",
+                srcHdrResource is null ? nameof(srcHdrResource) : nameof(srcHdrSrv));
+        }
+
+        if (srcHdrResource is not null)
+        {
+            if (!srcHdrSrv!.Value.IsValid)
+            {
+                throw new ArgumentException(
+                    "srcHdrSrv must be valid when srcHdrResource is provided.",
+                    nameof(srcHdrSrv));
+            }
+
+            if (ReferenceEquals(srcHdrResource, pbrPass.HdrColor) ||
+                ReferenceEquals(srcHdrResource.Resource, pbrPass.HdrColor.Resource))
+            {
+                throw new ArgumentException(
+                    "srcHdrResource must not alias pbrPass.HdrColor (pass null for in-place resolve).",
+                    nameof(srcHdrResource));
+            }
+        }
+
+        var useExternalSrc = srcHdrResource is not null;
         var resolvedSlot = resolvedSlotPerFrame[frameSlotIndex];
         var fullResBricks = MarchScale != VolumetricMarchScale.Full && emitterCountPerFrame[frameSlotIndex] > 0;
         marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.NonPixelShaderResource);
@@ -874,7 +914,7 @@ public sealed unsafe class VolumetricPass : IDisposable
 
         bindless.Bind(commandList);
         commandList.SetComputeRootSignature(bindless.RootSignature);
-        commandList.SetPipelineState(resolvePso!);
+        commandList.SetPipelineState(fullResBricks ? GetOrCreateResolveBricksPso() : resolveNoBricksPso!);
 
         var rc = new ResolveRootConstants
         {
@@ -912,14 +952,61 @@ public sealed unsafe class VolumetricPass : IDisposable
         marchHistoryTex[resolvedSlot]!.Transition(commandList, ResourceStates.Common);
     }
 
+    private ID3D12PipelineState GetOrCreateMarchBricksPso()
+    {
+        if (marchBricksPso is not null)
+        {
+            return marchBricksPso;
+        }
+
+        lock (marchBricksPsoLock)
+        {
+            if (marchBricksPso is null)
+            {
+                var pso = device.CreateComputePipelineState(new ComputePipelineStateDescription
+                {
+                    RootSignature = bindless.RootSignature,
+                    ComputeShader = marchBricksBytecode,
+                });
+                pso.Name = "Fensalir.VolumetricMarchBricksPso";
+                marchBricksPso = pso;
+            }
+            return marchBricksPso;
+        }
+    }
+
+    private ID3D12PipelineState GetOrCreateResolveBricksPso()
+    {
+        if (resolveBricksPso is not null)
+        {
+            return resolveBricksPso;
+        }
+
+        lock (resolveBricksPsoLock)
+        {
+            if (resolveBricksPso is null)
+            {
+                var pso = device.CreateComputePipelineState(new ComputePipelineStateDescription
+                {
+                    RootSignature = bindless.RootSignature,
+                    ComputeShader = resolveBricksBytecode,
+                });
+                pso.Name = "Fensalir.VolumetricResolveBricksPso";
+                resolveBricksPso = pso;
+            }
+            return resolveBricksPso;
+        }
+    }
+
     private ID3D12PipelineState CreateComputePso(
         ID3D12Device device,
         DxcShaderCompiler compiler,
         string path,
         string entryPoint,
-        string name)
+        string name,
+        IReadOnlyList<string>? defines = null)
     {
-        var cs = compiler.LoadOrCompile(path, entryPoint, DxcShaderCompiler.DefaultComputeProfile);
+        var cs = compiler.LoadOrCompile(path, entryPoint, DxcShaderCompiler.DefaultComputeProfile, defines: defines);
         var pso = device.CreateComputePipelineState(new ComputePipelineStateDescription
         {
             RootSignature = bindless.RootSignature,
@@ -1095,9 +1182,11 @@ public sealed unsafe class VolumetricPass : IDisposable
         if (clampSampler.IsValid) { bindless.Free(clampSampler); clampSampler = BindlessSampler.Invalid; }
 
         dispatchIndirectSig?.Dispose();
-        resolvePso?.Dispose();
+        resolveBricksPso?.Dispose();
+        resolveNoBricksPso?.Dispose();
         temporalPso?.Dispose();
-        marchPso?.Dispose();
+        marchBricksPso?.Dispose();
+        marchNoBricksPso?.Dispose();
         fluidMarchPso?.Dispose();
         fillAllocatedBricksPso?.Dispose();
         allocateBricksPso?.Dispose();

@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Fensalir.Contracts;
 using Fensalir.D3D12;
@@ -119,6 +120,139 @@ public sealed class Cut2bPostEffectsTests
         Assert.Equal(0.001f, packedBypass.FilmGrainIntensity);
         Assert.Equal(0.001f, packedBypass.VignetteIntensity);
         Assert.Equal(0.001f, packedBypass.ScreenWobbleAmplitude);
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void BuildTonemapConstants_SanitizesNonFiniteAndNonPositiveExposure()
+    {
+        var none = PostEffectsParams.None;
+
+        Assert.Equal(1.0f, PostPass.BuildTonemapConstants(1u, 2u, 0u, float.NaN, 0.25f, in none).Exposure);
+        Assert.Equal(1.0f, PostPass.BuildTonemapConstants(1u, 2u, 0u, float.PositiveInfinity, 0.25f, in none).Exposure);
+        Assert.Equal(1.0f, PostPass.BuildTonemapConstants(1u, 2u, 0u, float.NegativeInfinity, 0.25f, in none).Exposure);
+        Assert.Equal(1e-4f, PostPass.BuildTonemapConstants(1u, 2u, 0u, -5.0f, 0.25f, in none).Exposure);
+        Assert.Equal(1e-4f, PostPass.BuildTonemapConstants(1u, 2u, 0u, 0.0f, 0.25f, in none).Exposure);
+        Assert.Equal(1e-4f, PostPass.BuildTonemapConstants(1u, 2u, 0u, 1e-6f, 0.25f, in none).Exposure);
+        Assert.Equal(1.75f, PostPass.BuildTonemapConstants(1u, 2u, 0u, 1.75f, 0.25f, in none).Exposure);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void Rcas_HdrAboveOne_SharpensPeakWithoutCollapsingLobe()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var taaPass = new TaaPass(device, bindless, w, h);
+
+        var rowPitch = ((w * 8u) + 255u) & ~255u;
+        var totalBytes = (ulong)rowPitch * h;
+        var footprint = new PlacedSubresourceFootPrint
+        {
+            Offset = 0,
+            Footprint = new SubresourceFootPrint(Format.R16G16B16A16_Float, w, h, 1, rowPitch),
+        };
+
+        using var hdrTexRes = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(PbrMeshPass.HdrFormat, w, h, 1, 1),
+            ResourceStates.CopyDest);
+        using var hdrTex = new D3D12TrackedResource(hdrTexRes, ResourceStates.CopyDest, "Cut2bTest.RcasHdr");
+        using var upload = device.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(totalBytes),
+            ResourceStates.GenericRead);
+        using var readback = device.Device.CreateCommittedResource(
+            HeapType.Readback,
+            ResourceDescription.Buffer(totalBytes),
+            ResourceStates.CopyDest);
+
+        var dst = upload.Map<byte>(0, (int)totalBytes);
+        try
+        {
+            for (uint y = 0; y < h; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(dst.Slice((int)(y * rowPitch), (int)(w * 8u)));
+                for (uint x = 0; x < w; x++)
+                {
+                    var v = (x == 32u && y == 32u) ? 4.0f : 2.0f;
+                    var idx = (int)(x * 4u);
+                    row[idx + 0] = (Half)v;
+                    row[idx + 1] = (Half)v;
+                    row[idx + 2] = (Half)v;
+                    row[idx + 3] = (Half)1.0f;
+                }
+            }
+        }
+        finally
+        {
+            upload.Unmap(0, null);
+        }
+
+        var hdrSrv = bindless.AllocateSrv(hdrTexRes, new ShaderResourceViewDescription
+        {
+            Format = PbrMeshPass.HdrFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        try
+        {
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(
+                slot.Index, Matrix4x4.Identity, Matrix4x4.Identity, Matrix4x4.Identity, Vector3.Zero, Vector2.Zero, Vector2.Zero);
+
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(
+                CommandListType.Direct, slot.DirectAllocator);
+            cmd.CopyTextureRegion(
+                new TextureCopyLocation(hdrTexRes, 0), 0, 0, 0,
+                new TextureCopyLocation(upload, footprint), null);
+            hdrTex.Transition(cmd, ResourceStates.NonPixelShaderResource);
+
+            taaPass.Record(
+                cmd, camSrv, hdrTex, hdrSrv,
+                pbrPass.DepthTarget, pbrPass.DepthSrv,
+                pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                frameIndex: 0u, alpha: 1.0f, varianceGamma: 1.15f, rcasSharpness: 1.0f);
+
+            taaPass.OutputHdr.Transition(cmd, ResourceStates.CopySource);
+            cmd.CopyTextureRegion(
+                new TextureCopyLocation(readback, footprint), 0, 0, 0,
+                new TextureCopyLocation(taaPass.OutputHdr.Resource, 0), null);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 GBV errors in RCAS HDR test, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            var span = readback.Map<byte>(0, (int)totalBytes);
+            try
+            {
+                var centerRow = MemoryMarshal.Cast<byte, Half>(span.Slice((int)(32u * rowPitch), (int)(w * 8u)));
+                var centerR = (float)centerRow[32 * 4 + 0];
+                var neighborR = (float)centerRow[31 * 4 + 0];
+
+                Assert.True(float.IsFinite(centerR) && float.IsFinite(neighborR));
+                Assert.True(centerR > 4.3f, $"Expected RCAS to sharpen HDR > 1.0 peak (4.0 -> ~4.6), got {centerR:F4}");
+                Assert.True(neighborR < 1.95f, $"Expected RCAS to darken HDR > 1.0 neighbor (2.0 -> ~1.85), got {neighborR:F4}");
+            }
+            finally
+            {
+                readback.Unmap(0, null);
+            }
+        }
+        finally
+        {
+            bindless.Free(hdrSrv);
+        }
     }
 
     [Fact]

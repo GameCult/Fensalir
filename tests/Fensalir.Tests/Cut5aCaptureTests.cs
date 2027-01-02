@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.IO.Pipes;
 using Fensalir.D3D12;
 using Fensalir.D3D12.Capture;
 using Vortice.Direct3D12;
@@ -339,6 +340,48 @@ public sealed class Cut5aCaptureTests
             Assert.True(brokenRecorder.HasFailed);
             Assert.False(string.IsNullOrWhiteSpace(brokenRecorder.LastError));
             Assert.Equal(-1, brokenRecorder.Finish());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public async Task DrainStderrAsync_WithUnwritableLogPath_DrainsPipeToNullWithoutDeadlock()
+    {
+        string tempDir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), "fensalir-cut5a-unwritable-" + Guid.NewGuid().ToString("N"))).FullName;
+
+        try
+        {
+            var logs = new ConcurrentQueue<string>();
+            using var pipeServer = new AnonymousPipeServerStream(PipeDirection.Out);
+            using var pipeClient = new AnonymousPipeClientStream(PipeDirection.In, pipeServer.ClientSafePipeHandle);
+
+            // Passing an existing directory as logPath forces FileStream creation to fail.
+            Task drainTask = FfmpegPipeVideoRecorder.DrainStderrAsync(pipeClient, tempDir, logs.Enqueue);
+
+            // Write 512 KiB (far exceeding OS pipe buffer capacity) to verify drain prevents writer deadlock.
+            byte[] payload = new byte[512 * 1024];
+            Array.Fill(payload, (byte)'E');
+            Task writeTask = Task.Run(() =>
+            {
+                pipeServer.Write(payload, 0, payload.Length);
+                pipeServer.Flush();
+                pipeServer.Dispose();
+            });
+
+            Task both = Task.WhenAll(writeTask, drainTask);
+            Task completed = await Task.WhenAny(both, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.Same(both, completed);
+            await both;
+
+            Assert.Contains(logs, l => l.Contains("ffmpeg stderr log drain error"));
         }
         finally
         {

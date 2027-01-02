@@ -12,6 +12,26 @@ namespace Fensalir.Tests;
 public sealed class Cut6AtmosphereTests
 {
     [Fact]
+    [Trait("Category", "Cpu")]
+    public void SafeNormalizeDirection_GuardsZeroAndNonFiniteDirections()
+    {
+        Assert.Equal(Vector3.UnitY, AtmospherePass.SafeNormalizeDirection(Vector3.Zero));
+        Assert.Equal(Vector3.UnitY, AtmospherePass.SafeNormalizeDirection(new Vector3(1e-8f, -1e-8f, 0f)));
+        Assert.Equal(Vector3.UnitY, AtmospherePass.SafeNormalizeDirection(new Vector3(float.NaN, 1f, 0f)));
+        Assert.Equal(Vector3.UnitY, AtmospherePass.SafeNormalizeDirection(new Vector3(0f, float.PositiveInfinity, 0f)));
+        Assert.Equal(Vector3.UnitY, AtmospherePass.SafeNormalizeDirection(new Vector3(0f, 0f, float.NegativeInfinity)));
+        Assert.Equal(Vector3.UnitY, AtmospherePass.SafeNormalizeDirection(new Vector3(float.MaxValue, 0f, 0f)));
+
+        var normalized = AtmospherePass.SafeNormalizeDirection(new Vector3(3f, 4f, 0f));
+        Assert.InRange(MathF.Abs(normalized.X - 0.6f), 0f, 1e-6f);
+        Assert.InRange(MathF.Abs(normalized.Y - 0.8f), 0f, 1e-6f);
+        Assert.Equal(0f, normalized.Z);
+
+        Assert.Equal(Vector3.UnitY, AtmospherePreset.ClearSion(Vector3.Zero).SunDir);
+        Assert.Equal(Vector3.UnitY, AtmospherePreset.ClearSion(new Vector3(float.NaN, 0f, 1f)).SunDir);
+    }
+
+    [Fact]
     public void AtmospherePass_BakesHillaireLuts_AndSkyPassMatchesNoonVsSunset()
     {
         const uint w = 128;

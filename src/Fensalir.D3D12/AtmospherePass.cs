@@ -26,7 +26,7 @@ public readonly record struct AtmospherePreset(
     Vector3 GroundAlbedo)
 {
     public static AtmospherePreset ClearSion(Vector3 sunDir) => new(
-        SunDir: Vector3.Normalize(sunDir),
+        SunDir: AtmospherePass.SafeNormalizeDirection(sunDir),
         SunIlluminance: Vector3.One,
         PlanetRadiusM: 6_360_000f,
         AtmosphereRadiusM: 6_460_000f,
@@ -49,7 +49,7 @@ public readonly record struct AtmospherePreset(
     };
 
     public static AtmospherePreset Sunset(Vector3? sunDir = null) =>
-        ClearSion(sunDir ?? Vector3.Normalize(new Vector3(0.4f, 0.07f, -0.91f)));
+        ClearSion(sunDir ?? AtmospherePass.SafeNormalizeDirection(new Vector3(0.4f, 0.07f, -0.91f)));
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -134,7 +134,9 @@ public sealed unsafe class AtmospherePass : IDisposable
             paramsSrvs[i] = BindlessSrv.Invalid;
         }
 
-        preset = initialPreset ?? AtmospherePreset.ClearSion(Vector3.Normalize(new Vector3(0.35f, 0.82f, -0.45f)));
+        preset = initialPreset is { } p
+            ? p with { SunDir = SafeNormalizeDirection(p.SunDir) }
+            : AtmospherePreset.ClearSion(new Vector3(0.35f, 0.82f, -0.45f));
 
         try
         {
@@ -237,9 +239,25 @@ public sealed unsafe class AtmospherePass : IDisposable
         }
     }
 
+    internal static Vector3 SafeNormalizeDirection(Vector3 dir)
+    {
+        if (!float.IsFinite(dir.X) || !float.IsFinite(dir.Y) || !float.IsFinite(dir.Z))
+        {
+            return Vector3.UnitY;
+        }
+
+        var lenSq = dir.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq <= 1e-12f)
+        {
+            return Vector3.UnitY;
+        }
+
+        return Vector3.Normalize(dir);
+    }
+
     public AtmosphereParamsGpu Params => new()
     {
-        SunDir = Vector3.Normalize(preset.SunDir),
+        SunDir = SafeNormalizeDirection(preset.SunDir),
         PlanetRadiusM = preset.PlanetRadiusM,
         SunIlluminance = preset.SunIlluminance,
         AtmosphereRadiusM = preset.AtmosphereRadiusM,
@@ -261,7 +279,7 @@ public sealed unsafe class AtmospherePass : IDisposable
 
     public void SetPreset(AtmospherePreset newPreset)
     {
-        var normalized = newPreset with { SunDir = Vector3.Normalize(newPreset.SunDir) };
+        var normalized = newPreset with { SunDir = SafeNormalizeDirection(newPreset.SunDir) };
         if (normalized == preset)
         {
             return;
@@ -273,7 +291,7 @@ public sealed unsafe class AtmospherePass : IDisposable
 
     public void SetSunDirection(Vector3 sunDir)
     {
-        var normalized = Vector3.Normalize(sunDir);
+        var normalized = SafeNormalizeDirection(sunDir);
         if (Vector3.Dot(normalized, preset.SunDir) > 0.999999f)
         {
             return;

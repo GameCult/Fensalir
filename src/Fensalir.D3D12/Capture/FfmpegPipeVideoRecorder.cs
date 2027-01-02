@@ -79,19 +79,8 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
         Stream stderrStream = _process.StandardError.BaseStream;
         string logPath = _logPath;
-        _stderrDrainTask = Task.Run(async () =>
-        {
-            try
-            {
-                await using var logFile = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
-                await stderrStream.CopyToAsync(logFile).ConfigureAwait(false);
-                await logFile.FlushAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Log($"[Capture] Warning: ffmpeg stderr log drain error: {ex.Message}");
-            }
-        });
+        Action<string>? onLog = _options.OnLog;
+        _stderrDrainTask = Task.Run(() => DrainStderrAsync(stderrStream, logPath, onLog));
 
         _wallClock.Start();
         Log(
@@ -484,6 +473,28 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
             Log(
                 $"CAPTURE_PROGRESS: frame={_framesWritten} t={meta.TimeSec:F2}s " +
                 $"simScale={meta.SimTimeScale:F3} rate={encFps:F1}fps elapsed={elapsedSec:F1}s");
+        }
+    }
+
+    internal static async Task DrainStderrAsync(Stream stderrStream, string logPath, Action<string>? log)
+    {
+        try
+        {
+            await using var logFile = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+            await stderrStream.CopyToAsync(logFile).ConfigureAwait(false);
+            await logFile.FlushAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[Capture] Warning: ffmpeg stderr log drain error: {ex.Message}");
+            try
+            {
+                await stderrStream.CopyToAsync(Stream.Null).ConfigureAwait(false);
+            }
+            catch (Exception drainEx)
+            {
+                log?.Invoke($"[Capture] Warning: ffmpeg stderr null drain error: {drainEx.Message}");
+            }
         }
     }
 

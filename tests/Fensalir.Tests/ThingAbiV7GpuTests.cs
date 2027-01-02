@@ -490,6 +490,118 @@ public sealed class ThingAbiV7GpuTests
         Assert.Empty(device.DrainValidationErrors());
     }
 
+    [Fact]
+    public void ThingOverlayPass_EmbedBatch_RestoresScissorAfterMutatingCallback()
+    {
+        using var device = FensalirDevice.CreateHeadless(Width, Height, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var thingPass = new ThingOverlayPass(device, bindless, Width, Height, clientName: "fensalir.scissor", frameCount: frameRing.FrameCount);
+
+        var compiler = new DxcShaderCompiler();
+        var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+        var vs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ProofPresent.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+        var ps = compiler.CompileSource(
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(0.0f, 1.0f, 0.0f, 1.0f); }",
+            "solid_green.ps.hlsl",
+            "main",
+            DxcShaderCompiler.DefaultPixelProfile);
+
+        using var greenPso = device.Device.CreateGraphicsPipelineState(new GraphicsPipelineStateDescription
+        {
+            RootSignature = bindless.RootSignature,
+            VertexShader = vs.ToArray(),
+            PixelShader = ps.ToArray(),
+            BlendState = BlendDescription.Opaque,
+            SampleMask = uint.MaxValue,
+            RasterizerState = RasterizerDescription.CullNone,
+            DepthStencilState = DepthStencilDescription.None,
+            InputLayout = new InputLayoutDescription([]),
+            PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+            RenderTargetFormats = [FensalirDevice.BackBufferFormat],
+            SampleDescription = new SampleDescription(1, 0),
+        });
+
+        const string provider = "fensalir.scissor";
+        var root = new ThingSurfaceBuilder.BoxSpec
+        {
+            Id = "scissor-root",
+            Display = ThingSurfaceBuilder.Display.Block,
+            Width = Width,
+            Height = Height,
+        };
+        root.Children.Add(ThingSurfaceBuilder.PlaceAbsolute(
+            "embed-mutator-wrap",
+            20.0,
+            20.0,
+            80.0,
+            40.0,
+            new ThingSurfaceBuilder.EmbedSpec
+            {
+                Id = "embed-mutator",
+                SlotKind = "viewport",
+                SlotId = "mutator",
+                Width = 80.0,
+                Height = 40.0,
+            }));
+        root.Children.Add(ThingSurfaceBuilder.PlaceAbsolute(
+            "embed-drawer-wrap",
+            120.0,
+            20.0,
+            80.0,
+            40.0,
+            new ThingSurfaceBuilder.EmbedSpec
+            {
+                Id = "embed-drawer",
+                SlotKind = "viewport",
+                SlotId = "drawer",
+                Width = 80.0,
+                Height = 40.0,
+            }));
+
+        thingPass.AdmitAndShowSurface(provider, $"thing:surface:{provider}.hud", ThingSurfaceBuilder.BuildSurface(provider, "hud", 1, "Scissor Test", root));
+
+        var invoked = new List<string>();
+        thingPass.EmbedCallback = (cmd, slotInfo) =>
+        {
+            invoked.Add(slotInfo.SlotId);
+            if (slotInfo.SlotId == "mutator")
+            {
+                cmd.RSSetScissorRect(new RectI(0, 0, 1, 1));
+            }
+            else if (slotInfo.SlotId == "drawer")
+            {
+                // Intentionally rely on ThingOverlayPass restoring batch scissor before this embed runs.
+                bindless.Bind(cmd);
+                cmd.SetGraphicsRootSignature(bindless.RootSignature);
+                cmd.SetPipelineState(greenPso);
+                cmd.IASetPrimitiveTopology(Vortice.Direct3D.PrimitiveTopology.TriangleList);
+                cmd.DrawInstanced(3, 1, 0, 0);
+            }
+        };
+
+        var slot = frameRing.BeginFrame();
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+        {
+            var rtv = device.GetCurrentRtv();
+            cmd.ClearRenderTargetView(rtv, new Color4(0f, 0f, 0f, 1f));
+            thingPass.StepCompileAndRecord(cmd, slot.Index, nowMs: 16, frameId: 1, completedFrameId: 0, dstRtv: rtv);
+            device.RecordCopyHeadlessToReadback(cmd);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        Assert.Empty(device.DrainValidationErrors());
+        Assert.Equal(new[] { "mutator", "drawer" }, invoked);
+
+        var bgra = device.ReadHeadlessBgraPixels();
+        var greenPixels = CountPixels(bgra, 100, 100, 200, 200, (r, g, b) => g > 200 && r < 20 && b < 20);
+        Assert.True(greenPixels > 9000, $"Expected restored scissor to allow full-rect green draw, got {greenPixels} green pixels");
+    }
+
     private static int CountPixels(byte[] bgra, int x0, int y0, int x1, int y1, Func<int, int, int, bool> predicate)
     {
         var count = 0;

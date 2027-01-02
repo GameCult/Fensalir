@@ -14,21 +14,21 @@ namespace Fensalir.D3D12;
 public sealed unsafe class PostPass : IDisposable
 {
     private readonly BindlessHeap bindless;
-    private readonly ID3D12PipelineState bloomPso;
-    private readonly ID3D12PipelineState tonemapPso;
-    private readonly BindlessSampler linearClampSampler;
+    private readonly ID3D12PipelineState? bloomPso;
+    private readonly ID3D12PipelineState? tonemapPso;
+    private BindlessSampler linearClampSampler = BindlessSampler.Invalid;
 
     private readonly uint width;
     private readonly uint height;
     private readonly uint bloomWidth;
     private readonly uint bloomHeight;
 
-    private readonly D3D12TrackedResource bloomA;
-    private readonly D3D12TrackedResource bloomB;
-    private readonly BindlessSrv bloomASrv;
-    private readonly BindlessUav bloomAUav;
-    private readonly BindlessSrv bloomBSrv;
-    private readonly BindlessUav bloomBUav;
+    private readonly D3D12TrackedResource? bloomA;
+    private readonly D3D12TrackedResource? bloomB;
+    private BindlessSrv bloomASrv = BindlessSrv.Invalid;
+    private BindlessUav bloomAUav = BindlessUav.Invalid;
+    private BindlessSrv bloomBSrv = BindlessSrv.Invalid;
+    private BindlessUav bloomBUav = BindlessUav.Invalid;
 
     public PostPass(FensalirDevice fensalirDevice, BindlessHeap bindless, uint width, uint height)
     {
@@ -39,39 +39,47 @@ public sealed unsafe class PostPass : IDisposable
         bloomWidth = Math.Max(1u, this.width / 2u);
         bloomHeight = Math.Max(1u, this.height / 2u);
 
-        var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
-        var compiler = new DxcShaderCompiler();
-        var bloomCs = compiler.LoadOrCompile(Path.Combine(shaderDir, "Bloom.cs.hlsl"), "main", DxcShaderCompiler.DefaultComputeProfile);
-        var fullscreenVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ProofPresent.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
-        var tonemapPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "Tonemap.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
-
-        bloomPso = fensalirDevice.Device.CreateComputePipelineState(new ComputePipelineStateDescription
+        try
         {
-            RootSignature = bindless.RootSignature,
-            ComputeShader = bloomCs.ToArray(),
-        });
-        bloomPso.Name = "Fensalir.BloomPso";
+            var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
+            var compiler = new DxcShaderCompiler();
+            var bloomCs = compiler.LoadOrCompile(Path.Combine(shaderDir, "Bloom.cs.hlsl"), "main", DxcShaderCompiler.DefaultComputeProfile);
+            var fullscreenVs = compiler.LoadOrCompile(Path.Combine(shaderDir, "ProofPresent.vs.hlsl"), "main", DxcShaderCompiler.DefaultVertexProfile);
+            var tonemapPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "Tonemap.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
 
-        tonemapPso = fensalirDevice.Device.CreateGraphicsPipelineState(new GraphicsPipelineStateDescription
+            bloomPso = fensalirDevice.Device.CreateComputePipelineState(new ComputePipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                ComputeShader = bloomCs.ToArray(),
+            });
+            bloomPso.Name = "Fensalir.BloomPso";
+
+            tonemapPso = fensalirDevice.Device.CreateGraphicsPipelineState(new GraphicsPipelineStateDescription
+            {
+                RootSignature = bindless.RootSignature,
+                VertexShader = fullscreenVs.ToArray(),
+                PixelShader = tonemapPs.ToArray(),
+                BlendState = BlendDescription.Opaque,
+                SampleMask = uint.MaxValue,
+                RasterizerState = RasterizerDescription.CullNone,
+                DepthStencilState = DepthStencilDescription.None,
+                InputLayout = new InputLayoutDescription([]),
+                PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
+                RenderTargetFormats = [FensalirDevice.BackBufferFormat],
+                SampleDescription = new SampleDescription(1, 0),
+            });
+            tonemapPso.Name = "Fensalir.TonemapAces2Pso";
+
+            linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
+
+            (bloomA, bloomASrv, bloomAUav) = CreateBloomTarget(fensalirDevice.Device, bloomWidth, bloomHeight, "Fensalir.BloomA");
+            (bloomB, bloomBSrv, bloomBUav) = CreateBloomTarget(fensalirDevice.Device, bloomWidth, bloomHeight, "Fensalir.BloomB");
+        }
+        catch
         {
-            RootSignature = bindless.RootSignature,
-            VertexShader = fullscreenVs.ToArray(),
-            PixelShader = tonemapPs.ToArray(),
-            BlendState = BlendDescription.Opaque,
-            SampleMask = uint.MaxValue,
-            RasterizerState = RasterizerDescription.CullNone,
-            DepthStencilState = DepthStencilDescription.None,
-            InputLayout = new InputLayoutDescription([]),
-            PrimitiveTopologyType = PrimitiveTopologyType.Triangle,
-            RenderTargetFormats = [FensalirDevice.BackBufferFormat],
-            SampleDescription = new SampleDescription(1, 0),
-        });
-        tonemapPso.Name = "Fensalir.TonemapAces2Pso";
-
-        linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
-
-        (bloomA, bloomASrv, bloomAUav) = CreateBloomTarget(fensalirDevice.Device, bloomWidth, bloomHeight, "Fensalir.BloomA");
-        (bloomB, bloomBSrv, bloomBUav) = CreateBloomTarget(fensalirDevice.Device, bloomWidth, bloomHeight, "Fensalir.BloomB");
+            Dispose();
+            throw;
+        }
     }
 
     public void Record(
@@ -102,15 +110,16 @@ public sealed unsafe class PostPass : IDisposable
         hdrSource.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
 
         commandList.SetComputeRootSignature(bindless.RootSignature);
-        commandList.SetPipelineState(bloomPso);
+        commandList.SetPipelineState(bloomPso!);
 
         var groupsX = (bloomWidth + 7u) / 8u;
         var groupsY = (bloomHeight + 7u) / 8u;
 
         // Pass 1: threshold + downsample hdr -> bloomA
         // Convert bloom threshold/knee into pre-exposure HDR space so bloom stays exposure-invariant.
-        var invExp = 1.0f / Math.Max(exposure, 1e-4f);
-        bloomA.Transition(commandList, ResourceStates.UnorderedAccess);
+        var safeExposure = SanitizeExposure(exposure);
+        var invExp = 1.0f / safeExposure;
+        bloomA!.Transition(commandList, ResourceStates.UnorderedAccess);
         var c0 = new BloomConstants
         {
             InputSrv = hdrSrv.Index,
@@ -127,7 +136,7 @@ public sealed unsafe class PostPass : IDisposable
 
         // Pass 2: horizontal blur bloomA -> bloomB
         bloomA.Transition(commandList, ResourceStates.NonPixelShaderResource);
-        bloomB.Transition(commandList, ResourceStates.UnorderedAccess);
+        bloomB!.Transition(commandList, ResourceStates.UnorderedAccess);
         var c1 = c0 with { InputSrv = bloomASrv.Index, OutputUav = bloomBUav.Index, Mode = 1 };
         commandList.SetComputeRoot32BitConstants(0, 8, &c1, 0);
         commandList.Dispatch(groupsX, groupsY, 1);
@@ -147,13 +156,13 @@ public sealed unsafe class PostPass : IDisposable
         commandList.RSSetScissorRect(new RectI(0, 0, (int)width, (int)height));
         commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
-        commandList.SetPipelineState(tonemapPso);
+        commandList.SetPipelineState(tonemapPso!);
 
         var tc = BuildTonemapConstants(
             hdrSrv.Index,
             bloomASrv.Index,
             linearClampSampler.Index,
-            exposure,
+            safeExposure,
             bloomIntensity,
             in effects);
         commandList.SetGraphicsRoot32BitConstants(0, 16, &tc, 0);
@@ -177,7 +186,7 @@ public sealed unsafe class PostPass : IDisposable
             HdrSrv = hdrSrv,
             BloomSrv = bloomSrv,
             SamplerIdx = samplerIdx,
-            Exposure = exposure,
+            Exposure = SanitizeExposure(exposure),
             BloomIntensity = bloomIntensity,
             FilmGrainIntensity = Math.Clamp(SanitizeFinite(effects.FilmGrainIntensity), 0f, 1f),
             VignetteIntensity = Math.Clamp(SanitizeFinite(effects.VignetteIntensity), 0f, 1f),
@@ -194,6 +203,9 @@ public sealed unsafe class PostPass : IDisposable
     }
 
     private static float SanitizeFinite(float value) => float.IsFinite(value) ? value : 0f;
+
+    internal static float SanitizeExposure(float exposure) =>
+        float.IsFinite(exposure) ? Math.Max(exposure, 1e-4f) : 1.0f;
 
     private (D3D12TrackedResource Resource, BindlessSrv Srv, BindlessUav Uav) CreateBloomTarget(
         ID3D12Device device,
@@ -212,20 +224,32 @@ public sealed unsafe class PostPass : IDisposable
             flags: ResourceFlags.AllowUnorderedAccess);
         var res = device.CreateCommittedResource(HeapType.Default, desc, ResourceStates.UnorderedAccess);
         var tracked = new D3D12TrackedResource(res, ResourceStates.UnorderedAccess, name);
-        var srv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
+        var srv = BindlessSrv.Invalid;
+        var uav = BindlessUav.Invalid;
+        try
         {
-            Format = Format.R16G16B16A16_Float,
-            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
-            Shader4ComponentMapping = ShaderComponentMapping.Default,
-            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
-        });
-        var uav = bindless.AllocateUav(res, null, new UnorderedAccessViewDescription
+            srv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
+            {
+                Format = Format.R16G16B16A16_Float,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+            });
+            uav = bindless.AllocateUav(res, null, new UnorderedAccessViewDescription
+            {
+                Format = Format.R16G16B16A16_Float,
+                ViewDimension = UnorderedAccessViewDimension.Texture2D,
+                Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
+            });
+            return (tracked, srv, uav);
+        }
+        catch
         {
-            Format = Format.R16G16B16A16_Float,
-            ViewDimension = UnorderedAccessViewDimension.Texture2D,
-            Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
-        });
-        return (tracked, srv, uav);
+            if (uav.IsValid) bindless.Free(uav);
+            if (srv.IsValid) bindless.Free(srv);
+            tracked.Dispose();
+            throw;
+        }
     }
 
     private bool disposed;
@@ -238,15 +262,35 @@ public sealed unsafe class PostPass : IDisposable
         }
 
         disposed = true;
-        bindless.Free(bloomASrv);
-        bindless.Free(bloomAUav);
-        bindless.Free(bloomBSrv);
-        bindless.Free(bloomBUav);
-        bloomA.Dispose();
-        bloomB.Dispose();
-        bindless.Free(linearClampSampler);
-        tonemapPso.Dispose();
-        bloomPso.Dispose();
+        if (bloomASrv.IsValid)
+        {
+            bindless.Free(bloomASrv);
+            bloomASrv = BindlessSrv.Invalid;
+        }
+        if (bloomAUav.IsValid)
+        {
+            bindless.Free(bloomAUav);
+            bloomAUav = BindlessUav.Invalid;
+        }
+        if (bloomBSrv.IsValid)
+        {
+            bindless.Free(bloomBSrv);
+            bloomBSrv = BindlessSrv.Invalid;
+        }
+        if (bloomBUav.IsValid)
+        {
+            bindless.Free(bloomBUav);
+            bloomBUav = BindlessUav.Invalid;
+        }
+        bloomA?.Dispose();
+        bloomB?.Dispose();
+        if (linearClampSampler.IsValid)
+        {
+            bindless.Free(linearClampSampler);
+            linearClampSampler = BindlessSampler.Invalid;
+        }
+        tonemapPso?.Dispose();
+        bloomPso?.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]

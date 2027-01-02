@@ -9,13 +9,21 @@ namespace Fensalir.Audio;
 /// </summary>
 public sealed class WasapiAudioOutput : IDisposable
 {
+    internal const int AudclntEDeviceInvalidated = unchecked((int)0x88890004);
+    internal const int AudclntEResourcesInvalidated = unchecked((int)0x88890026);
+    internal const int AudclntEServiceNotRunning = unchecked((int)0x88890010);
+    internal const int AudclntEEndpointCreateFailed = unchecked((int)0x8889000F);
+    internal const uint AudclntBufferFlagsSilent = 0x2u;
+
     private readonly AudioMixer mixer;
     private readonly Thread? thread;
+    private readonly ManualResetEvent? stopEvent;
     private float[] scratch = [];
     private string? lastError;
     private int outputSampleRate;
     private volatile bool running;
-    private volatile bool started;
+    private volatile bool loopActive;
+    private int disposed;
 
     public WasapiAudioOutput(AudioMixer mixer)
     {
@@ -28,13 +36,14 @@ public sealed class WasapiAudioOutput : IDisposable
             return;
         }
 
+        stopEvent = new ManualResetEvent(false);
         running = true;
+        loopActive = true;
         thread = new Thread(AudioThread)
         {
             IsBackground = true,
             Name = "Fensalir WASAPI Audio"
         };
-        started = true;
         thread.Start();
     }
 
@@ -50,35 +59,45 @@ public sealed class WasapiAudioOutput : IDisposable
         private set => Volatile.Write(ref outputSampleRate, value);
     }
 
-    public bool IsRunning => running && started;
+    public bool IsRunning => running && loopActive;
+
+    internal static bool IsRecoverableAudioError(int hr) => hr is
+        AudclntEDeviceInvalidated or
+        AudclntEResourcesInvalidated or
+        AudclntEServiceNotRunning or
+        AudclntEEndpointCreateFailed;
+
+    internal static uint ResolveReleaseFlags(bool filled) =>
+        filled ? 0u : AudclntBufferFlagsSilent;
 
     public void Dispose()
     {
-        running = false;
-        if (thread is not null)
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
         {
-            thread.Join(TimeSpan.FromSeconds(2.0));
+            return;
         }
 
-        started = false;
+        running = false;
+        stopEvent?.Set();
+        var joined = thread is null || thread.Join(TimeSpan.FromSeconds(2.0));
+        loopActive = false;
+        if (joined)
+        {
+            stopEvent?.Dispose();
+        }
     }
 
     [SupportedOSPlatform("windows")]
     private void AudioThread()
     {
-        if (!running)
-        {
-            return;
-        }
-
         var comInitialized = false;
-        var audioStarted = false;
-        IMMDeviceEnumerator? deviceEnumerator = null;
-        IMMDevice? device = null;
-        IAudioClient? audioClient = null;
-        IAudioRenderClient? renderClient = null;
         try
         {
+            if (!running)
+            {
+                return;
+            }
+
             var hr = CoInitializeEx(IntPtr.Zero, CoInit.Multithreaded);
             if (hr < 0)
             {
@@ -86,82 +105,190 @@ public sealed class WasapiAudioOutput : IDisposable
             }
 
             comInitialized = true;
-            if (!running)
-            {
-                return;
-            }
-
             var enumeratorType = Type.GetTypeFromCLSID(MMDeviceEnumeratorClsid, throwOnError: true)
                 ?? throw new InvalidOperationException("MMDeviceEnumerator COM type is not available.");
-            deviceEnumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
-                ?? throw new InvalidOperationException("Failed to create MMDeviceEnumerator."));
-            Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Console, out device));
-            var audioClientId = typeof(IAudioClient).GUID;
-            Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out var audioClientObject));
-            audioClient = (IAudioClient)audioClientObject;
-            Marshal.ThrowExceptionForHR(audioClient.GetMixFormat(out var mixFormatPointer));
-            try
+
+            while (running)
             {
-                var format = WasapiFormat.FromPointer(mixFormatPointer);
-                OutputSampleRate = format.SampleRate;
-                mixer.SetSampleRate(format.SampleRate);
+                var shouldRetry = false;
+                var audioStarted = false;
+                IMMDeviceEnumerator? deviceEnumerator = null;
+                IMMDevice? device = null;
+                IAudioClient? audioClient = null;
+                IAudioRenderClient? renderClient = null;
+                AutoResetEvent? bufferReadyEvent = null;
 
-                if (!running)
+                try
                 {
-                    return;
-                }
-
-                Marshal.ThrowExceptionForHR(audioClient.Initialize(
-                    AudioClientShareMode.Shared,
-                    AudioClientStreamFlags.NoPersist,
-                    0,
-                    0,
-                    mixFormatPointer,
-                    IntPtr.Zero));
-                Marshal.ThrowExceptionForHR(audioClient.GetBufferSize(out var bufferFrameCount));
-                var renderClientId = typeof(IAudioRenderClient).GUID;
-                Marshal.ThrowExceptionForHR(audioClient.GetService(ref renderClientId, out var renderClientObject));
-                renderClient = (IAudioRenderClient)renderClientObject;
-                PrimeSilence(renderClient, bufferFrameCount, format);
-
-                if (!running)
-                {
-                    return;
-                }
-
-                Marshal.ThrowExceptionForHR(audioClient.Start());
-                audioStarted = true;
-                Console.WriteLine($"Fensalir WASAPI audio started: {format.SampleRate} Hz, {format.Channels} channels, {format.BitsPerSample}-bit {format.SampleKind}.");
-
-                while (running)
-                {
-                    Marshal.ThrowExceptionForHR(audioClient.GetCurrentPadding(out var padding));
-                    var availableFrames = bufferFrameCount - padding;
-                    if (availableFrames > 0)
+                    deviceEnumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
+                        ?? throw new InvalidOperationException("Failed to create MMDeviceEnumerator."));
+                    Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Console, out device));
+                    var audioClientId = typeof(IAudioClient).GUID;
+                    Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out var audioClientObject));
+                    audioClient = (IAudioClient)audioClientObject;
+                    Marshal.ThrowExceptionForHR(audioClient.GetMixFormat(out var mixFormatPointer));
+                    try
                     {
-                        Marshal.ThrowExceptionForHR(renderClient.GetBuffer(availableFrames, out var buffer));
-                        try
+                        var format = WasapiFormat.FromPointer(mixFormatPointer);
+                        OutputSampleRate = format.SampleRate;
+                        mixer.SetSampleRate(format.SampleRate);
+
+                        if (!running)
                         {
-                            FillBuffer(buffer, availableFrames, format);
+                            break;
                         }
-                        finally
+
+                        var eventDriven = false;
+                        var initHr = audioClient.Initialize(
+                            AudioClientShareMode.Shared,
+                            AudioClientStreamFlags.NoPersist | AudioClientStreamFlags.EventCallback,
+                            0,
+                            0,
+                            mixFormatPointer,
+                            IntPtr.Zero);
+                        if (initHr >= 0)
                         {
-                            Marshal.ThrowExceptionForHR(renderClient.ReleaseBuffer(availableFrames, 0));
+                            bufferReadyEvent = new AutoResetEvent(false);
+                            var setEventHr = audioClient.SetEventHandle(bufferReadyEvent.SafeWaitHandle.DangerousGetHandle());
+                            if (setEventHr >= 0)
+                            {
+                                eventDriven = true;
+                            }
+                            else
+                            {
+                                bufferReadyEvent.Dispose();
+                                bufferReadyEvent = null;
+                                ReleaseComObject(audioClient);
+                                audioClient = null;
+                                Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out audioClientObject));
+                                audioClient = (IAudioClient)audioClientObject;
+                                initHr = -1;
+                            }
+                        }
+
+                        if (initHr < 0)
+                        {
+                            if (IsRecoverableAudioError(initHr))
+                            {
+                                Marshal.ThrowExceptionForHR(initHr);
+                            }
+
+                            Marshal.ThrowExceptionForHR(audioClient.Initialize(
+                                AudioClientShareMode.Shared,
+                                AudioClientStreamFlags.NoPersist,
+                                0,
+                                0,
+                                mixFormatPointer,
+                                IntPtr.Zero));
+                        }
+
+                        Marshal.ThrowExceptionForHR(audioClient.GetBufferSize(out var bufferFrameCount));
+                        var renderClientId = typeof(IAudioRenderClient).GUID;
+                        Marshal.ThrowExceptionForHR(audioClient.GetService(ref renderClientId, out var renderClientObject));
+                        renderClient = (IAudioRenderClient)renderClientObject;
+                        PrimeSilence(renderClient, bufferFrameCount, format);
+
+                        if (!running)
+                        {
+                            break;
+                        }
+
+                        Marshal.ThrowExceptionForHR(audioClient.Start());
+                        audioStarted = true;
+                        LastError = null;
+                        Console.WriteLine($"Fensalir WASAPI audio started: {format.SampleRate} Hz, {format.Channels} channels, {format.BitsPerSample}-bit {format.SampleKind} ({(eventDriven ? "event-driven" : "polled")}).");
+
+                        WaitHandle[]? waitHandles = eventDriven && bufferReadyEvent is not null && stopEvent is not null
+                            ? [bufferReadyEvent, stopEvent]
+                            : null;
+
+                        while (running)
+                        {
+                            Marshal.ThrowExceptionForHR(audioClient.GetCurrentPadding(out var padding));
+                            var availableFrames = bufferFrameCount - padding;
+                            if (availableFrames > 0)
+                            {
+                                Marshal.ThrowExceptionForHR(renderClient.GetBuffer(availableFrames, out var buffer));
+                                var filled = false;
+                                try
+                                {
+                                    FillBuffer(buffer, availableFrames, format);
+                                    filled = true;
+                                }
+                                finally
+                                {
+                                    var releaseHr = renderClient.ReleaseBuffer(availableFrames, ResolveReleaseFlags(filled));
+                                    if (releaseHr < 0 && filled)
+                                    {
+                                        Marshal.ThrowExceptionForHR(releaseHr);
+                                    }
+                                }
+                            }
+
+                            if (waitHandles is not null)
+                            {
+                                WaitHandle.WaitAny(waitHandles, 20);
+                            }
+                            else if (stopEvent is not null)
+                            {
+                                stopEvent.WaitOne(4);
+                            }
+                            else
+                            {
+                                Thread.Sleep(4);
+                            }
+                        }
+
+                        if (audioStarted)
+                        {
+                            audioClient.Stop();
+                            audioStarted = false;
                         }
                     }
-
-                    Thread.Sleep(4);
+                    finally
+                    {
+                        Marshal.FreeCoTaskMem(mixFormatPointer);
+                    }
                 }
-
-                if (audioStarted)
+                catch (Exception ex) when (IsRecoverableAudioError(ex.HResult))
                 {
-                    audioClient.Stop();
-                    audioStarted = false;
+                    LastError = ex.Message;
+                    Console.WriteLine($"Fensalir WASAPI audio device lost (0x{ex.HResult:X8}), retrying: {ex.Message}");
+                    shouldRetry = running;
                 }
-            }
-            finally
-            {
-                Marshal.FreeCoTaskMem(mixFormatPointer);
+                catch (Exception ex)
+                {
+                    LastError = ex.Message;
+                    Console.WriteLine($"Fensalir WASAPI audio unavailable: {ex.Message}");
+                    break;
+                }
+                finally
+                {
+                    if (audioStarted && audioClient is not null)
+                    {
+                        try
+                        {
+                            audioClient.Stop();
+                        }
+                        catch
+                        {
+                            // Ignore stop failures during teardown.
+                        }
+
+                        audioStarted = false;
+                    }
+
+                    ReleaseComObject(renderClient);
+                    ReleaseComObject(audioClient);
+                    ReleaseComObject(device);
+                    ReleaseComObject(deviceEnumerator);
+                    bufferReadyEvent?.Dispose();
+                }
+
+                if (shouldRetry && running)
+                {
+                    stopEvent?.WaitOne(250);
+                }
             }
         }
         catch (Exception ex)
@@ -171,25 +298,7 @@ public sealed class WasapiAudioOutput : IDisposable
         }
         finally
         {
-            if (audioStarted && audioClient is not null)
-            {
-                try
-                {
-                    audioClient.Stop();
-                }
-                catch
-                {
-                    // Ignore stop failures during teardown.
-                }
-
-                audioStarted = false;
-            }
-
-            ReleaseComObject(renderClient);
-            ReleaseComObject(audioClient);
-            ReleaseComObject(device);
-            ReleaseComObject(deviceEnumerator);
-
+            loopActive = false;
             if (comInitialized)
             {
                 CoUninitialize();
@@ -205,16 +314,22 @@ public sealed class WasapiAudioOutput : IDisposable
         }
     }
 
-    private void PrimeSilence(IAudioRenderClient renderClient, int frameCount, WasapiFormat format)
+    private static void PrimeSilence(IAudioRenderClient renderClient, int frameCount, WasapiFormat format)
     {
         Marshal.ThrowExceptionForHR(renderClient.GetBuffer(frameCount, out var buffer));
+        var filled = false;
         try
         {
             FillSilence(buffer, frameCount, format);
+            filled = true;
         }
         finally
         {
-            Marshal.ThrowExceptionForHR(renderClient.ReleaseBuffer(frameCount, 0));
+            var releaseHr = renderClient.ReleaseBuffer(frameCount, ResolveReleaseFlags(filled));
+            if (releaseHr < 0 && filled)
+            {
+                Marshal.ThrowExceptionForHR(releaseHr);
+            }
         }
     }
 
@@ -475,6 +590,7 @@ public sealed class WasapiAudioOutput : IDisposable
     [Flags]
     private enum AudioClientStreamFlags : uint
     {
+        EventCallback = 0x00040000,
         NoPersist = 0x00080000
     }
 

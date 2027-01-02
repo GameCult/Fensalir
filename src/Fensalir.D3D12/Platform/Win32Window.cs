@@ -194,6 +194,8 @@ public sealed class Win32Window : IDisposable
 
     public bool IsMinimized => isMinimized;
 
+    public bool IsClosed { get; private set; }
+
     public void SetPointerLock(bool requested)
     {
         pointerLockRequested = requested;
@@ -866,14 +868,14 @@ public sealed class Win32Window : IDisposable
             DispatchMessage(ref message);
         }
 
-        if (GetClientRect(Handle, out var rect))
+        var iconic = Handle != IntPtr.Zero && IsIconic(Handle);
+        if (!IsClosed && !isMinimized && !iconic && Handle != IntPtr.Zero && GetClientRect(Handle, out var rect))
         {
             ClientWidth = Math.Max(1, rect.right - rect.left);
             ClientHeight = Math.Max(1, rect.bottom - rect.top);
         }
 
         var foregroundFocused = Handle != IntPtr.Zero && GetForegroundWindow() == Handle;
-        var iconic = Handle != IntPtr.Zero && IsIconic(Handle);
         var focusUpdate = EvaluatePolledWindowFocus(
             foregroundFocused,
             iconic,
@@ -923,6 +925,8 @@ public sealed class Win32Window : IDisposable
         }
 
         disposed = true;
+        IsClosed = true;
+        suppressQuitOnDestroy = true;
         ResetMouseCapture();
         ReleasePointerLock();
         gamepadPoller.Dispose();
@@ -963,6 +967,7 @@ public sealed class Win32Window : IDisposable
 
     private void OnDestroyed()
     {
+        IsClosed = true;
         ReleasePointerLock();
         if (EvaluateWindowDestroyQuit(ref liveWindowCount, ref destroyCounted) && !suppressQuitOnDestroy)
         {

@@ -224,7 +224,7 @@ public sealed class BindlessHeap : IDisposable
             return;
         }
 
-        RetireResourceSlot(srv.Index);
+        FreeOrRetireResourceSlot(srv.Index);
     }
 
     public void Retire(BindlessUav uav)
@@ -234,7 +234,7 @@ public sealed class BindlessHeap : IDisposable
             return;
         }
 
-        RetireResourceSlot(uav.Index);
+        FreeOrRetireResourceSlot(uav.Index);
     }
 
     public void Retire(BindlessSampler sampler)
@@ -244,7 +244,7 @@ public sealed class BindlessHeap : IDisposable
             return;
         }
 
-        RetireSamplerSlot(sampler.Index);
+        FreeOrRetireSamplerSlot(sampler.Index);
     }
 
     public void RetireResource(IDisposable? resource)
@@ -254,10 +254,20 @@ public sealed class BindlessHeap : IDisposable
             return;
         }
 
+        bool disposeImmediately;
         lock (syncLock)
         {
-            pendingCurrentFrame.Objects.Add(resource);
-            pendingObjectRetirementCount++;
+            disposeImmediately = disposed || !frameEpochActive;
+            if (!disposeImmediately)
+            {
+                pendingCurrentFrame.Objects.Add(resource);
+                pendingObjectRetirementCount++;
+            }
+        }
+
+        if (disposeImmediately)
+        {
+            resource.Dispose();
         }
     }
 
@@ -301,27 +311,7 @@ public sealed class BindlessHeap : IDisposable
                 ReclaimBatchLocked(in batch, ref objectsToDispose);
             }
 
-            if (!pendingCurrentFrame.IsEmpty)
-            {
-                foreach (var slot in pendingCurrentFrame.ResourceSlots)
-                {
-                    ReturnRetiredResourceSlotLocked(slot);
-                }
-
-                foreach (var slot in pendingCurrentFrame.SamplerSlots)
-                {
-                    ReturnRetiredSamplerSlotLocked(slot);
-                }
-
-                if (pendingCurrentFrame.Objects.Count > 0)
-                {
-                    objectsToDispose ??= [];
-                    objectsToDispose.AddRange(pendingCurrentFrame.Objects);
-                    pendingObjectRetirementCount -= pendingCurrentFrame.Objects.Count;
-                }
-
-                pendingCurrentFrame.Clear();
-            }
+            FlushPendingCurrentFrameLocked(ref objectsToDispose);
         }
 
         DisposeObjects(objectsToDispose);
@@ -356,10 +346,41 @@ public sealed class BindlessHeap : IDisposable
 
     internal void DetachRetirementOwner()
     {
+        List<IDisposable>? objectsToDispose = null;
         lock (syncLock)
         {
             frameEpochActive = false;
+            FlushPendingCurrentFrameLocked(ref objectsToDispose);
         }
+
+        DisposeObjects(objectsToDispose);
+    }
+
+    private void FlushPendingCurrentFrameLocked(ref List<IDisposable>? objectsToDispose)
+    {
+        if (pendingCurrentFrame.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var slot in pendingCurrentFrame.ResourceSlots)
+        {
+            ReturnRetiredResourceSlotLocked(slot);
+        }
+
+        foreach (var slot in pendingCurrentFrame.SamplerSlots)
+        {
+            ReturnRetiredSamplerSlotLocked(slot);
+        }
+
+        if (pendingCurrentFrame.Objects.Count > 0)
+        {
+            objectsToDispose ??= [];
+            objectsToDispose.AddRange(pendingCurrentFrame.Objects);
+            pendingObjectRetirementCount -= pendingCurrentFrame.Objects.Count;
+        }
+
+        pendingCurrentFrame.Clear();
     }
 
     internal void SealPendingRetirements(ulong directFenceValue, ID3D12Fence? computeFence, ulong computeFenceValue)
@@ -425,6 +446,7 @@ public sealed class BindlessHeap : IDisposable
     {
         lock (syncLock)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
             uint slot;
             if (freeResources.TryPop(out var recycled))
             {
@@ -480,19 +502,6 @@ public sealed class BindlessHeap : IDisposable
         }
     }
 
-    private void RetireResourceSlot(uint index)
-    {
-        if (index >= MaxResourceDescriptors)
-        {
-            throw new ArgumentOutOfRangeException(nameof(index), index, "Resource descriptor index out of bounds.");
-        }
-
-        lock (syncLock)
-        {
-            RetireResourceSlotLocked(index);
-        }
-    }
-
     private void ReleaseResourceSlotImmediateLocked(uint index)
     {
         if (index >= nextResourceIndex || resourceStates[index] != SlotState.Live)
@@ -534,6 +543,7 @@ public sealed class BindlessHeap : IDisposable
     {
         lock (syncLock)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
             uint slot;
             if (freeSamplers.TryPop(out var recycled))
             {
@@ -586,19 +596,6 @@ public sealed class BindlessHeap : IDisposable
             {
                 ReleaseSamplerSlotImmediateLocked(index);
             }
-        }
-    }
-
-    private void RetireSamplerSlot(uint index)
-    {
-        if (index >= MaxSamplerDescriptors)
-        {
-            throw new ArgumentOutOfRangeException(nameof(index), index, "Sampler descriptor index out of bounds.");
-        }
-
-        lock (syncLock)
-        {
-            RetireSamplerSlotLocked(index);
         }
     }
 

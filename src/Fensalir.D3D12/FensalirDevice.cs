@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
 using SharpGen.Runtime;
 using Vortice.Direct3D;
 using Vortice.Direct3D12;
@@ -50,6 +52,8 @@ public sealed unsafe class FensalirDevice : IDisposable
     private static bool activeGbvEnabled;
     private static int liveDeviceCount;
 
+    private readonly record struct PendingDeviceLost(Result Reason, string Operation);
+
     private readonly IDXGIFactory4? factory;
     private readonly IDXGISwapChain3? swapChain;
     private readonly ID3D12InfoQueue? infoQueue;
@@ -58,6 +62,7 @@ public sealed unsafe class FensalirDevice : IDisposable
     private readonly ID3D12Resource?[] swapChainBuffers = new ID3D12Resource?[SwapChainBufferCount];
     private readonly ID3D12Fence idleFence;
     private readonly AutoResetEvent idleEvent = new(false);
+    private readonly object idleLock = new();
     private ulong idleFenceValue;
 
     private volatile bool isDeviceLost;
@@ -464,18 +469,22 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     public CpuDescriptorHandle GetCurrentRtv()
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         var handle = rtvHeap.GetCPUDescriptorHandleForHeapStart();
         return handle + CurrentBackBufferIndex * (int)rtvDescriptorSize;
     }
 
     public ID3D12Resource GetCurrentRenderTargetResource()
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         if (IsHeadless)
         {
-            return headlessTarget!.Resource;
+            return headlessTarget?.Resource
+                ?? throw new InvalidOperationException("Headless render target is not available.");
         }
 
-        return swapChainBuffers[CurrentBackBufferIndex]!;
+        return swapChainBuffers[CurrentBackBufferIndex]
+            ?? throw new InvalidOperationException("Swap chain back buffer is not available (device lost or resize failed).");
     }
 
     public D3D12TrackedResource GetHeadlessTarget()
@@ -625,6 +634,7 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     public void Present(uint syncInterval = 1)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         if (swapChain is null)
         {
             return;
@@ -650,62 +660,94 @@ public sealed unsafe class FensalirDevice : IDisposable
     {
         width = Math.Max(1u, width);
         height = Math.Max(1u, height);
-        if (width == Width && height == Height)
+
+        ExecuteUnderIdleLock(onDeviceLost =>
         {
-            return;
-        }
-
-        WaitForIdle();
-        Width = width;
-        Height = height;
-
-        captureReadbackBuffer?.Dispose();
-        captureReadbackBuffer = null;
-        captureWidth = 0;
-        captureHeight = 0;
-
-        if (IsHeadless)
-        {
-            headlessTarget?.Dispose();
-            headlessTarget = null;
-            readbackBuffer?.Dispose();
-            readbackBuffer = null;
-            CreateHeadlessResources(width, height);
-            return;
-        }
-
-        for (var i = 0; i < swapChainBuffers.Length; i++)
-        {
-            swapChainBuffers[i]?.Dispose();
-            swapChainBuffers[i] = null;
-        }
-
-        Result hr = swapChain!.ResizeBuffers(SwapChainBufferCount, width, height, BackBufferFormat, SwapChainFlags.None);
-        if (hr.Failure)
-        {
-            if (IsDeviceLostHResult(hr))
+            if (width == Width && height == Height)
             {
-                Result reason = QueryDeviceRemovedReason(Device);
-                LatchDeviceLost(reason.Failure ? reason : hr, "FensalirDevice.Resize");
-                throw new FensalirDeviceLostException(hr, reason, "FensalirDevice.Resize");
+                return;
             }
 
-            hr.CheckError();
-        }
+            WaitForIdleLocked(onDeviceLost);
 
-        AcquireSwapChainBuffers();
+            captureReadbackBuffer?.Dispose();
+            captureReadbackBuffer = null;
+            captureWidth = 0;
+            captureHeight = 0;
+
+            if (IsHeadless)
+            {
+                CreateHeadlessResources(width, height);
+                Width = width;
+                Height = height;
+                return;
+            }
+
+            for (var i = 0; i < swapChainBuffers.Length; i++)
+            {
+                swapChainBuffers[i]?.Dispose();
+                swapChainBuffers[i] = null;
+            }
+
+            Result hr = swapChain!.ResizeBuffers(SwapChainBufferCount, width, height, BackBufferFormat, SwapChainFlags.None);
+            if (hr.Failure)
+            {
+                if (IsDeviceLostHResult(hr))
+                {
+                    Result reason = QueryDeviceRemovedReason(Device);
+                    Result latchedHr = reason.Failure ? reason : hr;
+                    onDeviceLost(latchedHr, "FensalirDevice.Resize");
+                    throw new FensalirDeviceLostException(hr, reason, "FensalirDevice.Resize");
+                }
+
+                try
+                {
+                    AcquireSwapChainBuffers();
+                }
+                catch
+                {
+                    // Leave buffers null if re-acquisition fails; GetCurrentRenderTargetResource guards against null.
+                }
+
+                hr.CheckError();
+            }
+
+            Width = width;
+            Height = height;
+            AcquireSwapChainBuffers();
+        });
     }
 
     /// <summary>
     /// Full GPU idle barrier. Allowed ONLY on shutdown, resize, or explicit headless readback.
     /// </summary>
-    public void WaitForIdle()
+    public void WaitForIdle() =>
+        ExecuteUnderIdleLock(WaitForIdleLocked);
+
+    internal void ExecuteUnderIdleLock(Action<Action<Result, string>> action)
     {
-        WaitQueueIdle(DirectQueue);
-        WaitQueueIdle(ComputeQueue);
+        PendingDeviceLost? pendingDeviceLost = null;
+        try
+        {
+            lock (idleLock)
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+                action((reason, op) => pendingDeviceLost ??= TryLatchDeviceLostState(reason, op));
+            }
+        }
+        finally
+        {
+            InvokePendingDeviceLost(pendingDeviceLost);
+        }
     }
 
-    private void WaitQueueIdle(ID3D12CommandQueue queue)
+    private void WaitForIdleLocked(Action<Result, string> onDeviceLost)
+    {
+        WaitQueueIdleLocked(DirectQueue, onDeviceLost);
+        WaitQueueIdleLocked(ComputeQueue, onDeviceLost);
+    }
+
+    private void WaitQueueIdleLocked(ID3D12CommandQueue queue, Action<Result, string> onDeviceLost)
     {
         var value = ++idleFenceValue;
         queue.Signal(idleFence, value);
@@ -716,7 +758,7 @@ public sealed unsafe class FensalirDevice : IDisposable
             idleEvent,
             DefaultFenceWaitTimeout,
             "FensalirDevice.WaitQueueIdle",
-            LatchDeviceLost);
+            onDeviceLost);
     }
 
     internal static void WaitForFenceBounded(
@@ -724,21 +766,59 @@ public sealed unsafe class FensalirDevice : IDisposable
         ID3D12Fence fence,
         ulong targetValue,
         AutoResetEvent fenceEvent,
-        TimeSpan timeout,
+        string operation,
+        Action<Result, string>? onDeviceLost = null,
+        TimeSpan? timeout = null) =>
+        WaitForFenceBounded(device, fence, targetValue, fenceEvent, timeout, operation, onDeviceLost);
+
+    internal static void WaitForFenceBounded(
+        ID3D12Device? device,
+        ID3D12Fence fence,
+        ulong targetValue,
+        AutoResetEvent fenceEvent,
+        TimeSpan? timeout,
         string operation,
         Action<Result, string>? onDeviceLost = null)
     {
         ArgumentNullException.ThrowIfNull(fence);
         ArgumentNullException.ThrowIfNull(fenceEvent);
-        if (timeout <= TimeSpan.Zero)
+
+        WaitForFenceBoundedCore(
+            () => fence.CompletedValue,
+            (val, handle) => fence.SetEventOnCompletion(val, handle),
+            () => QueryDeviceRemovedReason(device),
+            targetValue,
+            fenceEvent,
+            timeout,
+            operation,
+            onDeviceLost);
+    }
+
+    internal static void WaitForFenceBoundedCore(
+        Func<ulong> getCompletedValue,
+        Action<ulong, IntPtr> setEventOnCompletion,
+        Func<Result> queryDeviceRemovedReason,
+        ulong targetValue,
+        AutoResetEvent fenceEvent,
+        TimeSpan? timeout,
+        string operation,
+        Action<Result, string>? onDeviceLost = null)
+    {
+        ArgumentNullException.ThrowIfNull(getCompletedValue);
+        ArgumentNullException.ThrowIfNull(setEventOnCompletion);
+        ArgumentNullException.ThrowIfNull(queryDeviceRemovedReason);
+        ArgumentNullException.ThrowIfNull(fenceEvent);
+
+        TimeSpan effectiveTimeout = timeout ?? DefaultFenceWaitTimeout;
+        if (effectiveTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "Fence wait timeout must be positive.");
         }
 
-        ulong completed = fence.CompletedValue;
+        ulong completed = getCompletedValue();
         if (completed == ulong.MaxValue)
         {
-            Result reason = QueryDeviceRemovedReason(device);
+            Result reason = queryDeviceRemovedReason();
             Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
             onDeviceLost?.Invoke(hr, operation);
             throw new FensalirDeviceLostException(hr, reason, operation);
@@ -749,30 +829,75 @@ public sealed unsafe class FensalirDevice : IDisposable
             return;
         }
 
-        try
+        var stopwatch = Stopwatch.StartNew();
+        while (true)
         {
-            fence.SetEventOnCompletion(targetValue, fenceEvent.SafeWaitHandle.DangerousGetHandle());
-        }
-        catch (SharpGenException ex) when (IsDeviceLostHResult(ex.ResultCode) || fence.CompletedValue == ulong.MaxValue)
-        {
-            Result reason = QueryDeviceRemovedReason(device);
-            Result hr = reason.Failure ? reason : ex.ResultCode;
-            onDeviceLost?.Invoke(hr, operation);
-            throw new FensalirDeviceLostException(hr, reason, operation, innerException: ex);
+            TimeSpan remaining = effectiveTimeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            SafeWaitHandle waitHandle = fenceEvent.SafeWaitHandle;
+            bool addedRef = false;
+            try
+            {
+                waitHandle.DangerousAddRef(ref addedRef);
+                setEventOnCompletion(targetValue, waitHandle.DangerousGetHandle());
+            }
+            catch (SharpGenException ex) when (IsDeviceLostHResult(ex.ResultCode) || getCompletedValue() == ulong.MaxValue)
+            {
+                Result reason = queryDeviceRemovedReason();
+                Result hr = reason.Failure ? reason : ex.ResultCode;
+                onDeviceLost?.Invoke(hr, operation);
+                throw new FensalirDeviceLostException(hr, reason, operation, innerException: ex);
+            }
+            finally
+            {
+                if (addedRef)
+                {
+                    waitHandle.DangerousRelease();
+                }
+            }
+
+            int waitMs = (int)Math.Clamp(Math.Ceiling(remaining.TotalMilliseconds), 1.0, int.MaxValue);
+            bool signaled = fenceEvent.WaitOne(waitMs);
+            completed = getCompletedValue();
+            if (completed == ulong.MaxValue)
+            {
+                Result reason = queryDeviceRemovedReason();
+                Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
+                onDeviceLost?.Invoke(hr, operation);
+                throw new FensalirDeviceLostException(hr, reason, operation);
+            }
+
+            if (completed >= targetValue)
+            {
+                return;
+            }
+
+            if (!signaled && stopwatch.Elapsed >= effectiveTimeout)
+            {
+                break;
+            }
         }
 
-        bool signaled = fenceEvent.WaitOne(timeout);
-        completed = fence.CompletedValue;
-        if (!signaled || completed == ulong.MaxValue || completed < targetValue)
+        // Final re-check after deadline expiration to close any completion race.
+        completed = getCompletedValue();
+        if (completed != ulong.MaxValue && completed >= targetValue)
         {
-            Result reason = QueryDeviceRemovedReason(device);
+            return;
+        }
+
+        {
+            Result reason = queryDeviceRemovedReason();
             Result hr = reason.Failure
                 ? reason
                 : (completed == ulong.MaxValue ? Vortice.DXGI.ResultCode.DeviceRemoved : WaitTimeoutHResult);
             onDeviceLost?.Invoke(hr, operation);
-            string detail = !signaled
-                ? $"Timed out after {timeout.TotalMilliseconds:0.###} ms waiting for fence value {targetValue} (completed={completed}) during '{operation}' (DeviceRemovedReason={reason})."
-                : $"Fence wait failed (completed={completed}, target={targetValue}) during '{operation}' (DeviceRemovedReason={reason}).";
+            string detail = completed == ulong.MaxValue
+                ? $"Fence wait failed (completed={completed}, target={targetValue}) during '{operation}' (DeviceRemovedReason={reason})."
+                : $"Timed out after {effectiveTimeout.TotalMilliseconds:0.###} ms waiting for fence value {targetValue} (completed={completed}) during '{operation}' (DeviceRemovedReason={reason}).";
             throw new FensalirDeviceLostException(hr, reason, operation, detail);
         }
     }
@@ -804,23 +929,34 @@ public sealed unsafe class FensalirDevice : IDisposable
         hr == Vortice.DXGI.ResultCode.DeviceHung ||
         hr == Vortice.DXGI.ResultCode.DriverInternalError;
 
-    private void LatchDeviceLost(Result reason, string operation)
+    private PendingDeviceLost? TryLatchDeviceLostState(Result reason, string operation)
     {
         if (Interlocked.Exchange(ref deviceLostRaised, 1) == 0)
         {
             Volatile.Write(ref deviceRemovedReasonCode, reason.Code);
             isDeviceLost = true;
-            DeviceLost?.Invoke(reason, operation);
+            return new PendingDeviceLost(reason, operation);
         }
-        else
+
+        var spinner = new SpinWait();
+        while (!isDeviceLost)
         {
-            var spinner = new SpinWait();
-            while (!isDeviceLost)
-            {
-                spinner.SpinOnce();
-            }
+            spinner.SpinOnce();
+        }
+
+        return null;
+    }
+
+    private void InvokePendingDeviceLost(PendingDeviceLost? pending)
+    {
+        if (pending is { } latched)
+        {
+            DeviceLost?.Invoke(latched.Reason, latched.Operation);
         }
     }
+
+    private void LatchDeviceLost(Result reason, string operation) =>
+        InvokePendingDeviceLost(TryLatchDeviceLostState(reason, operation));
 
     /// <summary>
     /// Drains any D3D12 debug layer validation errors/corruption messages recorded since the last call.
@@ -864,18 +1000,35 @@ public sealed unsafe class FensalirDevice : IDisposable
             texDesc,
             ResourceStates.RenderTarget,
             clearValue);
-        headlessTarget = new D3D12TrackedResource(targetResource, ResourceStates.RenderTarget, "Fensalir.HeadlessTarget");
-        Device.CreateRenderTargetView(targetResource, null, rtvHeap.GetCPUDescriptorHandleForHeapStart());
+        var newTarget = new D3D12TrackedResource(targetResource, ResourceStates.RenderTarget, "Fensalir.HeadlessTarget");
 
         var unalignedRowPitch = (ulong)width * 4UL;
-        readbackRowPitch = (unalignedRowPitch + 255UL) & ~255UL;
-        readbackSizeBytes = readbackRowPitch * height;
-        readbackBuffer = Device.CreateCommittedResource(
-            HeapType.Readback,
-            ResourceDescription.Buffer(readbackSizeBytes),
-            ResourceStates.CopyDest,
-            null);
-        readbackBuffer.Name = "Fensalir.HeadlessReadback";
+        var newReadbackRowPitch = (unalignedRowPitch + 255UL) & ~255UL;
+        var newReadbackSizeBytes = newReadbackRowPitch * height;
+        ID3D12Resource? newReadback = null;
+        try
+        {
+            newReadback = Device.CreateCommittedResource(
+                HeapType.Readback,
+                ResourceDescription.Buffer(newReadbackSizeBytes),
+                ResourceStates.CopyDest,
+                null);
+            newReadback.Name = "Fensalir.HeadlessReadback";
+        }
+        catch
+        {
+            newReadback?.Dispose();
+            newTarget.Dispose();
+            throw;
+        }
+
+        headlessTarget?.Dispose();
+        readbackBuffer?.Dispose();
+        headlessTarget = newTarget;
+        readbackBuffer = newReadback;
+        readbackRowPitch = newReadbackRowPitch;
+        readbackSizeBytes = newReadbackSizeBytes;
+        Device.CreateRenderTargetView(targetResource, null, rtvHeap.GetCPUDescriptorHandleForHeapStart());
     }
 
     private void AcquireSwapChainBuffers()
@@ -898,38 +1051,46 @@ public sealed unsafe class FensalirDevice : IDisposable
             return;
         }
 
+        PendingDeviceLost? pendingDeviceLost = null;
         try
         {
-            try
+            lock (idleLock)
             {
-                WaitForIdle();
-            }
-            catch
-            {
-                // Device may already be lost during teardown.
-            }
+                try
+                {
+                    WaitForIdleLocked((reason, op) => pendingDeviceLost ??= TryLatchDeviceLostState(reason, op));
+                }
+                catch
+                {
+                    // Device may already be lost during teardown.
+                }
 
-            headlessTarget?.Dispose();
-            readbackBuffer?.Dispose();
-            captureReadbackBuffer?.Dispose();
-            for (var i = 0; i < swapChainBuffers.Length; i++)
-            {
-                swapChainBuffers[i]?.Dispose();
-                swapChainBuffers[i] = null;
-            }
+                headlessTarget?.Dispose();
+                headlessTarget = null;
+                readbackBuffer?.Dispose();
+                readbackBuffer = null;
+                captureReadbackBuffer?.Dispose();
+                captureReadbackBuffer = null;
+                for (var i = 0; i < swapChainBuffers.Length; i++)
+                {
+                    swapChainBuffers[i]?.Dispose();
+                    swapChainBuffers[i] = null;
+                }
 
-            idleFence.Dispose();
-            idleEvent.Dispose();
-            rtvHeap.Dispose();
-            swapChain?.Dispose();
-            factory?.Dispose();
-            infoQueue?.Dispose();
-            ComputeQueue.Dispose();
-            DirectQueue.Dispose();
-            Device.Dispose();
+                idleFence.Dispose();
+                idleEvent.Dispose();
+                rtvHeap.Dispose();
+                swapChain?.Dispose();
+                factory?.Dispose();
+                infoQueue?.Dispose();
+                ComputeQueue.Dispose();
+                DirectQueue.Dispose();
+                Device.Dispose();
+            }
         }
         finally
         {
+            InvokePendingDeviceLost(pendingDeviceLost);
             Interlocked.Decrement(ref liveDeviceCount);
         }
     }

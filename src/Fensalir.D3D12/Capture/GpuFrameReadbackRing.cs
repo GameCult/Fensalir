@@ -308,6 +308,56 @@ public sealed class GpuFrameReadbackRing : IDisposable
     }
 
     /// <summary>
+    /// Cancels a recorded but unsubmitted capture ticket, transitioning its slot from
+    /// <see cref="SlotState.AwaitingSignal"/> back to <see cref="SlotState.Empty"/> so aborted
+    /// command-list recordings never wedge the ring.
+    /// </summary>
+    public void CancelCapture(ReadbackTicket ticket)
+    {
+        EnsureReady();
+
+        if ((uint)ticket.SlotIndex >= (uint)_slots.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(ticket), ticket, "ReadbackTicket slot index is out of range.");
+        }
+
+        ReadbackSlot slot = _slots[ticket.SlotIndex];
+        if (slot.Generation != ticket.Generation || slot.State != SlotState.AwaitingSignal)
+        {
+            throw new InvalidOperationException(
+                $"ReadbackTicket (slot={ticket.SlotIndex}, gen={ticket.Generation}) is not awaiting submission (state={slot.State}, currentGen={slot.Generation}).");
+        }
+
+        slot.Generation++;
+        slot.State = SlotState.Empty;
+        slot.FenceValue = 0;
+        slot.Meta = default;
+
+        if (_occupiedCount > 0)
+        {
+            int lastOccupied = (_tail - 1 + _slots.Length) % _slots.Length;
+            if (ticket.SlotIndex == lastOccupied)
+            {
+                while (_occupiedCount > 0)
+                {
+                    int prev = (_tail - 1 + _slots.Length) % _slots.Length;
+                    if (_slots[prev].State != SlotState.Empty)
+                    {
+                        break;
+                    }
+
+                    _tail = prev;
+                    _occupiedCount--;
+                }
+            }
+            else if (ticket.SlotIndex == _head)
+            {
+                SkipLeadingEmptySlots();
+            }
+        }
+    }
+
+    /// <summary>
     /// Drains all completed readback slots in strict FIFO order without blocking.
     /// </summary>
     public int DrainCompleted(CapturedFrameHandler handler)
@@ -319,6 +369,12 @@ public sealed class GpuFrameReadbackRing : IDisposable
         int drained = 0;
         while (_occupiedCount > 0)
         {
+            SkipLeadingEmptySlots();
+            if (_occupiedCount == 0)
+            {
+                break;
+            }
+
             ulong completed = _fence.CompletedValue;
             if (completed == ulong.MaxValue)
             {
@@ -352,6 +408,12 @@ public sealed class GpuFrameReadbackRing : IDisposable
         int drained = 0;
         while (_occupiedCount > 0)
         {
+            SkipLeadingEmptySlots();
+            if (_occupiedCount == 0)
+            {
+                break;
+            }
+
             ulong completed = _fence.CompletedValue;
             if (completed == ulong.MaxValue)
             {
@@ -384,6 +446,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
         ArgumentNullException.ThrowIfNull(handler);
         CapturePixelFormat fmt = RequireCapturePixelFormat();
 
+        SkipLeadingEmptySlots();
         if (_occupiedCount == 0)
         {
             return false;
@@ -402,6 +465,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
         EnsureReady();
         ArgumentNullException.ThrowIfNull(handler);
 
+        SkipLeadingEmptySlots();
         if (_occupiedCount == 0)
         {
             return false;
@@ -426,6 +490,12 @@ public sealed class GpuFrameReadbackRing : IDisposable
         int drained = 0;
         while (_occupiedCount > 0)
         {
+            SkipLeadingEmptySlots();
+            if (_occupiedCount == 0)
+            {
+                break;
+            }
+
             WaitForHeadSlotFence();
             DrainHeadSlot(fmt, handler);
             drained++;
@@ -446,6 +516,12 @@ public sealed class GpuFrameReadbackRing : IDisposable
         int drained = 0;
         while (_occupiedCount > 0)
         {
+            SkipLeadingEmptySlots();
+            if (_occupiedCount == 0)
+            {
+                break;
+            }
+
             WaitForHeadSlotFence();
             DrainHeadSlotRaw(handler);
             drained++;
@@ -761,5 +837,15 @@ public sealed class GpuFrameReadbackRing : IDisposable
         slot.Meta = default;
         _head = (_head + 1) % _slots.Length;
         _occupiedCount--;
+        SkipLeadingEmptySlots();
+    }
+
+    private void SkipLeadingEmptySlots()
+    {
+        while (_occupiedCount > 0 && _slots[_head].State == SlotState.Empty)
+        {
+            _head = (_head + 1) % _slots.Length;
+            _occupiedCount--;
+        }
     }
 }

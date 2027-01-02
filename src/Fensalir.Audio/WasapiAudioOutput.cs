@@ -13,14 +13,27 @@ public sealed class WasapiAudioOutput : IDisposable
     internal const int AudclntEResourcesInvalidated = unchecked((int)0x88890026);
     internal const int AudclntEServiceNotRunning = unchecked((int)0x88890010);
     internal const int AudclntEEndpointCreateFailed = unchecked((int)0x8889000F);
+    internal const int AudclntEDeviceInUse = unchecked((int)0x8889000A);
+    internal const int AudclntEUnsupportedFormat = unchecked((int)0x88890008);
+    internal const int ErrorNotFound = unchecked((int)0x80070490);
+    internal const int RpcSServerUnavailable = unchecked((int)0x800706BA);
+    internal const int RpcEDisconnected = unchecked((int)0x80010108);
     internal const uint AudclntBufferFlagsSilent = 0x2u;
+
+    private const int InitialRetryDelayMs = 50;
+    private const int MaxRetryDelayMs = 2000;
 
     private readonly AudioMixer mixer;
     private readonly Thread? thread;
     private readonly ManualResetEvent? stopEvent;
+    private readonly AutoResetEvent? deviceChangedEvent;
+    private readonly object deviceChangedSync = new();
+    private bool deviceChangedDisposed;
     private float[] scratch = [];
     private string? lastError;
     private int outputSampleRate;
+    private int defaultDeviceChangePending;
+    private string? activeDeviceId;
     private volatile bool running;
     private volatile bool loopActive;
     private int disposed;
@@ -37,6 +50,7 @@ public sealed class WasapiAudioOutput : IDisposable
         }
 
         stopEvent = new ManualResetEvent(false);
+        deviceChangedEvent = new AutoResetEvent(false);
         running = true;
         loopActive = true;
         thread = new Thread(AudioThread)
@@ -65,7 +79,12 @@ public sealed class WasapiAudioOutput : IDisposable
         AudclntEDeviceInvalidated or
         AudclntEResourcesInvalidated or
         AudclntEServiceNotRunning or
-        AudclntEEndpointCreateFailed;
+        AudclntEEndpointCreateFailed or
+        AudclntEDeviceInUse or
+        AudclntEUnsupportedFormat or
+        ErrorNotFound or
+        RpcSServerUnavailable or
+        RpcEDisconnected;
 
     internal static uint ResolveReleaseFlags(bool filled) =>
         filled ? 0u : AudclntBufferFlagsSilent;
@@ -84,6 +103,11 @@ public sealed class WasapiAudioOutput : IDisposable
         if (joined)
         {
             stopEvent?.Dispose();
+            lock (deviceChangedSync)
+            {
+                deviceChangedDisposed = true;
+                deviceChangedEvent?.Dispose();
+            }
         }
     }
 
@@ -107,11 +131,15 @@ public sealed class WasapiAudioOutput : IDisposable
             comInitialized = true;
             var enumeratorType = Type.GetTypeFromCLSID(MMDeviceEnumeratorClsid, throwOnError: true)
                 ?? throw new InvalidOperationException("MMDeviceEnumerator COM type is not available.");
+            var notificationClient = new EndpointNotificationClient(this);
+            var retryDelayMs = InitialRetryDelayMs;
 
             while (running)
             {
                 var shouldRetry = false;
+                var immediateReconnect = false;
                 var audioStarted = false;
+                var notificationRegistered = false;
                 IMMDeviceEnumerator? deviceEnumerator = null;
                 IMMDevice? device = null;
                 IAudioClient? audioClient = null;
@@ -122,7 +150,15 @@ public sealed class WasapiAudioOutput : IDisposable
                 {
                     deviceEnumerator = (IMMDeviceEnumerator)(Activator.CreateInstance(enumeratorType)
                         ?? throw new InvalidOperationException("Failed to create MMDeviceEnumerator."));
+                    if (deviceEnumerator.RegisterEndpointNotificationCallback(notificationClient) >= 0)
+                    {
+                        notificationRegistered = true;
+                    }
+
+                    Volatile.Write(ref defaultDeviceChangePending, 0);
                     Marshal.ThrowExceptionForHR(deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Console, out device));
+                    Volatile.Write(ref activeDeviceId, TryGetDeviceId(device));
+
                     var audioClientId = typeof(IAudioClient).GUID;
                     Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out var audioClientObject));
                     audioClient = (IAudioClient)audioClientObject;
@@ -130,6 +166,11 @@ public sealed class WasapiAudioOutput : IDisposable
                     try
                     {
                         var format = WasapiFormat.FromPointer(mixFormatPointer);
+                        if (!running)
+                        {
+                            break;
+                        }
+
                         OutputSampleRate = format.SampleRate;
                         mixer.SetSampleRate(format.SampleRate);
 
@@ -158,11 +199,7 @@ public sealed class WasapiAudioOutput : IDisposable
                             {
                                 bufferReadyEvent.Dispose();
                                 bufferReadyEvent = null;
-                                ReleaseComObject(audioClient);
-                                audioClient = null;
-                                Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out audioClientObject));
-                                audioClient = (IAudioClient)audioClientObject;
-                                initHr = -1;
+                                initHr = setEventHr;
                             }
                         }
 
@@ -172,6 +209,13 @@ public sealed class WasapiAudioOutput : IDisposable
                             {
                                 Marshal.ThrowExceptionForHR(initHr);
                             }
+
+                            // Release and re-activate a fresh IAudioClient before falling back to polled Initialize,
+                            // because calling Initialize twice on the same IAudioClient is forbidden by WASAPI.
+                            ReleaseComObject(audioClient);
+                            audioClient = null;
+                            Marshal.ThrowExceptionForHR(device.Activate(ref audioClientId, ClsCtx.All, IntPtr.Zero, out audioClientObject));
+                            audioClient = (IAudioClient)audioClientObject;
 
                             Marshal.ThrowExceptionForHR(audioClient.Initialize(
                                 AudioClientShareMode.Shared,
@@ -195,19 +239,37 @@ public sealed class WasapiAudioOutput : IDisposable
 
                         Marshal.ThrowExceptionForHR(audioClient.Start());
                         audioStarted = true;
+                        retryDelayMs = InitialRetryDelayMs;
                         LastError = null;
                         Console.WriteLine($"Fensalir WASAPI audio started: {format.SampleRate} Hz, {format.Channels} channels, {format.BitsPerSample}-bit {format.SampleKind} ({(eventDriven ? "event-driven" : "polled")}).");
 
-                        WaitHandle[]? waitHandles = eventDriven && bufferReadyEvent is not null && stopEvent is not null
-                            ? [bufferReadyEvent, stopEvent]
+                        WaitHandle[]? eventWaitHandles = eventDriven && bufferReadyEvent is not null && stopEvent is not null
+                            ? (deviceChangedEvent is not null
+                                ? [bufferReadyEvent, stopEvent, deviceChangedEvent]
+                                : [bufferReadyEvent, stopEvent])
+                            : null;
+                        WaitHandle[]? polledWaitHandles = eventWaitHandles is null && stopEvent is not null && deviceChangedEvent is not null
+                            ? [stopEvent, deviceChangedEvent]
                             : null;
 
                         while (running)
                         {
+                            if (Volatile.Read(ref defaultDeviceChangePending) != 0)
+                            {
+                                shouldRetry = running;
+                                immediateReconnect = true;
+                                break;
+                            }
+
                             Marshal.ThrowExceptionForHR(audioClient.GetCurrentPadding(out var padding));
                             var availableFrames = bufferFrameCount - padding;
                             if (availableFrames > 0)
                             {
+                                if (!running)
+                                {
+                                    break;
+                                }
+
                                 Marshal.ThrowExceptionForHR(renderClient.GetBuffer(availableFrames, out var buffer));
                                 var filled = false;
                                 try
@@ -225,9 +287,13 @@ public sealed class WasapiAudioOutput : IDisposable
                                 }
                             }
 
-                            if (waitHandles is not null)
+                            if (eventWaitHandles is not null)
                             {
-                                WaitHandle.WaitAny(waitHandles, 20);
+                                WaitHandle.WaitAny(eventWaitHandles, 20);
+                            }
+                            else if (polledWaitHandles is not null)
+                            {
+                                WaitHandle.WaitAny(polledWaitHandles, 4);
                             }
                             else if (stopEvent is not null)
                             {
@@ -256,6 +322,12 @@ public sealed class WasapiAudioOutput : IDisposable
                     Console.WriteLine($"Fensalir WASAPI audio device lost (0x{ex.HResult:X8}), retrying: {ex.Message}");
                     shouldRetry = running;
                 }
+                catch (NotSupportedException ex)
+                {
+                    LastError = ex.Message;
+                    Console.WriteLine($"Fensalir WASAPI mix format transiently unsupported, retrying: {ex.Message}");
+                    shouldRetry = running;
+                }
                 catch (Exception ex)
                 {
                     LastError = ex.Message;
@@ -264,6 +336,20 @@ public sealed class WasapiAudioOutput : IDisposable
                 }
                 finally
                 {
+                    Volatile.Write(ref activeDeviceId, null);
+
+                    if (notificationRegistered && deviceEnumerator is not null)
+                    {
+                        try
+                        {
+                            deviceEnumerator.UnregisterEndpointNotificationCallback(notificationClient);
+                        }
+                        catch
+                        {
+                            // Ignore unregistration failures during teardown.
+                        }
+                    }
+
                     if (audioStarted && audioClient is not null)
                     {
                         try
@@ -287,7 +373,15 @@ public sealed class WasapiAudioOutput : IDisposable
 
                 if (shouldRetry && running)
                 {
-                    stopEvent?.WaitOne(250);
+                    if (immediateReconnect)
+                    {
+                        retryDelayMs = InitialRetryDelayMs;
+                    }
+                    else
+                    {
+                        stopEvent?.WaitOne(retryDelayMs);
+                        retryDelayMs = Math.Min(MaxRetryDelayMs, retryDelayMs * 2);
+                    }
                 }
             }
         }
@@ -302,6 +396,57 @@ public sealed class WasapiAudioOutput : IDisposable
             if (comInitialized)
             {
                 CoUninitialize();
+            }
+        }
+    }
+
+    private static string? TryGetDeviceId(IMMDevice device)
+    {
+        if (device.GetId(out var idPointer) < 0 || idPointer == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Marshal.PtrToStringUni(idPointer);
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(idPointer);
+        }
+    }
+
+    private void OnDefaultDeviceChanged(EDataFlow flow, ERole role, IntPtr defaultDeviceIdPointer)
+    {
+        if (!running || flow != EDataFlow.Render || role != ERole.Console)
+        {
+            return;
+        }
+
+        var nextId = defaultDeviceIdPointer != IntPtr.Zero
+            ? Marshal.PtrToStringUni(defaultDeviceIdPointer)
+            : null;
+        var currentId = Volatile.Read(ref activeDeviceId);
+        if (currentId is not null && nextId is not null &&
+            string.Equals(currentId, nextId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        Volatile.Write(ref defaultDeviceChangePending, 1);
+        lock (deviceChangedSync)
+        {
+            if (!deviceChangedDisposed)
+            {
+                try
+                {
+                    deviceChangedEvent?.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Belt-and-suspenders: never let an exception escape across the COM callback boundary.
+                }
             }
         }
     }
@@ -335,6 +480,12 @@ public sealed class WasapiAudioOutput : IDisposable
 
     private void FillBuffer(IntPtr buffer, int frameCount, WasapiFormat format)
     {
+        if (!running)
+        {
+            FillSilence(buffer, frameCount, format);
+            return;
+        }
+
         var needed = frameCount * 2;
         if (scratch.Length < needed)
         {
@@ -347,16 +498,16 @@ public sealed class WasapiAudioOutput : IDisposable
         switch (format.SampleKind)
         {
             case WasapiSampleKind.Float32:
-                FillFloat32(buffer, mixed, frameCount, format.Channels);
+                FillFloat32(buffer, mixed, frameCount, format.Channels, format.BlockAlign);
                 break;
             case WasapiSampleKind.Pcm16:
-                FillPcm16(buffer, mixed, frameCount, format.Channels);
+                FillPcm16(buffer, mixed, frameCount, format.Channels, format.BlockAlign);
                 break;
             case WasapiSampleKind.Pcm24:
-                FillPcm24(buffer, mixed, frameCount, format.Channels);
+                FillPcm24(buffer, mixed, frameCount, format.Channels, format.BlockAlign);
                 break;
             case WasapiSampleKind.Pcm32:
-                FillPcm32(buffer, mixed, frameCount, format.Channels);
+                FillPcm32(buffer, mixed, frameCount, format.Channels, format.BlockAlign);
                 break;
             default:
                 FillSilence(buffer, frameCount, format);
@@ -364,42 +515,74 @@ public sealed class WasapiAudioOutput : IDisposable
         }
     }
 
-    internal static unsafe void FillFloat32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static void FillFloat32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels) =>
+        FillFloat32(buffer, mixed, frameCount, channels, channels * sizeof(float));
+
+    internal static unsafe void FillFloat32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels, int blockAlign)
     {
-        var output = (float*)buffer;
+        var writtenBytes = ValidateFrameStride(channels, sizeof(float), blockAlign);
+        var paddingBytes = blockAlign - writtenBytes;
+        var framePtr = (byte*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
         {
             var left = mixed[frame * 2];
             var right = mixed[frame * 2 + 1];
+            var output = (float*)framePtr;
             for (var channel = 0; channel < channels; channel++)
             {
-                *output++ = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
+                output[channel] = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
             }
+
+            if (paddingBytes > 0)
+            {
+                new Span<byte>(framePtr + writtenBytes, paddingBytes).Clear();
+            }
+
+            framePtr += blockAlign;
         }
     }
 
-    internal static unsafe void FillPcm16(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static void FillPcm16(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels) =>
+        FillPcm16(buffer, mixed, frameCount, channels, channels * sizeof(short));
+
+    internal static unsafe void FillPcm16(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels, int blockAlign)
     {
-        var output = (short*)buffer;
+        var writtenBytes = ValidateFrameStride(channels, sizeof(short), blockAlign);
+        var paddingBytes = blockAlign - writtenBytes;
+        var framePtr = (byte*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
         {
             var left = mixed[frame * 2];
             var right = mixed[frame * 2 + 1];
+            var output = (short*)framePtr;
             for (var channel = 0; channel < channels; channel++)
             {
                 var sample = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
-                *output++ = (short)Math.Clamp(Math.Round(sample * 32767.0), short.MinValue, short.MaxValue);
+                output[channel] = (short)Math.Clamp(Math.Round(sample * 32767.0), short.MinValue, short.MaxValue);
             }
+
+            if (paddingBytes > 0)
+            {
+                new Span<byte>(framePtr + writtenBytes, paddingBytes).Clear();
+            }
+
+            framePtr += blockAlign;
         }
     }
 
-    internal static unsafe void FillPcm24(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static void FillPcm24(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels) =>
+        FillPcm24(buffer, mixed, frameCount, channels, channels * 3);
+
+    internal static unsafe void FillPcm24(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels, int blockAlign)
     {
-        var output = (byte*)buffer;
+        var writtenBytes = ValidateFrameStride(channels, 3, blockAlign);
+        var paddingBytes = blockAlign - writtenBytes;
+        var framePtr = (byte*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
         {
             var left = mixed[frame * 2];
             var right = mixed[frame * 2 + 1];
+            var output = framePtr;
             for (var channel = 0; channel < channels; channel++)
             {
                 var sample = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
@@ -408,22 +591,57 @@ public sealed class WasapiAudioOutput : IDisposable
                 *output++ = (byte)(v >> 8);
                 *output++ = (byte)(v >> 16);
             }
+
+            if (paddingBytes > 0)
+            {
+                new Span<byte>(framePtr + writtenBytes, paddingBytes).Clear();
+            }
+
+            framePtr += blockAlign;
         }
     }
 
-    internal static unsafe void FillPcm32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels)
+    internal static void FillPcm32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels) =>
+        FillPcm32(buffer, mixed, frameCount, channels, channels * sizeof(int));
+
+    internal static unsafe void FillPcm32(IntPtr buffer, ReadOnlySpan<float> mixed, int frameCount, int channels, int blockAlign)
     {
-        var output = (int*)buffer;
+        var writtenBytes = ValidateFrameStride(channels, sizeof(int), blockAlign);
+        var paddingBytes = blockAlign - writtenBytes;
+        var framePtr = (byte*)buffer;
         for (var frame = 0; frame < frameCount; frame++)
         {
             var left = mixed[frame * 2];
             var right = mixed[frame * 2 + 1];
+            var output = (int*)framePtr;
             for (var channel = 0; channel < channels; channel++)
             {
                 var sample = SanitizeOutputSample(SampleForChannel(left, right, channel, channels));
-                *output++ = (int)Math.Clamp(Math.Round(sample * (double)int.MaxValue), int.MinValue, int.MaxValue);
+                output[channel] = (int)Math.Clamp(Math.Round(sample * (double)int.MaxValue), int.MinValue, int.MaxValue);
             }
+
+            if (paddingBytes > 0)
+            {
+                new Span<byte>(framePtr + writtenBytes, paddingBytes).Clear();
+            }
+
+            framePtr += blockAlign;
         }
+    }
+
+    private static int ValidateFrameStride(int channels, int bytesPerSample, int blockAlign)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(channels);
+        var writtenBytes = checked(channels * bytesPerSample);
+        if (blockAlign < writtenBytes)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(blockAlign),
+                blockAlign,
+                $"BlockAlign ({blockAlign}) cannot be smaller than frame sample bytes ({writtenBytes}).");
+        }
+
+        return writtenBytes;
     }
 
     private static float SanitizeOutputSample(float s) =>
@@ -596,14 +814,76 @@ public sealed class WasapiAudioOutput : IDisposable
 
     private static readonly Guid MMDeviceEnumeratorClsid = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PropertyKey
+    {
+        public Guid FmtId;
+        public uint Pid;
+    }
+
+    private sealed class EndpointNotificationClient(WasapiAudioOutput owner) : IMMNotificationClient
+    {
+        private readonly WeakReference<WasapiAudioOutput> ownerRef = new(owner);
+
+        public int OnDeviceStateChanged(IntPtr deviceId, uint newState) => 0;
+
+        public int OnDeviceAdded(IntPtr deviceId) => 0;
+
+        public int OnDeviceRemoved(IntPtr deviceId) => 0;
+
+        public int OnDefaultDeviceChanged(EDataFlow flow, ERole role, IntPtr defaultDeviceId)
+        {
+            if (ownerRef.TryGetTarget(out var target))
+            {
+                target.OnDefaultDeviceChanged(flow, role, defaultDeviceId);
+            }
+
+            return 0;
+        }
+
+        public int OnPropertyValueChanged(IntPtr deviceId, PropertyKey key) => 0;
+    }
+
+    [ComImport]
+    [Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMNotificationClient
+    {
+        [PreserveSig]
+        int OnDeviceStateChanged(IntPtr deviceId, uint newState);
+
+        [PreserveSig]
+        int OnDeviceAdded(IntPtr deviceId);
+
+        [PreserveSig]
+        int OnDeviceRemoved(IntPtr deviceId);
+
+        [PreserveSig]
+        int OnDefaultDeviceChanged(EDataFlow flow, ERole role, IntPtr defaultDeviceId);
+
+        [PreserveSig]
+        int OnPropertyValueChanged(IntPtr deviceId, PropertyKey key);
+    }
+
     [ComImport]
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceEnumerator
     {
+        [PreserveSig]
         int EnumAudioEndpoints(EDataFlow dataFlow, uint stateMask, out IntPtr devices);
 
+        [PreserveSig]
         int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice endpoint);
+
+        [PreserveSig]
+        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+
+        [PreserveSig]
+        int RegisterEndpointNotificationCallback(IMMNotificationClient client);
+
+        [PreserveSig]
+        int UnregisterEndpointNotificationCallback(IMMNotificationClient client);
     }
 
     [ComImport]
@@ -611,7 +891,17 @@ public sealed class WasapiAudioOutput : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDevice
     {
+        [PreserveSig]
         int Activate(ref Guid iid, ClsCtx clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object interfaceObject);
+
+        [PreserveSig]
+        int OpenPropertyStore(uint stgmAccess, out IntPtr properties);
+
+        [PreserveSig]
+        int GetId(out IntPtr idPointer);
+
+        [PreserveSig]
+        int GetState(out uint state);
     }
 
     [ComImport]
@@ -619,28 +909,40 @@ public sealed class WasapiAudioOutput : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioClient
     {
+        [PreserveSig]
         int Initialize(AudioClientShareMode shareMode, AudioClientStreamFlags streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr audioSessionGuid);
 
+        [PreserveSig]
         int GetBufferSize(out int bufferFrameCount);
 
+        [PreserveSig]
         int GetStreamLatency(out long latency);
 
+        [PreserveSig]
         int GetCurrentPadding(out int paddingFrameCount);
 
+        [PreserveSig]
         int IsFormatSupported(AudioClientShareMode shareMode, IntPtr format, out IntPtr closestMatch);
 
+        [PreserveSig]
         int GetMixFormat(out IntPtr deviceFormat);
 
+        [PreserveSig]
         int GetDevicePeriod(out long defaultDevicePeriod, out long minimumDevicePeriod);
 
+        [PreserveSig]
         int Start();
 
+        [PreserveSig]
         int Stop();
 
+        [PreserveSig]
         int Reset();
 
+        [PreserveSig]
         int SetEventHandle(IntPtr eventHandle);
 
+        [PreserveSig]
         int GetService(ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object serviceInterface);
     }
 
@@ -649,8 +951,10 @@ public sealed class WasapiAudioOutput : IDisposable
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioRenderClient
     {
+        [PreserveSig]
         int GetBuffer(int numFramesRequested, out IntPtr dataBuffer);
 
+        [PreserveSig]
         int ReleaseBuffer(int numFramesWritten, uint flags);
     }
 }

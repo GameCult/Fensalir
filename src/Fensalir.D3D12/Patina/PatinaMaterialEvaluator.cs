@@ -225,7 +225,8 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
             effectiveGraph,
             instance.Resolution,
             overrides?.ScalarOverrides,
-            overrides?.ColorOverrides);
+            overrides?.ColorOverrides,
+            overrides?.SeedOverrides);
 
         return EvaluatePlan(
             cmd,
@@ -1261,33 +1262,25 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
     {
         var inH = inputs["h"];
         var outH = outputs["out"];
-        var outRange = outputs["range"];
+        var hasRange = outputs.TryGetValue("range", out var outRange);
 
         if (inH.IsConst)
         {
-            TransitionForWrite(cmd, outRange.Resource);
             TransitionForWrite(cmd, outH.Resource);
-
-            var cVal = inH.ConstValue.Scalar;
-            var mmConst = new PatinaMathParamsGpu
+            if (hasRange)
             {
-                Op = 1u, // const_color writes (x,y,z,1)
-                OutChannels = 3u,
-                ConstA = new Vector4(cVal, cVal, 0.0f, 0.0f),
+                TransitionForWrite(cmd, outRange.Resource);
+            }
+
+            var p = new PatinaStackHnormParamsGpu
+            {
+                HasConstH = 1u,
+                ConstH = inH.ConstValue.Scalar,
             };
             DispatchCompute(
-                cmd, slice, mathPso, 1, 1, plan.Seed, plan.Wrap, mmConst,
-                output0: outRange.Uav.Index);
-
-            var hConst = new PatinaMathParamsGpu
-            {
-                Op = 0u,
-                OutChannels = 1u,
-                ConstA = new Vector4(0.0f, 0.0f, 0.0f, 1.0f),
-            };
-            DispatchCompute(
-                cmd, slice, mathPso, plan.Resolution, plan.Resolution, plan.Seed, plan.Wrap, hConst,
-                output0: outH.Uav.Index);
+                cmd, slice, stackHnormPso, plan.Resolution, plan.Resolution, plan.Seed, plan.Wrap, p,
+                output0: outH.Uav.Index,
+                output1: hasRange ? outRange.Uav.Index : BindlessUav.InvalidIndex);
             return;
         }
 
@@ -1295,9 +1288,12 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         var mm = ReduceMinMax(cmd, slice, plan, inH.Resource!, inH.Srv, 1u);
         try
         {
-            // Copy/reduce into outRange (1x1) or pass mm to StackHnorm; note outRange is Resolution x Resolution Vec2 slot.
             mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
             TransitionForWrite(cmd, outH.Resource);
+            if (hasRange)
+            {
+                TransitionForWrite(cmd, outRange.Resource);
+            }
 
             var p = new PatinaStackHnormParamsGpu
             {
@@ -1309,23 +1305,8 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
                 cmd, slice, stackHnormPso, plan.Resolution, plan.Resolution, plan.Seed, plan.Wrap, p,
                 input0: inH.Srv.Index,
                 input1: mm.Srv.Index,
-                output0: outH.Uav.Index);
-
-            // Also populate outRange (first texel carries min/max) so any downstream consumer reading outRange works.
-            TransitionForWrite(cmd, outRange.Resource);
-            var copyParams = new PatinaMathParamsGpu
-            {
-                Op = 2u, // add 0
-                OutChannels = 2u,
-                InputAChannels = 2u,
-                InputBChannels = 2u,
-                HasConstB = 1u,
-                ConstB = Vector4.Zero,
-            };
-            DispatchCompute(
-                cmd, slice, mathPso, 1, 1, plan.Seed, plan.Wrap, copyParams,
-                input0: mm.Srv.Index,
-                output0: outRange.Uav.Index);
+                output0: outH.Uav.Index,
+                output1: hasRange ? outRange.Uav.Index : BindlessUav.InvalidIndex);
         }
         finally
         {
@@ -1939,7 +1920,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
 
             var blockP = new PatinaWeatherPassParamsGpu { SrcChannels = srcChannels };
             DispatchCompute(
-                cmd, slice, histBlockPso, nbX, nbY, plan.Seed, plan.Wrap, blockP,
+                cmd, slice, histBlockPso, nbX * 8, nbY * 8, plan.Seed, plan.Wrap, blockP,
                 input0: srcSrv.Index,
                 input1: mm.Srv.Index,
                 output0: hist.Uav.Index);
@@ -2071,6 +2052,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         if (inAo.IsConst) constFlags |= 16u;
         if (inHeight.IsConst) constFlags |= 32u;
         if (!inNormal.IsConst && inNormal.FieldType == PatinaFieldType.Color) constFlags |= 64u;
+        if (meshMaps.ObjectNormalEncoding == PatinaNormalEncoding.Encoded01) constFlags |= 128u;
 
         var constNormalVec = new Vector4(0.0f, 0.0f, 1.0f, 0.0f);
         if (inNormal.IsConst)
@@ -2151,48 +2133,56 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
             if (!instance.CachedOutputs.TryGetValue(outp.OutputRef, out var cached) ||
                 cached.Format != outp.DxgiFormat)
             {
-                if (cached is not null)
-                {
-                    bindless.Free(cached.Srv);
-                    bindless.Free(cached.Uav);
-                    cached.Resource.Dispose();
-                }
-
-                var res = device.CreateCommittedResource(
-                    HeapType.Default,
-                    ResourceDescription.Texture2D(
-                        outp.DxgiFormat,
-                        (uint)resolution,
-                        (uint)resolution,
-                        1,
-                        1,
-                        1,
-                        0,
-                        ResourceFlags.AllowUnorderedAccess),
-                    ResourceStates.Common,
-                    null);
-                var tracked = new D3D12TrackedResource(res, ResourceStates.Common, $"Fensalir.Patina.Cache.{outp.OutputRef}");
-                var srv = bindless.AllocateSrv(res, new ShaderResourceViewDescription
-                {
-                    Format = outp.DxgiFormat,
-                    ViewDimension = ShaderResourceViewDimension.Texture2D,
-                    Shader4ComponentMapping = ShaderComponentMapping.Default,
-                    Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
-                });
-                var uav = bindless.AllocateUav(res, null, new UnorderedAccessViewDescription
-                {
-                    Format = outp.DxgiFormat,
-                    ViewDimension = UnorderedAccessViewDimension.Texture2D,
-                    Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
-                });
-                cached = new PatinaMaterialInstance.CachedSlot
-                {
-                    Resource = tracked,
-                    Srv = srv,
-                    Uav = uav,
-                    Format = outp.DxgiFormat,
-                };
-                instance.CachedOutputs[outp.OutputRef] = cached;
+                cached = AllocateAndReplaceCachedSlot(
+                    instance.CachedOutputs,
+                    outp.OutputRef,
+                    cached,
+                    () =>
+                    {
+                        var res = device.CreateCommittedResource(
+                            HeapType.Default,
+                            ResourceDescription.Texture2D(
+                                outp.DxgiFormat,
+                                (uint)resolution,
+                                (uint)resolution,
+                                1,
+                                1,
+                                1,
+                                0,
+                                ResourceFlags.AllowUnorderedAccess),
+                            ResourceStates.Common,
+                            null);
+                        return new D3D12TrackedResource(res, ResourceStates.Common, $"Fensalir.Patina.Cache.{outp.OutputRef}");
+                    },
+                    tracked => bindless.AllocateSrv(tracked.Resource, new ShaderResourceViewDescription
+                    {
+                        Format = outp.DxgiFormat,
+                        ViewDimension = ShaderResourceViewDimension.Texture2D,
+                        Shader4ComponentMapping = ShaderComponentMapping.Default,
+                        Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
+                    }),
+                    tracked => bindless.AllocateUav(tracked.Resource, null, new UnorderedAccessViewDescription
+                    {
+                        Format = outp.DxgiFormat,
+                        ViewDimension = UnorderedAccessViewDimension.Texture2D,
+                        Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
+                    }),
+                    srv => bindless.Free(srv),
+                    uav => bindless.Free(uav),
+                    tracked => tracked.Dispose(),
+                    old =>
+                    {
+                        bindless.Retire(old.Srv);
+                        bindless.Retire(old.Uav);
+                        bindless.RetireResource(old.Resource);
+                    },
+                    (tracked, srv, uav) => new PatinaMaterialInstance.CachedSlot
+                    {
+                        Resource = tracked,
+                        Srv = srv,
+                        Uav = uav,
+                        Format = outp.DxgiFormat,
+                    });
             }
 
             return new ResolvedOutput(cached.Resource, cached.Uav, cached.Srv, outp.FieldType, outp.DxgiFormat);
@@ -2200,6 +2190,68 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
 
         var pooled = transientSlots![outp.SlotIndex];
         return new ResolvedOutput(pooled.Resource, pooled.Uav, pooled.Srv, outp.FieldType, outp.DxgiFormat);
+    }
+
+    internal static TSlot AllocateAndReplaceCachedSlot<TSlot, TRes, TSrv, TUav>(
+        IDictionary<PatinaNodeRef, TSlot> cache,
+        PatinaNodeRef key,
+        TSlot? existing,
+        Func<TRes> createResource,
+        Func<TRes, TSrv> allocateSrv,
+        Func<TRes, TUav> allocateUav,
+        Action<TSrv> freeSrv,
+        Action<TUav> freeUav,
+        Action<TRes> disposeResource,
+        Action<TSlot> retireExisting,
+        Func<TRes, TSrv, TUav, TSlot> makeSlot)
+        where TSlot : class
+    {
+        var tracked = createResource();
+        TSrv srv = default!;
+        TUav uav = default!;
+        var hasSrv = false;
+        var hasUav = false;
+        try
+        {
+            srv = allocateSrv(tracked);
+            hasSrv = true;
+            uav = allocateUav(tracked);
+            hasUav = true;
+        }
+        catch
+        {
+            if (hasUav) freeUav(uav);
+            if (hasSrv) freeSrv(srv);
+            disposeResource(tracked);
+            throw;
+        }
+
+        if (existing is not null)
+        {
+            retireExisting(existing);
+        }
+
+        var created = makeSlot(tracked, srv, uav);
+        cache[key] = created;
+        return created;
+    }
+
+    internal static (TRing Ring, TSrv Srv) CreateFrameSliceWithRollback<TRing, TSrv>(
+        Func<TRing> createRing,
+        Func<TRing, TSrv> allocateSrv,
+        Action<TRing> disposeRing)
+    {
+        var ring = createRing();
+        try
+        {
+            var srv = allocateSrv(ring);
+            return (ring, srv);
+        }
+        catch
+        {
+            disposeRing(ring);
+            throw;
+        }
     }
 
     private ID3D12PipelineState CreatePso(
@@ -2528,6 +2580,60 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         }
     }
 
+    internal void RunHistogramLevelsForTest(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlotIndex,
+        int resolution,
+        D3D12TrackedResource srcRes,
+        BindlessSrv srcSrv,
+        D3D12TrackedResource dst1x1Res,
+        uint srcChannels,
+        float pLo,
+        float pHi)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ValidateFrameSlot(frameSlotIndex);
+        bindless.Bind(cmd);
+        cmd.SetComputeRootSignature(bindless.RootSignature);
+
+        var dummyDoc = new PatinaIrDocument(
+            1,
+            "material",
+            0u,
+            true,
+            "xy",
+            [],
+            new Dictionary<string, PatinaNodeRef>(),
+            new Dictionary<string, PatinaNodeRef>());
+        var dummyPlan = new PatinaPlan(
+            resolution,
+            0u,
+            true,
+            "xy",
+            PatinaNormalConvention.OpenGl,
+            [],
+            [],
+            new Dictionary<PatinaNodeRef, PatinaConstantValue>(),
+            new Dictionary<string, PatinaOutputBinding>(),
+            new Dictionary<string, string>(),
+            [],
+            new Dictionary<string, IReadOnlyList<string>>());
+        _ = dummyDoc;
+
+        var lv = RecordHistogramLevels(
+            cmd, frameSlices[frameSlotIndex], dummyPlan, srcRes, srcSrv, resolution, resolution, srcChannels, pLo, pHi);
+        try
+        {
+            lv.Resource.Transition(cmd, ResourceStates.CopySource);
+            dst1x1Res.Transition(cmd, ResourceStates.CopyDest);
+            cmd.CopyResource(dst1x1Res.Resource, lv.Resource.Resource);
+        }
+        finally
+        {
+            texturePool.Release(lv);
+        }
+    }
+
     internal BindlessSrv GetOrUploadLargeTableForTest<T>(
         ID3D12GraphicsCommandList cmd,
         int frameSlotIndex,
@@ -2754,9 +2860,9 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         {
             foreach (var tex in all)
             {
-                bindless.Free(tex.Srv);
-                bindless.Free(tex.Uav);
-                tex.Resource.Dispose();
+                bindless.Retire(tex.Srv);
+                bindless.Retire(tex.Uav);
+                bindless.RetireResource(tex.Resource);
             }
             all.Clear();
             free.Clear();
@@ -2773,19 +2879,21 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         public FrameSlice(ID3D12Device device, BindlessHeap bindless, int capacityBytes, string name)
         {
             this.bindless = bindless;
-            UploadRing = new D3D12UploadRing(device, capacityBytes, name);
-            ParamsByteSrv = bindless.AllocateSrv(UploadRing.Resource, new ShaderResourceViewDescription
-            {
-                Format = Format.R32_Typeless,
-                ViewDimension = ShaderResourceViewDimension.Buffer,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Buffer = new BufferShaderResourceView
+            (UploadRing, ParamsByteSrv) = CreateFrameSliceWithRollback(
+                () => new D3D12UploadRing(device, capacityBytes, name),
+                ring => bindless.AllocateSrv(ring.Resource, new ShaderResourceViewDescription
                 {
-                    FirstElement = 0,
-                    NumElements = (uint)(UploadRing.CapacityBytes / 4),
-                    Flags = BufferShaderResourceViewFlags.Raw,
-                },
-            });
+                    Format = Format.R32_Typeless,
+                    ViewDimension = ShaderResourceViewDimension.Buffer,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Buffer = new BufferShaderResourceView
+                    {
+                        FirstElement = 0,
+                        NumElements = (uint)(ring.CapacityBytes / 4),
+                        Flags = BufferShaderResourceViewFlags.Raw,
+                    },
+                }),
+                ring => ring.Dispose());
         }
 
         public D3D12UploadRing UploadRing { get; }
@@ -2861,12 +2969,12 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         {
             foreach (var srv in transientSrvs)
             {
-                heap.Free(srv);
+                heap.Retire(srv);
             }
             transientSrvs.Clear();
             foreach (var res in transientResources)
             {
-                res.Dispose();
+                heap.RetireResource(res);
             }
             transientResources.Clear();
             ctxCache.Clear();
@@ -2876,8 +2984,8 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         public void Dispose(BindlessHeap heap)
         {
             Reset(heap);
-            heap.Free(ParamsByteSrv);
-            UploadRing.Dispose();
+            heap.Retire(ParamsByteSrv);
+            heap.RetireResource(UploadRing);
         }
     }
 

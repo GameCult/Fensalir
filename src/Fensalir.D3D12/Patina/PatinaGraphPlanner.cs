@@ -125,7 +125,8 @@ public static class PatinaGraphPlanner
         PatinaGraph graph,
         int resolution,
         IReadOnlyDictionary<string, float>? scalarOverrides = null,
-        IReadOnlyDictionary<string, Vector3>? colorOverrides = null)
+        IReadOnlyDictionary<string, Vector3>? colorOverrides = null,
+        IReadOnlyDictionary<string, uint>? seedOverrides = null)
     {
         ArgumentNullException.ThrowIfNull(graph);
         if (!IsValidResolution(resolution))
@@ -136,7 +137,7 @@ public static class PatinaGraphPlanner
                 $"Resolution must be a power of two in [{MinResolution}, {MaxResolution}].");
         }
 
-        var effectiveNodes = ApplyOverrides(graph, scalarOverrides, colorOverrides);
+        var effectiveNodes = ApplyOverrides(graph, scalarOverrides, colorOverrides, seedOverrides);
         var effectiveDoc = graph.ExpandedDocument with { Nodes = effectiveNodes };
 
         // 1. Dead-node elimination: backward reachability from graph.Outputs.
@@ -429,11 +430,13 @@ public static class PatinaGraphPlanner
     private static IReadOnlyList<PatinaIrNode> ApplyOverrides(
         PatinaGraph graph,
         IReadOnlyDictionary<string, float>? scalarOverrides,
-        IReadOnlyDictionary<string, Vector3>? colorOverrides)
+        IReadOnlyDictionary<string, Vector3>? colorOverrides,
+        IReadOnlyDictionary<string, uint>? seedOverrides)
     {
         var hasScalar = scalarOverrides is not null && scalarOverrides.Count > 0;
         var hasColor = colorOverrides is not null && colorOverrides.Count > 0;
-        if (!hasScalar && !hasColor)
+        var hasSeed = seedOverrides is not null && seedOverrides.Count > 0;
+        if (!hasScalar && !hasColor && !hasSeed)
         {
             return graph.Nodes;
         }
@@ -452,6 +455,10 @@ public static class PatinaGraphPlanner
                 {
                     throw new ArgumentException($"Override '{name}' cannot be supplied in both scalarOverrides and colorOverrides.");
                 }
+                if (seedOverrides is not null && seedOverrides.ContainsKey(name))
+                {
+                    throw new ArgumentException($"Override '{name}' cannot be supplied in both scalarOverrides and seedOverrides.");
+                }
                 if (!float.IsFinite(val))
                 {
                     throw new ArgumentOutOfRangeException(nameof(scalarOverrides), val, $"Scalar override '{name}' must be finite.");
@@ -460,6 +467,11 @@ public static class PatinaGraphPlanner
                 {
                     throw new KeyNotFoundException(
                         $"Unknown scalar override '{name}'. Available bound parameters: {available}.");
+                }
+                if (resolved.ParamType == "Seed")
+                {
+                    throw new ArgumentException(
+                        $"Binding '{name}' targets Seed parameter '{resolved.ParamName}', which must use seedOverrides / SetSeed(paramName, uint) instead of float scalarOverrides.");
                 }
                 if (resolved.ParamType is "ColorParam" or "Vec2Param" or "Vec3Param" or "IntVec2Param" or "Enum" or "Bool")
                 {
@@ -488,7 +500,7 @@ public static class PatinaGraphPlanner
                 var pDecl = nodeDecl.ParamsByName[resolved.ParamName];
 
                 object boxed;
-                if (resolved.ParamType is "Int" or "Seed")
+                if (resolved.ParamType == "Int")
                 {
                     var rounded = (long)Math.Round(val);
                     if ((pDecl.Min.HasValue && rounded < pDecl.Min.Value) ||
@@ -584,6 +596,63 @@ public static class PatinaGraphPlanner
                     patchesByNode[resolved.NodeId] = nodePatch;
                 }
                 nodePatch[resolved.ParamName] = new List<object?> { (double)vec.X, (double)vec.Y, (double)vec.Z };
+            }
+        }
+
+        if (hasSeed)
+        {
+            foreach (var (name, seedVal) in seedOverrides!)
+            {
+                if (colorOverrides is not null && colorOverrides.ContainsKey(name))
+                {
+                    throw new ArgumentException($"Override '{name}' cannot be supplied in both seedOverrides and colorOverrides.");
+                }
+                if (!graph.ResolvedBindings.TryGetValue(name, out var resolved))
+                {
+                    throw new KeyNotFoundException(
+                        $"Unknown seed override '{name}'. Available bound parameters: {available}.");
+                }
+                if (resolved.ParamType != "Seed")
+                {
+                    throw new ArgumentException(
+                        $"Binding '{name}' targets parameter '{resolved.ParamName}' of type '{resolved.ParamType}', which cannot take a uint seed override.");
+                }
+
+                double dSeed = seedVal;
+                if (resolved.Binding.Min.HasValue && dSeed < resolved.Binding.Min.Value)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(seedOverrides),
+                        seedVal,
+                        $"Seed override '{name}' = {seedVal} is below binding Min ({resolved.Binding.Min.Value}).");
+                }
+                if (resolved.Binding.Max.HasValue && dSeed > resolved.Binding.Max.Value)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(seedOverrides),
+                        seedVal,
+                        $"Seed override '{name}' = {seedVal} is above binding Max ({resolved.Binding.Max.Value}).");
+                }
+
+                var nodeDecl = PatinaNodeCatalog.GetDecl(
+                    graph.Nodes.First(n => n.Id == resolved.NodeId).Type,
+                    graph.OwnNodes);
+                var pDecl = nodeDecl.ParamsByName[resolved.ParamName];
+                if ((pDecl.Min.HasValue && dSeed < pDecl.Min.Value) ||
+                    (pDecl.Max.HasValue && dSeed > pDecl.Max.Value))
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(seedOverrides),
+                        seedVal,
+                        $"Override '{name}' = {seedVal} is outside parameter '{pDecl.Name}' range [{pDecl.Min}, {pDecl.Max}].");
+                }
+
+                if (!patchesByNode.TryGetValue(resolved.NodeId, out var nodePatch))
+                {
+                    nodePatch = new Dictionary<string, object?>(StringComparer.Ordinal);
+                    patchesByNode[resolved.NodeId] = nodePatch;
+                }
+                nodePatch[resolved.ParamName] = (long)seedVal;
             }
         }
 

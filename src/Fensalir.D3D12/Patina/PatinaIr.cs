@@ -455,6 +455,11 @@ public sealed class PatinaGraph
                 throw new PatinaIrException($"Patina IR nodes[{nodes.Count}] must have a non-empty string 'id'.");
             }
             var id = idEl.GetString()!;
+            if (id.Contains(':'))
+            {
+                throw new PatinaIrException(
+                    $"Node id '{id}' cannot contain ':' (reserved for stack expander synthetic nodes).");
+            }
             if (!seenIds.Add(id))
             {
                 throw new PatinaIrException($"Duplicate node id '{id}' in Patina IR.");
@@ -479,6 +484,16 @@ public sealed class PatinaGraph
                 !nodeVerEl.TryGetInt32(out var version))
             {
                 throw new PatinaIrException($"Node '{id}' (type '{type}'): 'version' must be an integer.");
+            }
+
+            // Note: <= decl.Version is accepted for backwards schema compatibility; strict == decl.Version is a minor schema fork.
+            var maxVersion = PatinaNodeCatalog.IsBundle(type)
+                ? 1
+                : PatinaNodeCatalog.GetDecl(type, ownNodes).Version;
+            if (version <= 0 || version > maxVersion)
+            {
+                throw new PatinaIrException(
+                    $"Node '{id}' (type '{type}'): unsupported version {version} (expected 1..{maxVersion}).");
             }
 
             var paramDict = new Dictionary<string, object?>(StringComparer.Ordinal);
@@ -533,13 +548,13 @@ public sealed class PatinaGraph
             nodes.Add(new PatinaIrNode(id, type, version, paramDict, inputsDict, src));
         }
 
-        // Validate source graph for missing refs & cycles before expansion so errors point to source nodes cleanly.
-        ValidateAcyclicRefs(nodes, atlasFeeds);
+        // Validate and topologically sort source graph before expansion so cycles and ordering errors fail cleanly.
+        var orderedNodes = ValidateAndTopologicalSort(nodes, atlasFeeds);
 
         var outputs = ParseRefTable(root, "outputs", seenIds, defaultOutputsByBundle, requireExplicitPort: true);
         var names = ParseRefTable(root, "names", seenIds, defaultOutputsByBundle, requireExplicitPort: false);
 
-        return new PatinaIrDocument(irVer, kind, seed, wrap, tile, nodes, outputs, names, atlasFeeds, atlasFill, ownNodes);
+        return new PatinaIrDocument(irVer, kind, seed, wrap, tile, orderedNodes, outputs, names, atlasFeeds, atlasFill, ownNodes);
     }
 
     private static IReadOnlyDictionary<string, PatinaOwnNodeDef>? ParseOwnDefinitions(JsonElement root)
@@ -736,6 +751,14 @@ public sealed class PatinaGraph
         }
 
         var decl = PatinaNodeCatalog.GetDecl(nodeType, own);
+        foreach (var pDecl in decl.Params)
+        {
+            if (pDecl.IsRequired && (!paramDict.TryGetValue(pDecl.Name, out var reqVal) || reqVal is null))
+            {
+                throw new PatinaIrException(
+                    $"Node '{nodeId}' (type '{nodeType}'): missing required parameter '{pDecl.Name}'.");
+            }
+        }
         foreach (var (paramName, val) in paramDict)
         {
             if (!decl.ParamsByName.TryGetValue(paramName, out var pDecl))
@@ -898,11 +921,17 @@ public sealed class PatinaGraph
         }
     }
 
-    private static void ValidateAcyclicRefs(IReadOnlyList<PatinaIrNode> nodes, IReadOnlyList<string>? atlasFeeds)
+    private static IReadOnlyList<PatinaIrNode> ValidateAndTopologicalSort(
+        IReadOnlyList<PatinaIrNode> nodes,
+        IReadOnlyList<string>? atlasFeeds)
     {
-        var byId = nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
-        var meshFeeds = new HashSet<string>(atlasFeeds ?? [], StringComparer.Ordinal);
+        var byId = new Dictionary<string, PatinaIrNode>(nodes.Count, StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            byId[node.Id] = node;
+        }
 
+        var meshFeeds = new HashSet<string>(atlasFeeds ?? [], StringComparer.Ordinal);
         foreach (var node in nodes)
         {
             foreach (var (port, inputRef) in node.Inputs)
@@ -920,67 +949,71 @@ public sealed class PatinaGraph
             }
         }
 
-        var color = new Dictionary<string, int>(nodes.Count, StringComparer.Ordinal); // 0=white, 1=gray, 2=black
-        void Dfs(PatinaIrNode node)
+        // Iterative explicit-stack 3-color DFS (0=white, 1=gray, 2=black) avoids StackOverflowException on deep chains.
+        var color = new Dictionary<string, int>(nodes.Count, StringComparer.Ordinal);
+        var ordered = new List<PatinaIrNode>(nodes.Count);
+        var stack = new Stack<(PatinaIrNode Node, bool Entering)>();
+        var depScratch = new List<PatinaIrNode>();
+
+        foreach (var root in nodes)
         {
-            color[node.Id] = 1;
-            foreach (var (_, inputRef) in node.Inputs)
+            if (color.GetValueOrDefault(root.Id, 0) != 0)
             {
-                if (!byId.TryGetValue(inputRef.NodeId, out var dep))
+                continue;
+            }
+
+            stack.Push((root, true));
+            while (stack.Count > 0)
+            {
+                var (node, entering) = stack.Pop();
+                if (!entering)
+                {
+                    if (color.GetValueOrDefault(node.Id, 0) != 2)
+                    {
+                        color[node.Id] = 2;
+                        ordered.Add(node);
+                    }
+                    continue;
+                }
+
+                var state = color.GetValueOrDefault(node.Id, 0);
+                if (state == 2)
                 {
                     continue;
                 }
-                var state = color.GetValueOrDefault(dep.Id, 0);
                 if (state == 1)
                 {
                     throw new PatinaIrException(
-                        $"Cyclic graph detected: node '{node.Id}' (type '{node.Type}') depends cyclically on node '{dep.Id}' (type '{dep.Type}').");
+                        $"Cyclic graph detected at node '{node.Id}' (type '{node.Type}').");
                 }
-                if (state == 0)
+
+                color[node.Id] = 1;
+                stack.Push((node, false));
+
+                depScratch.Clear();
+                foreach (var (_, inputRef) in node.Inputs)
                 {
-                    Dfs(dep);
+                    if (!byId.TryGetValue(inputRef.NodeId, out var dep))
+                    {
+                        continue;
+                    }
+                    var depState = color.GetValueOrDefault(dep.Id, 0);
+                    if (depState == 1)
+                    {
+                        throw new PatinaIrException(
+                            $"Cyclic graph detected: node '{node.Id}' (type '{node.Type}') depends cyclically on node '{dep.Id}' (type '{dep.Type}').");
+                    }
+                    if (depState == 0)
+                    {
+                        depScratch.Add(dep);
+                    }
                 }
-            }
-            color[node.Id] = 2;
-        }
 
-        foreach (var node in nodes)
-        {
-            if (color.GetValueOrDefault(node.Id, 0) == 0)
-            {
-                Dfs(node);
-            }
-        }
-    }
-
-    private static IReadOnlyList<PatinaIrNode> ValidateAndTopologicalSort(
-        IReadOnlyList<PatinaIrNode> nodes,
-        IReadOnlyList<string>? atlasFeeds)
-    {
-        ValidateAcyclicRefs(nodes, atlasFeeds);
-        var byId = nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
-        var visited = new HashSet<string>(StringComparer.Ordinal);
-        var ordered = new List<PatinaIrNode>(nodes.Count);
-
-        void Visit(PatinaIrNode node)
-        {
-            if (!visited.Add(node.Id))
-            {
-                return;
-            }
-            foreach (var (_, inputRef) in node.Inputs)
-            {
-                if (byId.TryGetValue(inputRef.NodeId, out var dep))
+                for (var i = depScratch.Count - 1; i >= 0; i--)
                 {
-                    Visit(dep);
+                    stack.Push((depScratch[i], true));
                 }
             }
-            ordered.Add(node);
-        }
-
-        foreach (var node in nodes)
-        {
-            Visit(node);
         }
 
         return ordered;
@@ -991,6 +1024,29 @@ public sealed class PatinaGraph
         IReadOnlyList<PatinaSurfaceChannelCheck> surfaceChecks)
     {
         var portTypes = new Dictionary<PatinaNodeRef, PatinaFieldType>();
+        if (doc.AtlasFeeds is not null)
+        {
+            foreach (var feed in doc.AtlasFeeds)
+            {
+                if (!feed.StartsWith("mesh:", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var feedType = feed switch
+                {
+                    "mesh:frame_t" or "mesh:frame_b" or "mesh:normal_ws" or "mesh:normal_os"
+                        or "mesh:position_os" or "mesh:position_ws" or "mesh:position" or "mesh:normal" => PatinaFieldType.Vec3,
+                    "mesh:uv" => PatinaFieldType.Vec2,
+                    "mesh:coverage" or "mesh:ao" or "mesh:curvature" or "mesh:thickness"
+                        or "mesh:height" or "mesh:mask" => PatinaFieldType.Gray,
+                    "mesh:island_id" or "mesh:id" => PatinaFieldType.Id,
+                    _ => throw new PatinaIrException($"Unknown atlas_feeds entry '{feed}'."),
+                };
+                portTypes[new PatinaNodeRef(feed, "out")] = feedType;
+            }
+        }
+
         foreach (var node in doc.Nodes)
         {
             ValidateNodeParams(node.Id, node.Type, node.Params, doc.Own);
@@ -1047,6 +1103,52 @@ public sealed class PatinaGraph
             {
                 throw new PatinaIrException(
                     $"Node '{check.SurfaceId}' (type 'surface'): channel '{check.Channel}' requires {check.ExpectedType}, got {actual} from '{check.Ref}'.");
+            }
+        }
+
+        foreach (var (outName, outRef) in doc.Outputs)
+        {
+            if (!portTypes.TryGetValue(outRef, out var actual))
+            {
+                throw new PatinaIrException(
+                    $"Patina IR output '{outName}' refers to unknown output '{outRef}'.");
+            }
+
+            switch (outName)
+            {
+                case "albedo":
+                case "emissive":
+                    if (actual != PatinaFieldType.Color)
+                    {
+                        throw new PatinaIrException(
+                            $"Patina IR output '{outName}' requires Color, got {actual} from '{outRef}'.");
+                    }
+                    break;
+                case "normal":
+                    if (actual is not (PatinaFieldType.Vec3 or PatinaFieldType.Color))
+                    {
+                        throw new PatinaIrException(
+                            $"Patina IR output '{outName}' requires Vec3 or Color, got {actual} from '{outRef}'.");
+                    }
+                    break;
+                case "roughness":
+                case "metallic":
+                case "ao":
+                case "height":
+                case "opacity":
+                    if (actual != PatinaFieldType.Gray)
+                    {
+                        throw new PatinaIrException(
+                            $"Patina IR output '{outName}' requires Gray, got {actual} from '{outRef}'.");
+                    }
+                    break;
+                default:
+                    if (doc.Kind == "material" && actual == PatinaFieldType.Id)
+                    {
+                        throw new PatinaIrException(
+                            $"Patina IR material output '{outName}' cannot bind {actual} (R32_UInt) from '{outRef}' into a float4 material output.");
+                    }
+                    break;
             }
         }
 
@@ -1545,15 +1647,32 @@ internal static class PatinaStackExpander
 
         bool IsZero(PatinaNodeRef r)
         {
-            if (!byId.TryGetValue(r.NodeId, out var rec))
+            var stack = new Stack<PatinaNodeRef>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            stack.Push(r);
+            while (stack.Count > 0)
             {
-                return false;
+                var cur = stack.Pop();
+                if (!seen.Add(cur.NodeId) || !byId.TryGetValue(cur.NodeId, out var rec))
+                {
+                    continue;
+                }
+                if (rec.Type == "const_gray" && rec.Params.TryGetValue("value", out var v))
+                {
+                    if ((v is double d && d == 0.0) || (v is long l && l == 0))
+                    {
+                        return true;
+                    }
+                }
+                else if (rec.Type == "mul")
+                {
+                    foreach (var inp in rec.Inputs.Values)
+                    {
+                        stack.Push(inp);
+                    }
+                }
             }
-            if (rec.Type == "const_gray" && rec.Params.TryGetValue("value", out var v))
-            {
-                return v is double d && d == 0.0 || v is long l && l == 0;
-            }
-            return rec.Type == "mul" && rec.Inputs.Values.Any(IsZero);
+            return false;
         }
 
         var layerNames = new HashSet<string>(StringComparer.Ordinal);
@@ -2044,7 +2163,7 @@ internal static class PatinaStackExpander
     };
 }
 
-internal sealed record PatinaParamDecl(string Name, string Kind, double? Min, double? Max, string[]? Choices);
+internal sealed record PatinaParamDecl(string Name, string Kind, double? Min, double? Max, string[]? Choices, bool IsRequired = false);
 
 internal sealed class PatinaNodeDecl
 {
@@ -2220,6 +2339,9 @@ internal static class PatinaNodeCatalog
         PatinaParamDecl P(string name, string kind, double? min, double? max, string[]? choices) =>
             new(name, kind, min, max, choices);
 
+        PatinaParamDecl PR(string name, string kind, double? min, double? max, string[]? choices) =>
+            new(name, kind, min, max, choices, IsRequired: true);
+
         // Full Patina v1.1.0 node catalog
         Reg("abs", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], []);
         Reg("add", 1, "out", [("a", "Numeric"), ("b", "Numeric")], [], [("out", "Like(a, b)")], []);
@@ -2236,14 +2358,14 @@ internal static class PatinaNodeCatalog
         Reg("brick_faces", 1, "height", [("id", "Id")], [], [("height", "Gray"), ("id", "Id"), ("tone", "Gray"), ("holes", "Gray"), ("edge", "Gray"), ("piece", "Id"), ("chip", "Gray")], [P("size", "Length", 0.005, 0.5, null), P("proud", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("chips", "Float", 0.0, 1.0, null), P("spalled", "Float", 0.0, 1.0, null), P("cracks", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("worn", "Float", 0.0, 1.0, null), P("joint", "Length", 0.0, 0.1, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("bricks", 1, "height", [], [("id", "Id")], [("height", "Gray"), ("id", "Id"), ("piece", "Id"), ("brick", "Gray"), ("tone", "Gray"), ("core", "Gray"), ("band", "Gray"), ("spots", "Gray"), ("holes", "Gray"), ("chip", "Gray"), ("film", "Gray"), ("mottle", "Gray"), ("speck", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("bond", "Enum", null, null, new[] { "running", "third", "flemish", "english", "stack", "common", "wild" }), P("size", "Length", 0.005, 0.5, null), P("joint", "Length", 0.0, 0.1, null), P("variety", "Float", 0.0, 1.0, null), P("chips", "Float", 0.0, 1.0, null), P("torn", "Float", 0.0, 1.0, null), P("creased", "Float", 0.0, 1.0, null), P("pits", "Float", 0.0, 1.0, null), P("spots", "Float", 0.0, 1.0, null), P("spalled", "Float", 0.0, 1.0, null), P("worn", "Float", 0.0, 1.0, null), P("recess", "Float", -0.5, 2.0, null), P("hollow", "Float", 0.0, 1.0, null), P("smear", "Float", 0.0, 1.0, null), P("aged", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("broken_plates", 1, "height", [], [], [("height", "Gray"), ("id", "Id"), ("lip", "Gray"), ("scar", "Gray"), ("gap", "Gray")], [P("size", "Length", 0.01, 0.35, null), P("smallest", "Length", 0.002, 0.35, null), P("stretch", "Float", 1.0, 6.0, null), P("angle", "Float", 0.0, 360.0, null), P("stray", "Float", 0.0, 1.0, null), P("tilt", "Float", 0.0, 1.0, null), P("amount", "Float", 0.0, 1.0, null), P("small", "Float", 0.0, 1.0, null), P("patchy", "Float", 0.0, 1.0, null), P("ragged", "Float", 0.0, 1.0, null), P("worn", "Float", 0.0, 1.0, null), P("scars", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
-        Reg("by_place", 1, "value", [], [], [("value", "Gray"), ("color", "Color")], [P("values", "GridText", null, null, null), P("kind", "Enum", null, null, new[] { "value", "brightness" }), P("soft", "Float", 0.0, 1.0, null), P("ragged", "Float", 0.0, 2.0, null), P("wrap", "Enum", null, null, new[] { "none", "x", "y", "both" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("by_place", 1, "value", [], [], [("value", "Gray"), ("color", "Color")], [PR("values", "GridText", null, null, null), P("kind", "Enum", null, null, new[] { "value", "brightness" }), P("soft", "Float", 0.0, 1.0, null), P("ragged", "Float", 0.0, 2.0, null), P("wrap", "Enum", null, null, new[] { "none", "x", "y", "both" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("cast_concrete", 1, "height", [], [("density", "Gray"), ("broken", "Gray")], [("height", "Gray"), ("tone", "Gray"), ("holes", "Gray"), ("ties", "Gray"), ("drips", "Gray"), ("sand", "Gray")], [P("size", "Length", 0.001, 0.1, null), P("holes", "Float", 0.0, 1.0, null), P("patchy", "Float", 0.0, 1.0, null), P("tie_size", "Length", 0.0, 0.1, null), P("ties", "Positions", 0.0, 1.0, null), P("repeat", "IntVec2Param", 1.0, 8.0, null), P("joints", "Int", 0.0, 8.0, null), P("joint_at", "Float", 0.0, 1.0, null), P("crumbled", "Float", 0.0, 1.0, null), P("sandy", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("cloudy", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("cavity", 1, "out", [("height", "Gray")], [], [("out", "Gray")], [P("radius", "Length", 0.002, 0.1, null), P("strength", "Float", 0.0, 100.0, null)]);
         Reg("clamp", 1, "out", [("x", "Numeric")], [], [("out", "Like(x)")], [P("lo", "Float", -10.0, 10.0, null), P("hi", "Float", -10.0, 10.0, null)]);
         Reg("colonies", 3, "mask", [], [("density", "Gray")], [("mask", "Gray"), ("interior", "Gray"), ("rim", "Gray"), ("height", "Gray"), ("id", "Id"), ("random", "Gray"), ("radial", "Gray")], [P("size", "Length", 0.005, 0.25, null), P("levels", "Int", 1.0, 4.0, null), P("amount", "Float", 0.0, 1.0, null), P("lobes", "Float", 0.0, 1.0, null), P("edge", "Float", 0.0, 1.0, null), P("follow", "Float", 0.0, 1.0, null), P("rim_width", "Length", 0.0005, 0.05, null), P("grain", "Length", 0.001, 0.05, null), P("texture", "Enum", null, null, new[] { "granular", "cracked", "smooth", "tufted" }), P("seed", "Seed", 0.0, 4294967295.0, null), P("form", "Enum", null, null, new[] { "patch", "rosette", "cushion" }), P("porosity", "Float", 0.0, 1.0, null), P("stretch", "Int", 1.0, 8.0, null), P("direction", "Enum", null, null, new[] { "x", "y" }), P("cover", "Float", 0.0, 1.0, null), P("feather", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null)]);
         Reg("combine", 1, "out", [("r", "Gray"), ("g", "Gray"), ("b", "Gray")], [], [("out", "Color")], []);
-        Reg("const_color", 1, "out", [], [], [("out", "Color")], [P("value", "ColorParam", null, null, null)]);
-        Reg("const_gray", 1, "out", [], [], [("out", "Gray")], [P("value", "Float", -1000000000.0, 1000000000.0, null)]);
+        Reg("const_color", 1, "out", [], [], [("out", "Color")], [PR("value", "ColorParam", null, null, null)]);
+        Reg("const_gray", 1, "out", [], [], [("out", "Gray")], [PR("value", "Float", -1000000000.0, 1000000000.0, null)]);
         Reg("crack_line", 3, "depth", [], [], [("depth", "Gray"), ("dist", "Gray"), ("along", "Gray"), ("id", "Id")], [P("start", "Vec2Param", -1.0, 2.0, null), P("end", "Vec2Param", -1.0, 2.0, null), P("count", "IntVec2Param", 1.0, 16.0, null), P("align", "Enum", null, null, new[] { "center", "edge" }), P("chance", "Float", 0.0, 1.0, null), P("jitter", "Float", 0.0, 1.0, null), P("width", "Length", 0.0005, 0.05, null), P("width_var", "Float", 0.0, 1.0, null), P("taper", "Float", 0.0, 1.0, null), P("wiggle", "Float", 0.0, 1.0, null), P("branches", "Int", 0.0, 12.0, null), P("branch_length", "Length", 0.0, 0.5, null), P("jagged", "Float", 0.0, 1.0, null), P("spall", "Float", 0.0, 1.0, null), P("sub_branches", "Int", 0.0, 4.0, null), P("seed", "Seed", 0.0, 4294967295.0, null), P("rough", "Float", 0.0, 1.0, null)]);
         Reg("crack_open", 1, "open", [("line", "Gray")], [("where", "Gray")], [("open", "Gray"), ("chip", "Gray"), ("gone", "Gray"), ("height", "Gray"), ("dist", "Gray")], [P("width", "Length", 0.0, 0.05, null), P("crumb", "Length", 0.0, 0.05, null), P("reach", "Length", 0.005, 0.5, null), P("web", "Float", 0.0, 1.0, null), P("crooked", "Float", 0.0, 1.0, null), P("rough", "Float", 0.0, 1.0, null), P("taper", "Length", 0.0, 0.3, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("curvature", 1, "signed", [("height", "Gray")], [], [("convex", "Gray"), ("concave", "Gray"), ("signed", "Gray")], [P("radius", "Length", 0.002, 0.1, null), P("strength", "Float", 0.0, 100.0, null)]);
@@ -2269,7 +2391,7 @@ internal static class PatinaNodeCatalog
         Reg("hsv", 1, "out", [("x", "Color")], [], [("out", "Color")], [P("hue", "Float", -0.5, 0.5, null), P("saturation", "Float", 0.0, 4.0, null), P("value", "Float", 0.0, 4.0, null)]);
         Reg("interference", 1, "out", [], [], [("out", "Gray")], [P("mode", "Enum", null, null, new[] { "radial", "planar" }), P("sources", "Int", 1.0, 16.0, null), P("freq", "Float", 1.0, 64.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("invert", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], []);
-        Reg("layout", 1, "height", [], [], [("height", "Gray"), ("mask", "Gray"), ("id", "Id"), ("edge", "Gray"), ("dots", "Gray"), ("uv", "Vec2"), ("color", "Color")], [P("parts", "Parts", null, null, null), P("units", "Float", 1.0, 16384.0, null), P("wrap", "Enum", null, null, new[] { "none", "x", "y", "both" }), P("edge", "Float", 0.0, 64.0, null), P("rim", "Length", 0.0, 0.1, null)]);
+        Reg("layout", 1, "height", [], [], [("height", "Gray"), ("mask", "Gray"), ("id", "Id"), ("edge", "Gray"), ("dots", "Gray"), ("uv", "Vec2"), ("color", "Color")], [PR("parts", "Parts", null, null, null), P("units", "Float", 1.0, 16384.0, null), P("wrap", "Enum", null, null, new[] { "none", "x", "y", "both" }), P("edge", "Float", 0.0, 64.0, null), P("rim", "Length", 0.0, 0.1, null)]);
         Reg("levels", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("in_lo", "Float", -1000.0, 1000.0, null), P("in_hi", "Float", -1000.0, 1000.0, null), P("gamma", "Float", 0.1, 10.0, null), P("out_lo", "Float", 0.0, 1.0, null), P("out_hi", "Float", 0.0, 1.0, null)]);
         Reg("masonry", 8, "height", [], [("id", "Id"), ("back", "Gray")], [("height", "Gray"), ("id", "Id"), ("gap", "Gray"), ("damage", "Gray"), ("film", "Gray"), ("tone", "Gray"), ("uv", "Vec2"), ("units", "Gray"), ("mortar", "Gray"), ("pits", "Gray")], [P("count", "IntVec2Param", 1.0, 64.0, null), P("style", "Enum", null, null, new[] { "coursed", "rubble" }), P("wear", "Float", 0.0, 1.0, null), P("mortar", "Float", 0.0, 1.0, null), P("uneven", "Float", 0.0, 1.0, null), P("gap", "Length", 0.0, 0.05, null), P("rounding", "Length", 0.0, 0.05, null), P("course_var", "Float", 0.0, 0.8, null), P("length_var", "Float", 0.0, 0.9, null), P("row_offset", "Float", -0.5, 0.5, null), P("height_var", "Float", 0.0, 1.0, null), P("align", "Enum", null, null, new[] { "center", "edge" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("max", 1, "out", [("a", "Numeric"), ("b", "Numeric")], [], [("out", "Like(a, b)")], []);
@@ -2282,7 +2404,7 @@ internal static class PatinaNodeCatalog
         Reg("neg", 1, "out", [("a", "Numeric")], [], [("out", "Like(a)")], []);
         Reg("normal_from_height", 2, "out", [("height", "Gray")], [], [("out", "Color")], [P("relief", "Float", 0.0, 0.5, null), P("convention", "Enum", null, null, new[] { "gl", "dx" }), P("aspect", "Float", 0.01, 100.0, null)]);
         Reg("offset", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("shift", "Vec2Param", -1.0, 1.0, null)]);
-        Reg("palette", 1, "color", [], [("id", "Id")], [("color", "Color"), ("pick", "Id")], [P("colors", "ColorStops", 0.0, 1.0, null), P("size", "Length", 0.002, 1.0, null), P("detail", "Float", 0.0, 1.0, null), P("grain", "Length", 0.0, 0.05, null), P("speckle", "Float", 0.0, 1.0, null), P("blend", "Float", 0.0, 1.0, null), P("pieces", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
+        Reg("palette", 1, "color", [], [("id", "Id")], [("color", "Color"), ("pick", "Id")], [PR("colors", "ColorStops", 0.0, 1.0, null), P("size", "Length", 0.002, 1.0, null), P("detail", "Float", 0.0, 1.0, null), P("grain", "Length", 0.0, 0.05, null), P("speckle", "Float", 0.0, 1.0, null), P("blend", "Float", 0.0, 1.0, null), P("pieces", "Float", 0.0, 1.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("peel_off", 1, "gone", [], [("height", "Gray"), ("id", "Id"), ("density", "Gray")], [("gone", "Gray"), ("edge", "Gray"), ("height", "Gray"), ("piece", "Id")], [P("amount", "Float", 0.0, 1.0, null), P("size", "Length", 0.004, 0.5, null), P("rough", "Float", 0.0, 1.0, null), P("edges", "Float", 0.0, 2.0, null), P("curl", "Float", 0.0, 1.0, null), P("stretch", "Float", 1.0, 12.0, null), P("direction", "Enum", null, null, new[] { "x", "y" }), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("perlin", 2, "out", [], [], [("out", "Gray")], [P("freq", "Int", 1.0, 256.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("pick_cells", 1, "mask", [("id", "Id")], [], [("mask", "Gray")], [P("columns", "Int", 1.0, 128.0, null), P("rows", "Int", 1.0, 128.0, null), P("cells", "Cells", 0.0, 127.0, null), P("count", "Int", 0.0, 4096.0, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
@@ -2292,7 +2414,7 @@ internal static class PatinaNodeCatalog
         Reg("points", 2, "height", [], [], [("height", "Gray"), ("id", "Id"), ("uv", "Vec2")], [P("positions", "Positions", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "disc", "square", "line", "star", "leaf", "pebble", "chip", "footprint", "tuft" }), P("size", "Length", 0.001, 0.2, null), P("scale", "Vec2Param", 0.0, 1.0, null), P("aspect", "Float", 0.02, 1.0, null), P("angle", "Float", -180.0, 180.0, null), P("angle_spread", "Float", 0.0, 360.0, null), P("value", "Vec2Param", 0.0, 1.0, null), P("profile", "Enum", null, null, new[] { "flat", "dome", "cone" }), P("softness", "Float", 0.0, 1.0, null), P("jitter", "Length", 0.0, 0.1, null), P("combine", "Enum", null, null, new[] { "max", "add" }), P("seed", "Seed", 0.0, 4294967295.0, null), P("repeat", "IntVec2Param", 1.0, 64.0, null), P("outline", "Enum", null, null, new[] { "auto", "clean", "natural" }), P("rough", "Float", 0.0, 1.0, null)]);
         Reg("posterize", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("steps", "Int", 2.0, 256.0, null)]);
         Reg("pow", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("exponent", "Float", 0.0, 8.0, null)]);
-        Reg("ramp", 1, "out", [("x", "Gray")], [], [("out", "Color")], [P("stops", "ColorStops", 0.0, 1.0, null), P("interpolation", "Enum", null, null, new[] { "linear", "smooth", "constant" })]);
+        Reg("ramp", 1, "out", [("x", "Gray")], [], [("out", "Color")], [PR("stops", "ColorStops", 0.0, 1.0, null), P("interpolation", "Enum", null, null, new[] { "linear", "smooth", "constant" })]);
         Reg("recess", 5, "depth", [], [], [("depth", "Gray"), ("mask", "Gray"), ("surround", "Gray"), ("sill", "Gray"), ("block", "Id"), ("id", "Id"), ("uv", "Vec2")], [P("positions", "Positions", 0.0, 1.0, null), P("size", "Vec2Param", 0.0, 1.0, null), P("shape", "Enum", null, null, new[] { "rect", "arch", "round" }), P("rise", "Float", 0.0, 1.0, null), P("repeat", "IntVec2Param", 1.0, 32.0, null), P("uneven", "Float", 0.0, 1.0, null), P("reveal", "Length", 0.0, 0.1, null), P("surround", "Length", 0.0, 0.2, null), P("sill", "Length", 0.0, 0.1, null), P("stones", "Length", 0.0, 0.3, null), P("wear", "Float", 0.0, 1.0, null), P("raised", "Bool", null, null, null), P("seed", "Seed", 0.0, 4294967295.0, null)]);
         Reg("remap", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("from_lo", "Float", -10.0, 10.0, null), P("from_hi", "Float", -10.0, 10.0, null), P("to_lo", "Float", -10.0, 10.0, null), P("to_hi", "Float", -10.0, 10.0, null), P("clamp", "Bool", null, null, null)]);
         Reg("repeat", 1, "out", [("x", "GrayOrColor")], [], [("out", "Like(x)")], [P("count", "Int", 1.0, 16.0, null)]);

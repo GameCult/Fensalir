@@ -52,6 +52,8 @@ public sealed unsafe class FensalirDevice : IDisposable
     private static bool activeGbvEnabled;
     private static int liveDeviceCount;
 
+    private readonly record struct PendingDeviceLost(Result Reason, string Operation);
+
     private readonly IDXGIFactory4? factory;
     private readonly IDXGISwapChain3? swapChain;
     private readonly ID3D12InfoQueue? infoQueue;
@@ -659,15 +661,14 @@ public sealed unsafe class FensalirDevice : IDisposable
         width = Math.Max(1u, width);
         height = Math.Max(1u, height);
 
-        lock (idleLock)
+        ExecuteUnderIdleLock(onDeviceLost =>
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
             if (width == Width && height == Height)
             {
                 return;
             }
 
-            WaitForIdleLocked();
+            WaitForIdleLocked(onDeviceLost);
 
             captureReadbackBuffer?.Dispose();
             captureReadbackBuffer = null;
@@ -694,7 +695,8 @@ public sealed unsafe class FensalirDevice : IDisposable
                 if (IsDeviceLostHResult(hr))
                 {
                     Result reason = QueryDeviceRemovedReason(Device);
-                    LatchDeviceLost(reason.Failure ? reason : hr, "FensalirDevice.Resize");
+                    Result latchedHr = reason.Failure ? reason : hr;
+                    onDeviceLost(latchedHr, "FensalirDevice.Resize");
                     throw new FensalirDeviceLostException(hr, reason, "FensalirDevice.Resize");
                 }
 
@@ -710,31 +712,42 @@ public sealed unsafe class FensalirDevice : IDisposable
                 hr.CheckError();
             }
 
-            AcquireSwapChainBuffers();
             Width = width;
             Height = height;
-        }
+            AcquireSwapChainBuffers();
+        });
     }
 
     /// <summary>
     /// Full GPU idle barrier. Allowed ONLY on shutdown, resize, or explicit headless readback.
     /// </summary>
-    public void WaitForIdle()
+    public void WaitForIdle() =>
+        ExecuteUnderIdleLock(WaitForIdleLocked);
+
+    internal void ExecuteUnderIdleLock(Action<Action<Result, string>> action)
     {
-        lock (idleLock)
+        PendingDeviceLost? pendingDeviceLost = null;
+        try
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-            WaitForIdleLocked();
+            lock (idleLock)
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+                action((reason, op) => pendingDeviceLost ??= TryLatchDeviceLostState(reason, op));
+            }
+        }
+        finally
+        {
+            InvokePendingDeviceLost(pendingDeviceLost);
         }
     }
 
-    private void WaitForIdleLocked()
+    private void WaitForIdleLocked(Action<Result, string> onDeviceLost)
     {
-        WaitQueueIdleLocked(DirectQueue);
-        WaitQueueIdleLocked(ComputeQueue);
+        WaitQueueIdleLocked(DirectQueue, onDeviceLost);
+        WaitQueueIdleLocked(ComputeQueue, onDeviceLost);
     }
 
-    private void WaitQueueIdleLocked(ID3D12CommandQueue queue)
+    private void WaitQueueIdleLocked(ID3D12CommandQueue queue, Action<Result, string> onDeviceLost)
     {
         var value = ++idleFenceValue;
         queue.Signal(idleFence, value);
@@ -745,7 +758,7 @@ public sealed unsafe class FensalirDevice : IDisposable
             idleEvent,
             DefaultFenceWaitTimeout,
             "FensalirDevice.WaitQueueIdle",
-            LatchDeviceLost);
+            onDeviceLost);
     }
 
     internal static void WaitForFenceBounded(
@@ -847,7 +860,7 @@ public sealed unsafe class FensalirDevice : IDisposable
                 }
             }
 
-            int waitMs = Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds));
+            int waitMs = (int)Math.Clamp(Math.Ceiling(remaining.TotalMilliseconds), 1.0, int.MaxValue);
             bool signaled = fenceEvent.WaitOne(waitMs);
             completed = getCompletedValue();
             if (completed == ulong.MaxValue)
@@ -916,23 +929,34 @@ public sealed unsafe class FensalirDevice : IDisposable
         hr == Vortice.DXGI.ResultCode.DeviceHung ||
         hr == Vortice.DXGI.ResultCode.DriverInternalError;
 
-    private void LatchDeviceLost(Result reason, string operation)
+    private PendingDeviceLost? TryLatchDeviceLostState(Result reason, string operation)
     {
         if (Interlocked.Exchange(ref deviceLostRaised, 1) == 0)
         {
             Volatile.Write(ref deviceRemovedReasonCode, reason.Code);
             isDeviceLost = true;
-            DeviceLost?.Invoke(reason, operation);
+            return new PendingDeviceLost(reason, operation);
         }
-        else
+
+        var spinner = new SpinWait();
+        while (!isDeviceLost)
         {
-            var spinner = new SpinWait();
-            while (!isDeviceLost)
-            {
-                spinner.SpinOnce();
-            }
+            spinner.SpinOnce();
+        }
+
+        return null;
+    }
+
+    private void InvokePendingDeviceLost(PendingDeviceLost? pending)
+    {
+        if (pending is { } latched)
+        {
+            DeviceLost?.Invoke(latched.Reason, latched.Operation);
         }
     }
+
+    private void LatchDeviceLost(Result reason, string operation) =>
+        InvokePendingDeviceLost(TryLatchDeviceLostState(reason, operation));
 
     /// <summary>
     /// Drains any D3D12 debug layer validation errors/corruption messages recorded since the last call.
@@ -1027,13 +1051,14 @@ public sealed unsafe class FensalirDevice : IDisposable
             return;
         }
 
+        PendingDeviceLost? pendingDeviceLost = null;
         try
         {
             lock (idleLock)
             {
                 try
                 {
-                    WaitForIdleLocked();
+                    WaitForIdleLocked((reason, op) => pendingDeviceLost ??= TryLatchDeviceLostState(reason, op));
                 }
                 catch
                 {
@@ -1065,6 +1090,7 @@ public sealed unsafe class FensalirDevice : IDisposable
         }
         finally
         {
+            InvokePendingDeviceLost(pendingDeviceLost);
             Interlocked.Decrement(ref liveDeviceCount);
         }
     }

@@ -247,6 +247,83 @@ public sealed class SaltyR2aCoreHardeningCpuTests
     }
 
     [Fact]
+    public async Task FfmpegPipeVideoRecorder_ConcurrentWriteFrameAbortAndDispose_ZeroNullRefOrObjectDisposed()
+    {
+        string tempDir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), "fensalir-r2a-concurrent-" + Guid.NewGuid().ToString("N"))).FullName;
+
+        try
+        {
+            byte[] frame = new byte[64 * 64 * 4];
+            var opts = new FfmpegVideoOptions(
+                OutputPath: Path.Combine(tempDir, "concurrent.mp4"),
+                Width: 64,
+                Height: 64,
+                Fps: 30,
+                PixelFormat: CapturePixelFormat.Bgra8,
+                FinishTimeout: TimeSpan.FromSeconds(120));
+
+            for (int iter = 0; iter < 5; iter++)
+            {
+                using var pipeServer = new AnonymousPipeServerStream(PipeDirection.Out);
+                using var pipeClient = new AnonymousPipeClientStream(PipeDirection.In, pipeServer.ClientSafePipeHandle);
+                using var drainCts = new CancellationTokenSource();
+                Task readerTask = Task.Run(async () =>
+                {
+                    byte[] buf = new byte[8192];
+                    try
+                    {
+                        while (await pipeClient.ReadAsync(buf, drainCts.Token) > 0) { }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (IOException) { }
+                });
+
+                var recorder = new FfmpegPipeVideoRecorder(opts with { OutputPath = Path.Combine(tempDir, $"c_{iter}.mp4") }, pipeServer);
+                using var startGate = new ManualResetEventSlim(false);
+                Task writerTask = Task.Run(() =>
+                {
+                    startGate.Wait();
+                    for (int f = 0; f < 200; f++)
+                    {
+                        if (!recorder.WriteFrame(frame))
+                        {
+                            break;
+                        }
+                    }
+                });
+
+                Task abortTask = Task.Run(async () =>
+                {
+                    startGate.Wait();
+                    await Task.Delay(2);
+                    recorder.Abort();
+                });
+
+                startGate.Set();
+                await Task.WhenAll(writerTask, abortTask);
+
+                // Concurrent Abort + Finish + Dispose must not race or throw NRE/ODE.
+                Task t1 = Task.Run(() => recorder.Abort());
+                Task t2 = Task.Run(() => recorder.Finish());
+                Task t3 = Task.Run(() => recorder.Dispose());
+                await Task.WhenAll(t1, t2, t3);
+
+                drainCts.Cancel();
+                await readerTask;
+                Assert.True(recorder.HasFailed);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void Win32Window_DisposeLastWindow_AllowsSubsequentWindowPumpWithoutStaleWmQuit_AndSetsIsClosed()
     {
         if (!OperatingSystem.IsWindows())
@@ -386,6 +463,47 @@ public sealed class SaltyR2aCoreHardeningTests
         Assert.Throws<ObjectDisposedException>(() => device.WaitForIdle());
         Assert.Throws<ObjectDisposedException>(() => device.GetCurrentRtv());
         Assert.Throws<ObjectDisposedException>(() => device.GetCurrentRenderTargetResource());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void FensalirDevice_DeviceLostSubscriberCallingWaitForIdleAndDispose_DoesNotDeadlock()
+    {
+        var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: false);
+        using var unsignaledFence = device.Device.CreateFence(0, FenceFlags.None);
+        using var fenceEvent = new AutoResetEvent(false);
+
+        int subscriberEntered = 0;
+        int subscriberCompleted = 0;
+        device.DeviceLost += (_, _) =>
+        {
+            Interlocked.Increment(ref subscriberEntered);
+
+            // Re-entering WaitForIdle and calling Dispose from another thread MUST NOT deadlock on idleLock.
+            Task waitTask = Task.Run(() => device.WaitForIdle());
+            Assert.True(waitTask.Wait(TimeSpan.FromSeconds(3)), "WaitForIdle inside DeviceLost subscriber deadlocked!");
+
+            Task disposeTask = Task.Run(() => device.Dispose());
+            Assert.True(disposeTask.Wait(TimeSpan.FromSeconds(3)), "Dispose inside DeviceLost subscriber deadlocked!");
+
+            Interlocked.Increment(ref subscriberCompleted);
+        };
+
+        var ex = Assert.Throws<FensalirDeviceLostException>(() =>
+            device.ExecuteUnderIdleLock(onLost =>
+                FensalirDevice.WaitForFenceBounded(
+                    device.Device,
+                    unsignaledFence,
+                    targetValue: 1,
+                    fenceEvent,
+                    TimeSpan.FromMilliseconds(15),
+                    "SubscriberDeadlockProbe",
+                    onLost)));
+
+        Assert.Equal("SubscriberDeadlockProbe", ex.Operation);
+        Assert.Equal(1, subscriberEntered);
+        Assert.Equal(1, subscriberCompleted);
+        Assert.True(device.IsDeviceLost);
     }
 
     [Fact]
@@ -530,6 +648,130 @@ public sealed class SaltyR2aCoreHardeningTests
         Assert.Equal(128u, readback.Width);
         Assert.Equal(2, readback.FreeCount);
 
+        device.WaitForIdle();
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void GpuFrameReadbackRing_CancelCapture_HeadWithTail_Middle_AndTailWithHead_Scenarios()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var frameRing = new FrameRing(device.Device);
+        using var readback = new GpuFrameReadbackRing(device.Device, w, h, Format.B8G8R8A8_UNorm, slotCount: 3);
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.B8G8R8A8_UNorm, w, h, 1, 1, 1, 0, ResourceFlags.AllowRenderTarget),
+            ResourceStates.Common);
+
+        // 1. Head-with-tail: single AwaitingSignal slot (head == tail-1) cancelled immediately restores full capacity.
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            ReadbackTicket? t0 = readback.TryRecordCapture(cmd, tex, ResourceStates.Common, new CaptureFrameMeta(10));
+            Assert.NotNull(t0);
+            readback.CancelCapture(t0!.Value);
+            Assert.Equal(3, readback.FreeCount);
+            Assert.Equal(0, readback.AwaitingSignalCount);
+            Assert.Equal(0, readback.PendingCount);
+            cmd.Close();
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // 2. Tail-with-head: slot 0 Pending at head, slot 1 AwaitingSignal at tail cancelled -> Pending drains cleanly.
+        {
+            var s0 = frameRing.BeginFrame();
+            using var cmd0 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s0.DirectAllocator);
+            ReadbackTicket? t0 = readback.TryRecordCapture(cmd0, tex, ResourceStates.Common, new CaptureFrameMeta(20));
+            Assert.NotNull(t0);
+            cmd0.Close();
+            device.DirectQueue.ExecuteCommandList(cmd0);
+            readback.MarkSubmitted(device.DirectQueue, t0!.Value);
+            frameRing.EndFrame(device.DirectQueue);
+
+            var s1 = frameRing.BeginFrame();
+            using var cmd1 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s1.DirectAllocator);
+            ReadbackTicket? t1 = readback.TryRecordCapture(cmd1, tex, ResourceStates.Common, new CaptureFrameMeta(21));
+            Assert.NotNull(t1);
+            readback.CancelCapture(t1!.Value);
+            Assert.Equal(2, readback.FreeCount);
+            Assert.Equal(1, readback.PendingCount);
+            Assert.Equal(0, readback.AwaitingSignalCount);
+            cmd1.Close();
+            frameRing.EndFrame(device.DirectQueue);
+
+            var drained = new List<ulong>();
+            Assert.Equal(1, readback.Flush((in CapturedFrame f) => drained.Add(f.Meta.FrameIndex)));
+            Assert.Equal(new ulong[] { 20 }, drained);
+            Assert.Equal(3, readback.FreeCount);
+        }
+
+        // 3. Middle slot cancelled: Pending(30), AwaitingSignal(31 cancelled), Pending(32) -> Flush drains [30, 32] and frees all 3.
+        {
+            var s0 = frameRing.BeginFrame();
+            using var cmd0 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s0.DirectAllocator);
+            ReadbackTicket? t0 = readback.TryRecordCapture(cmd0, tex, ResourceStates.Common, new CaptureFrameMeta(30));
+            cmd0.Close();
+            device.DirectQueue.ExecuteCommandList(cmd0);
+            readback.MarkSubmitted(device.DirectQueue, t0!.Value);
+            frameRing.EndFrame(device.DirectQueue);
+
+            var s1 = frameRing.BeginFrame();
+            using var cmd1 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s1.DirectAllocator);
+            ReadbackTicket? t1 = readback.TryRecordCapture(cmd1, tex, ResourceStates.Common, new CaptureFrameMeta(31));
+            cmd1.Close();
+            frameRing.EndFrame(device.DirectQueue);
+
+            var s2 = frameRing.BeginFrame();
+            using var cmd2 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s2.DirectAllocator);
+            ReadbackTicket? t2 = readback.TryRecordCapture(cmd2, tex, ResourceStates.Common, new CaptureFrameMeta(32));
+            cmd2.Close();
+            device.DirectQueue.ExecuteCommandList(cmd2);
+            readback.MarkSubmitted(device.DirectQueue, t2!.Value);
+            frameRing.EndFrame(device.DirectQueue);
+
+            readback.CancelCapture(t1!.Value);
+            Assert.Equal(0, readback.AwaitingSignalCount);
+            Assert.Equal(2, readback.PendingCount);
+
+            var drained = new List<ulong>();
+            Assert.Equal(2, readback.Flush((in CapturedFrame f) => drained.Add(f.Meta.FrameIndex)));
+            Assert.Equal(new ulong[] { 30, 32 }, drained);
+            Assert.Equal(3, readback.FreeCount);
+        }
+
+        // 4. Head slot cancelled while second AwaitingSignal slot exists: head advances cleanly and second slot submits & flushes.
+        {
+            var s0 = frameRing.BeginFrame();
+            using var cmd0 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s0.DirectAllocator);
+            ReadbackTicket? t0 = readback.TryRecordCapture(cmd0, tex, ResourceStates.Common, new CaptureFrameMeta(40));
+            cmd0.Close();
+            frameRing.EndFrame(device.DirectQueue);
+
+            var s1 = frameRing.BeginFrame();
+            using var cmd1 = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, s1.DirectAllocator);
+            ReadbackTicket? t1 = readback.TryRecordCapture(cmd1, tex, ResourceStates.Common, new CaptureFrameMeta(41));
+            cmd1.Close();
+
+            readback.CancelCapture(t0!.Value);
+            Assert.Equal(2, readback.FreeCount);
+            Assert.Equal(1, readback.AwaitingSignalCount);
+
+            device.DirectQueue.ExecuteCommandList(cmd1);
+            readback.MarkSubmitted(device.DirectQueue, t1!.Value);
+            frameRing.EndFrame(device.DirectQueue);
+
+            var drained = new List<ulong>();
+            Assert.Equal(1, readback.Flush((in CapturedFrame f) => drained.Add(f.Meta.FrameIndex)));
+            Assert.Equal(new ulong[] { 41 }, drained);
+            Assert.Equal(3, readback.FreeCount);
+        }
+
+        readback.Resize(96, 96);
+        Assert.Equal(96u, readback.Width);
         device.WaitForIdle();
         Assert.Empty(device.DrainValidationErrors());
     }

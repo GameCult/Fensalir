@@ -27,6 +27,8 @@ public sealed class WasapiAudioOutput : IDisposable
     private readonly Thread? thread;
     private readonly ManualResetEvent? stopEvent;
     private readonly AutoResetEvent? deviceChangedEvent;
+    private readonly object deviceChangedSync = new();
+    private bool deviceChangedDisposed;
     private float[] scratch = [];
     private string? lastError;
     private int outputSampleRate;
@@ -101,7 +103,11 @@ public sealed class WasapiAudioOutput : IDisposable
         if (joined)
         {
             stopEvent?.Dispose();
-            deviceChangedEvent?.Dispose();
+            lock (deviceChangedSync)
+            {
+                deviceChangedDisposed = true;
+                deviceChangedEvent?.Dispose();
+            }
         }
     }
 
@@ -429,7 +435,20 @@ public sealed class WasapiAudioOutput : IDisposable
         }
 
         Volatile.Write(ref defaultDeviceChangePending, 1);
-        deviceChangedEvent?.Set();
+        lock (deviceChangedSync)
+        {
+            if (!deviceChangedDisposed)
+            {
+                try
+                {
+                    deviceChangedEvent?.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Belt-and-suspenders: never let an exception escape across the COM callback boundary.
+                }
+            }
+        }
     }
 
     private static void ReleaseComObject(object? comObject)

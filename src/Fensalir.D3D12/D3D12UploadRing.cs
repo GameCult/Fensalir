@@ -77,7 +77,7 @@ public sealed unsafe class D3D12UploadRing : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         var size = Align256(Unsafe.SizeOf<T>());
-        if (checked(cursor + size) > CapacityBytes)
+        if ((long)cursor + size > CapacityBytes)
         {
             throw new InvalidOperationException(
                 $"D3D12 upload ring '{Name}' exhausted ({cursor}/{CapacityBytes} bytes used, requested {size} bytes).");
@@ -85,7 +85,7 @@ public sealed unsafe class D3D12UploadRing : IDisposable
 
         var offset = cursor;
         Unsafe.Write(mapped + offset, value);
-        cursor = checked(cursor + size);
+        cursor += size;
         return new D3D12UploadAllocation(GpuVirtualAddress + (ulong)offset, (uint)size, offset, Unsafe.SizeOf<T>());
     }
 
@@ -93,21 +93,23 @@ public sealed unsafe class D3D12UploadRing : IDisposable
         where T : unmanaged
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        var byteCount = checked(Unsafe.SizeOf<T>() * values.Length);
-        var size = Align256(byteCount);
-        if (checked(cursor + size) > CapacityBytes)
+        long byteCountLong = (long)Unsafe.SizeOf<T>() * values.Length;
+        long alignedSizeLong = (byteCountLong + 255L) & ~255L;
+        if ((long)cursor + alignedSizeLong > CapacityBytes)
         {
             throw new InvalidOperationException(
-                $"D3D12 upload ring '{Name}' exhausted ({cursor}/{CapacityBytes} bytes used, requested {size} bytes).");
+                $"D3D12 upload ring '{Name}' exhausted ({cursor}/{CapacityBytes} bytes used, requested {alignedSizeLong} bytes).");
         }
 
+        int byteCount = (int)byteCountLong;
+        int size = (int)alignedSizeLong;
         var offset = cursor;
         if (byteCount > 0)
         {
             MemoryMarshal.AsBytes(values).CopyTo(new Span<byte>(mapped + offset, byteCount));
         }
 
-        cursor = checked(cursor + size);
+        cursor += size;
         return new D3D12UploadAllocation(GpuVirtualAddress + (ulong)offset, (uint)size, offset, byteCount);
     }
 

@@ -23,12 +23,17 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
     private readonly int _expectedFrameBytes;
     private readonly bool _leavePipeOpen;
     private readonly Stopwatch _wallClock = new();
+    private readonly object _stateLock = new();
 
     private Process? _process;
     private Stream? _stdin;
     private Task? _stderrDrainTask;
     private byte[]? _rowScratch;
     private int _framesWritten;
+    private int _activeWrites;
+    private bool _finishing;
+    private bool _aborting;
+    private bool _teardownInProgress;
     private bool _finished;
     private bool _aborted;
     private bool _disposed;
@@ -92,8 +97,9 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
                 $"pixFmt={PixelFormat.ToFfmpegPixFmt()} totalFrames={TotalFrames} " +
                 $"audio={(hasAudio ? options.AudioPath : "none")} log='{_logPath}'");
         }
-        catch
+        catch (Exception ex)
         {
+            SafeLog(options.OnLog, $"[Capture] Warning: Failed during ffmpeg recorder startup: {ex.Message}");
             if (_stdin is not null)
             {
                 try { _stdin.Dispose(); } catch { }
@@ -106,8 +112,15 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
                 {
                     _process.Kill(entireProcessTree: true);
                 }
+
+                _process.WaitForExit(1_000);
             }
             catch { }
+
+            if (_stderrDrainTask is not null)
+            {
+                try { _stderrDrainTask.Wait(1_000); } catch { }
+            }
 
             try { _process.Dispose(); } catch { }
             _process = null;
@@ -216,8 +229,6 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
     public bool WriteFrame(ReadOnlySpan<byte> tightlyPacked, CaptureFrameMeta meta = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
         if (tightlyPacked.Length != _expectedFrameBytes)
         {
             throw new ArgumentException(
@@ -225,52 +236,102 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
                 nameof(tightlyPacked));
         }
 
-        if (_finished || _aborted || HasFailed || _stdin is null)
+        Stream stdin;
+        string? prematureExitLog = null;
+        lock (_stateLock)
         {
-            return false;
-        }
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (_process is { HasExited: true })
-        {
-            int exitedCode = _process.ExitCode;
-            ExitCode ??= exitedCode;
-            HasFailed = true;
-            LastError = $"ffmpeg exited prematurely (code {exitedCode}) before frame {_framesWritten}.";
-            Log($"[Capture] Error: {LastError}");
-            return false;
-        }
-
-        string? kfPath = null;
-        if (!string.IsNullOrWhiteSpace(meta.KeyframeFileName) && !string.IsNullOrWhiteSpace(_keyframesDir))
-        {
-            kfPath = ResolveSafeKeyframePath(_keyframesDir, meta.KeyframeFileName);
-        }
-
-        if (kfPath is not null)
-        {
-            try
+            if (_finished || _finishing || _aborted || _aborting || HasFailed || _stdin is null)
             {
-                SaveKeyframePng(kfPath, tightlyPacked, meta);
+                return false;
             }
-            catch (Exception ex)
+
+            if (_process is { HasExited: true })
             {
-                Log($"[Capture] Warning: Failed to save milestone PNG keyframe '{kfPath}': {ex.Message}");
+                int exitedCode = _process.ExitCode;
+                ExitCode ??= exitedCode;
+                HasFailed = true;
+                LastError = $"ffmpeg exited prematurely (code {exitedCode}) before frame {_framesWritten}.";
+                prematureExitLog = $"[Capture] Error: {LastError}";
+                stdin = null!;
             }
+            else
+            {
+                _activeWrites++;
+                stdin = _stdin;
+            }
+        }
+
+        if (prematureExitLog is not null)
+        {
+            Log(prematureExitLog);
+            return false;
         }
 
         try
         {
-            _stdin.Write(tightlyPacked);
-            _framesWritten++;
-            LogProgressIfNeeded(meta);
-            return true;
+            string? kfPath = null;
+            if (!string.IsNullOrWhiteSpace(meta.KeyframeFileName) && !string.IsNullOrWhiteSpace(_keyframesDir))
+            {
+                kfPath = ResolveSafeKeyframePath(_keyframesDir, meta.KeyframeFileName);
+            }
+
+            if (kfPath is not null)
+            {
+                try
+                {
+                    SaveKeyframePng(kfPath, tightlyPacked, meta);
+                }
+                catch (Exception ex)
+                {
+                    Log($"[Capture] Warning: Failed to save milestone PNG keyframe '{kfPath}': {ex.Message}");
+                }
+            }
+
+            try
+            {
+                stdin.Write(tightlyPacked);
+                int writtenCount;
+                lock (_stateLock)
+                {
+                    writtenCount = ++_framesWritten;
+                }
+
+                LogProgressIfNeeded(meta, writtenCount);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                string? errorLog = null;
+                lock (_stateLock)
+                {
+                    if (!_aborted && !_aborting)
+                    {
+                        HasFailed = true;
+                        LastError ??= $"Pipe write failed at frame {_framesWritten}: {ex.Message}";
+                        errorLog = $"[Capture] Error: {LastError}";
+                    }
+                }
+
+                if (errorLog is not null)
+                {
+                    Log(errorLog);
+                }
+
+                return false;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            HasFailed = true;
-            LastError = $"Pipe write failed at frame {_framesWritten}: {ex.Message}";
-            Log($"[Capture] Error: {LastError}");
-            return false;
+            lock (_stateLock)
+            {
+                _activeWrites--;
+                if (_activeWrites == 0)
+                {
+                    Monitor.PulseAll(_stateLock);
+                }
+            }
         }
     }
 
@@ -279,8 +340,6 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
     public bool TryWritePitchedFrame(in CapturedFrame frame)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
         if (frame.Width != Width || frame.Height != Height)
         {
             throw new ArgumentException(
@@ -311,18 +370,29 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
                 nameof(frame));
         }
 
-        if (_finished || _aborted || HasFailed || _stdin is null)
+        string? prematureExitLog = null;
+        lock (_stateLock)
         {
-            return false;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_finished || _finishing || _aborted || _aborting || HasFailed || _stdin is null)
+            {
+                return false;
+            }
+
+            if (_process is { HasExited: true })
+            {
+                int exitedCode = _process.ExitCode;
+                ExitCode ??= exitedCode;
+                HasFailed = true;
+                LastError = $"ffmpeg exited prematurely (code {exitedCode}) before frame {_framesWritten}.";
+                prematureExitLog = $"[Capture] Error: {LastError}";
+            }
         }
 
-        if (_process is { HasExited: true })
+        if (prematureExitLog is not null)
         {
-            int exitedCode = _process.ExitCode;
-            ExitCode ??= exitedCode;
-            HasFailed = true;
-            LastError = $"ffmpeg exited prematurely (code {exitedCode}) before frame {_framesWritten}.";
-            Log($"[Capture] Error: {LastError}");
+            Log(prematureExitLog);
             return false;
         }
 
@@ -331,198 +401,331 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
             return WriteFrame(frame.PitchedBytes[.._expectedFrameBytes], frame.Meta);
         }
 
-        _rowScratch ??= GC.AllocateUninitializedArray<byte>(_expectedFrameBytes);
-        PixelRowPacker.UnpadRows(frame.PitchedBytes, frame.RowPitchBytes, Width, Height, _bpp, _rowScratch);
-        return WriteFrame(_rowScratch, frame.Meta);
+        byte[] scratch = Interlocked.Exchange(ref _rowScratch, null)
+            ?? GC.AllocateUninitializedArray<byte>(_expectedFrameBytes);
+        try
+        {
+            PixelRowPacker.UnpadRows(frame.PitchedBytes, frame.RowPitchBytes, Width, Height, _bpp, scratch);
+            return WriteFrame(scratch, frame.Meta);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _rowScratch, scratch, null);
+        }
     }
 
     public void Abort()
     {
-        if (_aborted)
-        {
-            return;
-        }
+        Stream? stdinToClose;
+        Process? processToKill;
+        Task? stderrTask;
+        bool ownsTeardown;
 
-        _aborted = true;
-        _finished = true;
-        HasFailed = true;
-        LastError ??= "Capture aborted.";
-
-        if (_stdin is not null)
+        lock (_stateLock)
         {
-            if (!_leavePipeOpen)
+            if (_finished)
             {
-                try
-                {
-                    _stdin.Dispose();
-                }
-                catch
-                {
-                    // Ignore pipe close errors during abort.
-                }
+                return;
             }
 
+            if (_aborting)
+            {
+                while (_teardownInProgress || !_finished)
+                {
+                    Monitor.Wait(_stateLock);
+                }
+
+                return;
+            }
+
+            _aborting = true;
+            _aborted = true;
+            HasFailed = true;
+            LastError ??= "Capture aborted.";
+
+            stdinToClose = _stdin;
             _stdin = null;
+            processToKill = _process;
+            stderrTask = _stderrDrainTask;
+
+            ownsTeardown = !_teardownInProgress;
+            if (ownsTeardown)
+            {
+                _teardownInProgress = true;
+            }
         }
 
-        if (_process is not null)
+        // Unblock any blocked pipe write or WaitForExit immediately outside _stateLock.
+        if (stdinToClose is not null && !_leavePipeOpen)
         {
             try
             {
-                if (!_process.HasExited)
-                {
-                    _process.Kill(entireProcessTree: true);
-                }
+                stdinToClose.Dispose();
+            }
+            catch
+            {
+                // Ignore pipe close errors during abort.
+            }
+        }
 
-                _process.WaitForExit(2_000);
-                if (_process.HasExited)
+        if (processToKill is not null)
+        {
+            try
+            {
+                if (!processToKill.HasExited)
                 {
-                    ExitCode ??= _process.ExitCode;
+                    processToKill.Kill(entireProcessTree: true);
                 }
             }
             catch (Exception ex)
             {
-                SafeLog(_options.OnLog, $"[Capture] Warning: Error aborting ffmpeg process: {ex.Message}");
+                SafeLog(_options.OnLog, $"[Capture] Warning: Error killing ffmpeg process during abort: {ex.Message}");
             }
         }
 
-        ExitCode ??= -1;
-
-        if (_stderrDrainTask is not null)
+        if (!ownsTeardown)
         {
-            try
+            lock (_stateLock)
             {
-                _stderrDrainTask.Wait(2_000);
+                while (_teardownInProgress || !_finished)
+                {
+                    Monitor.Wait(_stateLock);
+                }
             }
-            catch
-            {
-                // Ignore stderr drain timeout/exceptions during abort.
-            }
+
+            return;
         }
 
-        _wallClock.Stop();
+        int? killedExitCode = null;
+        try
+        {
+            if (processToKill is not null)
+            {
+                try
+                {
+                    processToKill.WaitForExit(2_000);
+                    if (processToKill.HasExited)
+                    {
+                        killedExitCode = processToKill.ExitCode;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeLog(_options.OnLog, $"[Capture] Warning: Error waiting for aborted ffmpeg process: {ex.Message}");
+                }
+            }
+
+            if (stderrTask is not null)
+            {
+                try
+                {
+                    stderrTask.Wait(2_000);
+                }
+                catch
+                {
+                    // Ignore stderr drain timeout/exceptions during abort.
+                }
+            }
+
+            _wallClock.Stop();
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                ExitCode ??= killedExitCode ?? -1;
+                _finished = true;
+                _teardownInProgress = false;
+                Monitor.PulseAll(_stateLock);
+            }
+        }
     }
 
     public int Finish()
     {
-        if (_finished)
+        Stream? stdinToClose;
+        Process? processToWait;
+        Task? stderrTask;
+        bool hadFailedBeforeFinish;
+
+        lock (_stateLock)
         {
-            return ExitCode ?? (HasFailed ? -1 : 0);
+            if (_finished)
+            {
+                return ExitCode ?? (HasFailed ? -1 : 0);
+            }
+
+            if (_finishing || _aborting || _teardownInProgress)
+            {
+                while (_teardownInProgress || !_finished)
+                {
+                    Monitor.Wait(_stateLock);
+                }
+
+                return ExitCode ?? (HasFailed ? -1 : 0);
+            }
+
+            _finishing = true;
+            _teardownInProgress = true;
+            while (_activeWrites > 0 && !_aborted && !_aborting)
+            {
+                Monitor.Wait(_stateLock);
+            }
+
+            stdinToClose = _stdin;
+            _stdin = null;
+            processToWait = _process;
+            stderrTask = _stderrDrainTask;
+            hadFailedBeforeFinish = HasFailed;
         }
 
-        _finished = true;
-
-        if (_stdin is not null)
+        int exitCode = hadFailedBeforeFinish ? -1 : 0;
+        try
         {
-            try
+            if (stdinToClose is not null)
             {
                 try
                 {
-                    _stdin.Flush();
-                }
-                catch (Exception ex)
-                {
-                    Log($"[Capture] Warning: Error flushing ffmpeg stdin: {ex.Message}");
-                }
-            }
-            finally
-            {
-                if (!_leavePipeOpen)
-                {
                     try
                     {
-                        _stdin.Dispose();
+                        stdinToClose.Flush();
                     }
                     catch (Exception ex)
                     {
-                        Log($"[Capture] Warning: Error disposing ffmpeg stdin: {ex.Message}");
+                        SafeLog(_options.OnLog, $"[Capture] Warning: Error flushing ffmpeg stdin: {ex.Message}");
                     }
                 }
-
-                _stdin = null;
-            }
-        }
-
-        int exitCode = HasFailed ? -1 : 0;
-        if (_process is not null)
-        {
-            exitCode = -1;
-            int finishTimeoutMs = ToPositiveMilliseconds(_options.FinishTimeout ?? DefaultFinishTimeout);
-            try
-            {
-                if (!_process.WaitForExit(finishTimeoutMs))
+                finally
                 {
-                    Log($"[Capture] Error: ffmpeg did not exit within {finishTimeoutMs} ms; killing process.");
-                    _process.Kill(entireProcessTree: true);
-                    _process.WaitForExit(5_000);
-                }
-
-                exitCode = _process.ExitCode;
-            }
-            catch (Exception ex)
-            {
-                Log($"[Capture] Error waiting for ffmpeg exit: {ex.Message}");
-            }
-        }
-
-        if (_stderrDrainTask is not null)
-        {
-            int stderrTimeoutMs = ToPositiveMilliseconds(_options.StderrDrainTimeout ?? DefaultStderrDrainTimeout);
-            try
-            {
-                if (!_stderrDrainTask.Wait(stderrTimeoutMs))
-                {
-                    Log($"[Capture] Warning: ffmpeg stderr drain did not complete within {stderrTimeoutMs} ms.");
+                    if (!_leavePipeOpen)
+                    {
+                        try
+                        {
+                            stdinToClose.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            SafeLog(_options.OnLog, $"[Capture] Warning: Error disposing ffmpeg stdin: {ex.Message}");
+                        }
+                    }
                 }
             }
-            catch (Exception ex)
+
+            if (processToWait is not null)
             {
-                Log($"[Capture] Warning: Error awaiting ffmpeg stderr drain: {ex.Message}");
+                exitCode = -1;
+                int finishTimeoutMs = ToPositiveMilliseconds(_options.FinishTimeout ?? DefaultFinishTimeout);
+                try
+                {
+                    if (!processToWait.WaitForExit(finishTimeoutMs))
+                    {
+                        SafeLog(_options.OnLog, $"[Capture] Error: ffmpeg did not exit within {finishTimeoutMs} ms; killing process.");
+                        processToWait.Kill(entireProcessTree: true);
+                        processToWait.WaitForExit(5_000);
+                    }
+
+                    if (processToWait.HasExited)
+                    {
+                        exitCode = processToWait.ExitCode;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeLog(_options.OnLog, $"[Capture] Error waiting for ffmpeg exit: {ex.Message}");
+                }
+            }
+
+            if (stderrTask is not null)
+            {
+                int stderrTimeoutMs = ToPositiveMilliseconds(_options.StderrDrainTimeout ?? DefaultStderrDrainTimeout);
+                try
+                {
+                    if (!stderrTask.Wait(stderrTimeoutMs))
+                    {
+                        SafeLog(_options.OnLog, $"[Capture] Warning: ffmpeg stderr drain did not complete within {stderrTimeoutMs} ms.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeLog(_options.OnLog, $"[Capture] Warning: Error awaiting ffmpeg stderr drain: {ex.Message}");
+                }
+            }
+
+            _wallClock.Stop();
+            if (processToWait is not null)
+            {
+                long sizeBytes = File.Exists(_outputPath) ? new FileInfo(_outputPath).Length : 0L;
+                int framesWrittenSnapshot;
+                lock (_stateLock)
+                {
+                    framesWrittenSnapshot = _framesWritten;
+                }
+
+                SafeLog(
+                    _options.OnLog,
+                    $"CAPTURE_RECORDER_FINISHED: exit={exitCode} frames={framesWrittenSnapshot}/{TotalFrames} " +
+                    $"size={(sizeBytes / (1024.0 * 1024.0)):F2}MiB wall={_wallClock.Elapsed.TotalSeconds:F1}s " +
+                    $"out='{_outputPath}' log='{_logPath}'");
+            }
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                if (exitCode != 0 && !HasFailed)
+                {
+                    HasFailed = true;
+                    LastError = $"ffmpeg exited with code {exitCode}. Inspect '{_logPath}'.";
+                }
+
+                ExitCode ??= exitCode;
+                _finished = true;
+                _teardownInProgress = false;
+                Monitor.PulseAll(_stateLock);
             }
         }
 
-        _wallClock.Stop();
-        if (_process is not null)
-        {
-            long sizeBytes = File.Exists(_outputPath) ? new FileInfo(_outputPath).Length : 0L;
-            Log(
-                $"CAPTURE_RECORDER_FINISHED: exit={exitCode} frames={_framesWritten}/{TotalFrames} " +
-                $"size={(sizeBytes / (1024.0 * 1024.0)):F2}MiB wall={_wallClock.Elapsed.TotalSeconds:F1}s " +
-                $"out='{_outputPath}' log='{_logPath}'");
-        }
-
-        if (exitCode != 0 && !HasFailed)
-        {
-            HasFailed = true;
-            LastError = $"ffmpeg exited with code {exitCode}. Inspect '{_logPath}'.";
-        }
-
-        ExitCode = exitCode;
-        return exitCode;
+        return ExitCode ?? exitCode;
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        bool needAbort;
+        bool needFinish;
+        lock (_stateLock)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            needAbort = !_finished && (HasFailed || _aborted || _aborting);
+            needFinish = !_finished && !needAbort;
         }
 
-        if (!_finished)
+        if (needAbort)
         {
-            if (HasFailed || _aborted)
-            {
-                Abort();
-            }
-            else
-            {
-                Finish();
-            }
+            Abort();
+        }
+        else if (needFinish)
+        {
+            Finish();
         }
 
-        _disposed = true;
-        _process?.Dispose();
-        _process = null;
+        Process? processToDispose;
+        lock (_stateLock)
+        {
+            while (_teardownInProgress || _activeWrites > 0)
+            {
+                Monitor.Wait(_stateLock);
+            }
+
+            processToDispose = _process;
+            _process = null;
+        }
+
+        processToDispose?.Dispose();
     }
 
     private bool ResolveAudioAvailability(FfmpegVideoOptions options)
@@ -572,28 +775,28 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
         Log($"CAPTURE_KEYFRAME: frame={meta.FrameIndex} t={meta.TimeSec:F2}s scale={meta.SimTimeScale:F3} path='{kfPath}'");
     }
 
-    private void LogProgressIfNeeded(in CaptureFrameMeta meta)
+    private void LogProgressIfNeeded(in CaptureFrameMeta meta, int framesWritten)
     {
-        bool isMilestone = (_framesWritten % 60 == 0) || (TotalFrames > 0 && _framesWritten == TotalFrames);
+        bool isMilestone = (framesWritten % 60 == 0) || (TotalFrames > 0 && framesWritten == TotalFrames);
         if (!isMilestone)
         {
             return;
         }
 
         double elapsedSec = Math.Max(0.001, _wallClock.Elapsed.TotalSeconds);
-        double encFps = _framesWritten / elapsedSec;
+        double encFps = framesWritten / elapsedSec;
         if (TotalFrames > 0)
         {
-            double etaSec = Math.Max(0.0, (TotalFrames - _framesWritten) / Math.Max(0.01, encFps));
+            double etaSec = Math.Max(0.0, (TotalFrames - framesWritten) / Math.Max(0.01, encFps));
             Log(
-                $"CAPTURE_PROGRESS: frame={_framesWritten}/{TotalFrames} " +
-                $"({(100.0 * _framesWritten / TotalFrames):F1}%) t={meta.TimeSec:F2}s " +
+                $"CAPTURE_PROGRESS: frame={framesWritten}/{TotalFrames} " +
+                $"({(100.0 * framesWritten / TotalFrames):F1}%) t={meta.TimeSec:F2}s " +
                 $"simScale={meta.SimTimeScale:F3} rate={encFps:F1}fps elapsed={elapsedSec:F1}s eta={etaSec:F1}s");
         }
         else
         {
             Log(
-                $"CAPTURE_PROGRESS: frame={_framesWritten} t={meta.TimeSec:F2}s " +
+                $"CAPTURE_PROGRESS: frame={framesWritten} t={meta.TimeSec:F2}s " +
                 $"simScale={meta.SimTimeScale:F3} rate={encFps:F1}fps elapsed={elapsedSec:F1}s");
         }
     }

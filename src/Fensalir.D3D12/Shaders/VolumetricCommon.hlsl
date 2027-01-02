@@ -180,6 +180,16 @@ float3 DirFromSkyViewUv(float2 uv, float horizonElevRad)
     return float3(cosE * cos(azimuth), sin(elev), cosE * sin(azimuth));
 }
 
+float3 SanitizeFp16Rgb(float3 rgb)
+{
+    return select(isfinite(rgb), clamp(rgb, 0.0f, 65504.0f), float3(0.0f, 0.0f, 0.0f));
+}
+
+float4 SanitizeVolumetricRgba(float4 v)
+{
+    return float4(SanitizeFp16Rgb(v.rgb), isfinite(v.a) ? saturate(v.a) : 1.0f);
+}
+
 float3 SampleTransmittanceLut(
     uint transmittanceSrv,
     uint clampSamplerIdx,
@@ -188,7 +198,7 @@ float3 SampleTransmittanceLut(
     float planetR,
     float atmoR)
 {
-    Texture2D<float4> lut = ResourceDescriptorHeap[transmittanceSrv];
+    Texture2D<float4> lut = ResourceDescriptorHeap[NonUniformResourceIndex(transmittanceSrv)];
     SamplerState samp = SamplerDescriptorHeap[clampSamplerIdx];
     float2 uv = TransmittanceUvFromRMu(r, mu, planetR, atmoR);
     return lut.SampleLevel(samp, uv, 0.0f).rgb;
@@ -202,7 +212,7 @@ float3 SampleMultiScatteringLut(
     float planetR,
     float atmoR)
 {
-    Texture2D<float4> lut = ResourceDescriptorHeap[multiScatteringSrv];
+    Texture2D<float4> lut = ResourceDescriptorHeap[NonUniformResourceIndex(multiScatteringSrv)];
     SamplerState samp = SamplerDescriptorHeap[clampSamplerIdx];
     float u = saturate(sunCosZenith * 0.5f + 0.5f);
     float v = saturate((r - planetR) / max(atmoR - planetR, 1e-4f));
@@ -215,7 +225,7 @@ float3 SampleSkyViewLut(
     float3 viewDir,
     float horizonElevRad)
 {
-    Texture2D<float4> lut = ResourceDescriptorHeap[skyViewSrv];
+    Texture2D<float4> lut = ResourceDescriptorHeap[NonUniformResourceIndex(skyViewSrv)];
     SamplerState samp = SamplerDescriptorHeap[clampSamplerIdx];
     float2 uv = SkyViewUvFromDir(viewDir, horizonElevRad);
     return lut.SampleLevel(samp, uv, 0.0f).rgb;

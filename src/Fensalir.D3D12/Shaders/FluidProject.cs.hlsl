@@ -118,7 +118,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
 
     if (isSolid)
     {
-        velOut[texel] = float4(vIn.xyz, 0.0f);
+        float3 solidVel = all(isfinite(vIn.xyz)) ? vIn.xyz : float3(0.0f, 0.0f, 0.0f);
+        velOut[texel] = float4(solidVel, 1.0f);
     }
     else
     {

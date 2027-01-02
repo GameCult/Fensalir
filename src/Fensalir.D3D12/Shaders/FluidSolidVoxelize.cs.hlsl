@@ -61,6 +61,34 @@ float SampleGroundHeight(float2 xz, FluidParams p)
     return (p.DemParams.y > 0.0f) ? (p.DemParams.x + raw * p.DemParams.y) : raw;
 }
 
+float3 SanitizeObbVelocity(float3 v)
+{
+    if (!all(isfinite(v)))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float maxComp = max(abs(v.x), max(abs(v.y), abs(v.z)));
+    if (maxComp <= 0.0f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    if (maxComp > 120.0f)
+    {
+        float3 scaled = v / maxComp;
+        float len = length(scaled);
+        v = (len > 1e-6f) ? (scaled * (120.0f / len)) : float3(0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        float vLen = length(v);
+        if (vLen > 120.0f)
+        {
+            v *= 120.0f / vLen;
+        }
+    }
+    return all(isfinite(v)) ? v : float3(0.0f, 0.0f, 0.0f);
+}
+
 // Dispatched as (3, 3, dirtySolidBrickCount * 3) to voxelize the full 18x18x18 padded brick.
 [numthreads(6, 6, 6)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_GroupIndex)
@@ -147,7 +175,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
             if (all(abs(localP) <= obb.HalfExtents + pad))
             {
                 isSolid = true;
-                wallVel = obb.Velocity;
+                wallVel = SanitizeObbVelocity(obb.Velocity);
                 break;
             }
         }

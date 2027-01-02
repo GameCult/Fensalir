@@ -41,7 +41,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     Texture2D<float4> currTex = ResourceDescriptorHeap[params.MarchResultSrv];
     RWTexture2D<float4> outHistory = ResourceDescriptorHeap[params.MarchHistoryUav];
 
-    float4 curr = currTex.Load(int3(dtid.xy, 0));
+    float4 curr = SanitizeVolumetricRgba(currTex.Load(int3(dtid.xy, 0)));
     if (params.HasMarchHistory == 0u)
     {
         outHistory[dtid.xy] = curr;
@@ -99,7 +99,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    float4 prevSample = prevHistoryTex.SampleLevel(clampSamp, prevUv, 0.0f);
+    float4 prevSample = SanitizeVolumetricRgba(prevHistoryTex.SampleLevel(clampSamp, prevUv, 0.0f));
 
     // 3x3 neighborhood RGB+T clamping so moving flames and cameras never ghost.
     int2 maxCoord = int2(max(params.MarchWidth, 1u) - 1u, max(params.MarchHeight, 1u) - 1u);
@@ -116,15 +116,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 continue;
             }
             int2 p = clamp(int2(dtid.xy) + int2(dx, dy), int2(0, 0), maxCoord);
-            float4 n = currTex.Load(int3(p, 0));
+            float4 n = SanitizeVolumetricRgba(currTex.Load(int3(p, 0)));
             min3 = min(min3, n);
             max3 = max(max3, n);
         }
     }
 
     float4 clampedPrev = clamp(prevSample, min3, max3);
-    float4 blended = lerp(clampedPrev, curr, 0.35f);
-    blended.rgb = max(blended.rgb, 0.0f);
-    blended.a = saturate(blended.a);
+    float4 blended = SanitizeVolumetricRgba(lerp(clampedPrev, curr, 0.35f));
     outHistory[dtid.xy] = blended;
 }

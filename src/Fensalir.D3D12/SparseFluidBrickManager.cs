@@ -91,6 +91,8 @@ public sealed class SparseFluidBrickManager
     private int capacity;
 
     private BrickSlotRecord[] slots = [];
+    private uint[] slotGeneration = [];
+    private uint generationEpoch;
     private ushort[] freeStack = [];
     private int freeTop;
 
@@ -124,6 +126,8 @@ public sealed class SparseFluidBrickManager
     // Pre-allocated scratch buffers
     private ushort[] tmpPendingEvict = [];
     private ExpandRequest[] tmpExpandReqs = [];
+    private readonly FluidBounds3D[] prevSolidBounds = new FluidBounds3D[SparseFluidConstants.MaxSolidObbs];
+    private int prevSolidBoundsCount;
 
     public SparseFluidBrickManager(SparseFluidQualityTier tier = SparseFluidQualityTier.High)
     {
@@ -148,6 +152,13 @@ public sealed class SparseFluidBrickManager
     public ReadOnlySpan<uint> NewClearBrickIds => newClearBrickIds.AsSpan(0, newClearBrickCount);
     public ReadOnlySpan<SparseFluidIndirectionPatchGpu> IndirectionPatches => indirPatches.AsSpan(0, indirPatchCount);
     public ReadOnlySpan<SparseFluidMacroPatchGpu> MacroPatches => macroPatches.AsSpan(0, macroPatchCount);
+    public ReadOnlySpan<uint> SlotGenerations => slotGeneration.AsSpan(0, capacity);
+
+    public void SnapshotSlotGenerations(Span<uint> destination)
+    {
+        var count = Math.Min(capacity, destination.Length);
+        slotGeneration.AsSpan(0, count).CopyTo(destination);
+    }
 
     public byte GetMacroMask(int mx, int my, int mz)
     {
@@ -173,6 +184,7 @@ public sealed class SparseFluidBrickManager
         capacity = budget.BrickCap;
 
         slots = new BrickSlotRecord[capacity];
+        slotGeneration = new uint[capacity];
         freeStack = new ushort[capacity];
         coordToSlot = new Dictionary<BrickKey, ushort>(capacity * 2 + 16);
         indirPatchDedup = new Dictionary<ulong, int>(capacity * 4 + 16);
@@ -211,6 +223,12 @@ public sealed class SparseFluidBrickManager
             brickMetas[i].Neighbor45 = SparseFluidConstants.PackTwoU16(SparseFluidConstants.EmptyBrickSlotU16, SparseFluidConstants.EmptyBrickSlotU16);
         }
         freeTop = capacity;
+        generationEpoch++;
+        for (var i = 0; i < capacity; i++)
+        {
+            slotGeneration[i] = Math.Max(slotGeneration[i] + 1u, generationEpoch);
+        }
+        prevSolidBoundsCount = 0;
 
         coordToSlot.Clear();
         indirPatchDedup.Clear();
@@ -271,7 +289,8 @@ public sealed class SparseFluidBrickManager
         ReadOnlySpan<SparseFluidInjectorGpu> injectors,
         ReadOnlySpan<SparseFluidActivityGpu> lastGpuActivity,
         ReadOnlySpan<RigidDebrisObbColliderGpu> movingSolids = default,
-        ReadOnlySpan<FluidBounds3D> invalidatedZones = default)
+        ReadOnlySpan<FluidBounds3D> invalidatedZones = default,
+        ReadOnlySpan<uint> activitySlotGens = default)
     {
         // Clear per-frame output lists
         indirPatchCount = 0;
@@ -334,6 +353,10 @@ public sealed class SparseFluidBrickManager
 
                 ref var rec = ref slots[slot];
                 if (!rec.Active)
+                {
+                    continue;
+                }
+                if (!activitySlotGens.IsEmpty && (slot >= activitySlotGens.Length || activitySlotGens[slot] != slotGeneration[slot]))
                 {
                     continue;
                 }
@@ -527,6 +550,9 @@ public sealed class SparseFluidBrickManager
 
         // 6. Emit deduplicated macro-mask patches
         EmitDirtyMacroPatches();
+
+        // 7. Snapshot current solid bounds for next step's vacated-brick invalidation
+        UpdatePrevSolidBounds(movingSolids);
     }
 
     /// <summary>
@@ -815,6 +841,7 @@ public sealed class SparseFluidBrickManager
         rec.Active = false;
         rec.NewlyAllocated = false;
         rec.SolidDirty = false;
+        slotGeneration[slot]++;
 
         freeStack[freeTop++] = slot;
 
@@ -947,7 +974,7 @@ public sealed class SparseFluidBrickManager
             aabbMax = Vector3.Max(aabbMax, bMax);
 
             var solidDirty = rec.SolidDirty || rec.NewlyAllocated;
-            if (!solidDirty && (!movingSolids.IsEmpty || !invalidatedZones.IsEmpty))
+            if (!solidDirty && (!movingSolids.IsEmpty || prevSolidBoundsCount > 0 || !invalidatedZones.IsEmpty))
             {
                 var padMin = bMin - new Vector3(dx);
                 var padMax = bMax + new Vector3(dx);
@@ -958,6 +985,18 @@ public sealed class SparseFluidBrickManager
                     {
                         solidDirty = true;
                         break;
+                    }
+                }
+
+                if (!solidDirty)
+                {
+                    for (var j = 0; j < prevSolidBoundsCount; j++)
+                    {
+                        if (prevSolidBounds[j].Intersects(padMin, padMax))
+                        {
+                            solidDirty = true;
+                            break;
+                        }
                     }
                 }
 
@@ -1067,5 +1106,29 @@ public sealed class SparseFluidBrickManager
         return obb.Center.X + r >= aabbMin.X && obb.Center.X - r <= aabbMax.X &&
                obb.Center.Y + r >= aabbMin.Y && obb.Center.Y - r <= aabbMax.Y &&
                obb.Center.Z + r >= aabbMin.Z && obb.Center.Z - r <= aabbMax.Z;
+    }
+
+    private void UpdatePrevSolidBounds(ReadOnlySpan<RigidDebrisObbColliderGpu> movingSolids)
+    {
+        var count = 0;
+        var maxHalfDiagPad = 0.5f * SparseFluidConstants.VoxelSizes[SparseFluidConstants.LodCount - 1];
+        var limit = Math.Min(movingSolids.Length, prevSolidBounds.Length);
+        for (var i = 0; i < limit; i++)
+        {
+            ref readonly var obb = ref movingSolids[i];
+            if ((obb.Flags & SparseFluidObbFlags.IgnoreFluid) != 0u)
+            {
+                continue;
+            }
+            var he = obb.HalfExtents;
+            var r = MathF.Sqrt(he.X * he.X + he.Y * he.Y + he.Z * he.Z) + maxHalfDiagPad;
+            if (!float.IsFinite(r) || !float.IsFinite(obb.Center.X) || !float.IsFinite(obb.Center.Y) || !float.IsFinite(obb.Center.Z))
+            {
+                continue;
+            }
+            var ext = new Vector3(r);
+            prevSolidBounds[count++] = new FluidBounds3D(obb.Center - ext, obb.Center + ext);
+        }
+        prevSolidBoundsCount = count;
     }
 }

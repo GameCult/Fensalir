@@ -62,11 +62,10 @@ bool SampleSparseFluid(
     out float3 dustTintAvg)
 {
     scalarSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float3 tintAccum = float3(0.0f, 0.0f, 0.0f);
-    float dustWeight = 0.0f;
+    dustTintAvg = float3(0.56f, 0.50f, 0.43f);
     float3 worldOrigin = fp.WorldOriginAndTime.xyz;
-    bool hitAnyBrick = false;
 
+    // Return on the first (finest) hit brick so overlapping LOD cascades never double-count.
     uint m = mask & 0xFu;
     while (m != 0u)
     {
@@ -82,25 +81,21 @@ bool SampleSparseFluid(
         {
             continue;
         }
-        hitAnyBrick = true;
 
         FluidBrickMeta meta = brickMetas[slot];
         float invDx = 1.0f / max(meta.WorldOriginAndVoxelSize.w, 1e-5f);
         float3 localP = clamp((worldP - meta.WorldOriginAndVoxelSize.xyz) * invDx, 0.0f, 16.0f);
         float3 uv = (float3(meta.AtlasOriginAndFlags.xyz) + 1.0f + localP) * fp.AtlasInvTexelDims.xyz;
         float4 sc = max(scalarAtlas.SampleLevel(fluidSamp, uv, 0.0f), 0.0f);
-        scalarSum += sc;
-
+        scalarSum = sc;
         if (sc.g > 1e-4f)
         {
-            float3 brickTint = UnpackFluidTintRgb8(meta.NeighborsAndTint.w);
-            tintAccum += brickTint * sc.g;
-            dustWeight += sc.g;
+            dustTintAvg = UnpackFluidTintRgb8(meta.NeighborsAndTint.w);
         }
+        return true;
     }
 
-    dustTintAvg = (dustWeight > 1e-4f) ? (tintAccum / dustWeight) : float3(0.56f, 0.50f, 0.43f);
-    return hitAnyBrick;
+    return false;
 }
 
 float2 SampleSparseSootDust(
@@ -124,7 +119,6 @@ float2 SampleSparseSootDust(
         return float2(0.0f, 0.0f);
     }
 
-    float2 sootDust = float2(0.0f, 0.0f);
     while (mask != 0u)
     {
         uint lod = firstbitlow(mask);
@@ -144,10 +138,9 @@ float2 SampleSparseSootDust(
         float invDx = 1.0f / max(meta.WorldOriginAndVoxelSize.w, 1e-5f);
         float3 localP = clamp((worldP - meta.WorldOriginAndVoxelSize.xyz) * invDx, 0.0f, 16.0f);
         float3 uv = (float3(meta.AtlasOriginAndFlags.xyz) + 1.0f + localP) * fp.AtlasInvTexelDims.xyz;
-        float2 sd = max(scalarAtlas.SampleLevel(fluidSamp, uv, 0.0f).rg, 0.0f);
-        sootDust += sd;
+        return max(scalarAtlas.SampleLevel(fluidSamp, uv, 0.0f).rg, 0.0f);
     }
-    return sootDust;
+    return float2(0.0f, 0.0f);
 }
 
 float3 FluidHash33(float3 p)

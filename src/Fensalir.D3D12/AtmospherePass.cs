@@ -96,25 +96,26 @@ public sealed unsafe class AtmospherePass : IDisposable
     private readonly ID3D12PipelineState? multiScatteringPso;
     private readonly ID3D12PipelineState? skyViewPso;
 
-    private D3D12TrackedResource? transmittanceTex;
-    private D3D12TrackedResource? multiScatteringTex;
-    private D3D12TrackedResource? skyViewTex;
+    private readonly D3D12TrackedResource?[] transmittanceTex;
+    private readonly D3D12TrackedResource?[] multiScatteringTex;
+    private readonly D3D12TrackedResource?[] skyViewTex;
 
-    private BindlessSrv transmittanceSrv = BindlessSrv.Invalid;
-    private BindlessUav transmittanceUav = BindlessUav.Invalid;
-    private BindlessSrv multiScatteringSrv = BindlessSrv.Invalid;
-    private BindlessUav multiScatteringUav = BindlessUav.Invalid;
-    private BindlessSrv skyViewSrv = BindlessSrv.Invalid;
-    private BindlessUav skyViewUav = BindlessUav.Invalid;
+    private readonly BindlessSrv[] transmittanceSrv;
+    private readonly BindlessUav[] transmittanceUav;
+    private readonly BindlessSrv[] multiScatteringSrv;
+    private readonly BindlessUav[] multiScatteringUav;
+    private readonly BindlessSrv[] skyViewSrv;
+    private readonly BindlessUav[] skyViewUav;
     private BindlessSampler clampSampler = BindlessSampler.Invalid;
     private BindlessSampler skyViewSampler = BindlessSampler.Invalid;
 
     private readonly ID3D12Resource?[] paramsBuffers;
     private readonly BindlessSrv[] paramsSrvs;
+    private readonly bool[] dirtyFlags;
     private readonly int frameCount;
 
     private AtmospherePreset preset;
-    private bool isDirty = true;
+    private int activeSlot;
     private bool disposed;
 
     public AtmospherePass(
@@ -127,11 +128,28 @@ public sealed unsafe class AtmospherePass : IDisposable
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
         ArgumentOutOfRangeException.ThrowIfLessThan(frameCount, 1);
         this.frameCount = frameCount;
+        transmittanceTex = new D3D12TrackedResource?[frameCount];
+        multiScatteringTex = new D3D12TrackedResource?[frameCount];
+        skyViewTex = new D3D12TrackedResource?[frameCount];
+        transmittanceSrv = new BindlessSrv[frameCount];
+        transmittanceUav = new BindlessUav[frameCount];
+        multiScatteringSrv = new BindlessSrv[frameCount];
+        multiScatteringUav = new BindlessUav[frameCount];
+        skyViewSrv = new BindlessSrv[frameCount];
+        skyViewUav = new BindlessUav[frameCount];
         paramsBuffers = new ID3D12Resource?[frameCount];
         paramsSrvs = new BindlessSrv[frameCount];
+        dirtyFlags = new bool[frameCount];
         for (var i = 0; i < frameCount; i++)
         {
+            transmittanceSrv[i] = BindlessSrv.Invalid;
+            transmittanceUav[i] = BindlessUav.Invalid;
+            multiScatteringSrv[i] = BindlessSrv.Invalid;
+            multiScatteringUav[i] = BindlessUav.Invalid;
+            skyViewSrv[i] = BindlessSrv.Invalid;
+            skyViewUav[i] = BindlessUav.Invalid;
             paramsSrvs[i] = BindlessSrv.Invalid;
+            dirtyFlags[i] = true;
         }
 
         preset = initialPreset is { } p
@@ -180,16 +198,16 @@ public sealed unsafe class AtmospherePass : IDisposable
                 MaxLOD = float.MaxValue,
             });
 
-            (transmittanceTex, transmittanceSrv, transmittanceUav) = CreateLut(
-                fensalirDevice.Device, TransmittanceWidth, TransmittanceHeight, "Fensalir.AtmosphereTransmittance");
-            (multiScatteringTex, multiScatteringSrv, multiScatteringUav) = CreateLut(
-                fensalirDevice.Device, MultiScatteringWidth, MultiScatteringHeight, "Fensalir.AtmosphereMultiScattering");
-            (skyViewTex, skyViewSrv, skyViewUav) = CreateLut(
-                fensalirDevice.Device, SkyViewWidth, SkyViewHeight, "Fensalir.AtmosphereSkyView");
-
             var paramStride = (ulong)Unsafe.SizeOf<AtmosphereParamsGpu>();
             for (var i = 0; i < frameCount; i++)
             {
+                (transmittanceTex[i], transmittanceSrv[i], transmittanceUav[i]) = CreateLut(
+                    fensalirDevice.Device, TransmittanceWidth, TransmittanceHeight, $"Fensalir.AtmosphereTransmittance[{i}]");
+                (multiScatteringTex[i], multiScatteringSrv[i], multiScatteringUav[i]) = CreateLut(
+                    fensalirDevice.Device, MultiScatteringWidth, MultiScatteringHeight, $"Fensalir.AtmosphereMultiScattering[{i}]");
+                (skyViewTex[i], skyViewSrv[i], skyViewUav[i]) = CreateLut(
+                    fensalirDevice.Device, SkyViewWidth, SkyViewHeight, $"Fensalir.AtmosphereSkyView[{i}]");
+
                 var buf = fensalirDevice.Device.CreateCommittedResource(
                     HeapType.Upload,
                     ResourceDescription.Buffer(paramStride),
@@ -217,18 +235,61 @@ public sealed unsafe class AtmospherePass : IDisposable
         }
     }
 
-    public D3D12TrackedResource TransmittanceTex => transmittanceTex!;
-    public D3D12TrackedResource MultiScatteringTex => multiScatteringTex!;
-    public D3D12TrackedResource SkyViewTex => skyViewTex!;
-    public BindlessSrv TransmittanceSrv => transmittanceSrv;
-    public BindlessSrv MultiScatteringSrv => multiScatteringSrv;
-    public BindlessSrv SkyViewSrv => skyViewSrv;
+    public int FrameCount => frameCount;
+    public D3D12TrackedResource TransmittanceTex => GetTransmittanceTex(activeSlot);
+    public D3D12TrackedResource MultiScatteringTex => GetMultiScatteringTex(activeSlot);
+    public D3D12TrackedResource SkyViewTex => GetSkyViewTex(activeSlot);
+    public BindlessSrv TransmittanceSrv => GetTransmittanceSrv(activeSlot);
+    public BindlessSrv MultiScatteringSrv => GetMultiScatteringSrv(activeSlot);
+    public BindlessSrv SkyViewSrv => GetSkyViewSrv(activeSlot);
     public BindlessSampler ClampSampler => clampSampler;
     public uint ClampSamplerIdx => clampSampler.Index;
     public BindlessSampler SkyViewSampler => skyViewSampler;
     public uint SkyViewSamplerIdx => skyViewSampler.Index;
     public AtmospherePreset Preset => preset;
-    public bool IsDirty => isDirty;
+    public bool IsDirty => dirtyFlags[activeSlot];
+
+    public D3D12TrackedResource GetTransmittanceTex(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return transmittanceTex[frameSlotIndex]!;
+    }
+
+    public D3D12TrackedResource GetMultiScatteringTex(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return multiScatteringTex[frameSlotIndex]!;
+    }
+
+    public D3D12TrackedResource GetSkyViewTex(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return skyViewTex[frameSlotIndex]!;
+    }
+
+    public BindlessSrv GetTransmittanceSrv(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return transmittanceSrv[frameSlotIndex];
+    }
+
+    public BindlessSrv GetMultiScatteringSrv(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return multiScatteringSrv[frameSlotIndex];
+    }
+
+    public BindlessSrv GetSkyViewSrv(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return skyViewSrv[frameSlotIndex];
+    }
+
+    public bool IsSlotDirty(int frameSlotIndex = 0)
+    {
+        ValidateFrameSlot(frameSlotIndex);
+        return dirtyFlags[frameSlotIndex];
+    }
 
     public float HorizonElevRad
     {
@@ -255,27 +316,33 @@ public sealed unsafe class AtmospherePass : IDisposable
         return Vector3.Normalize(dir);
     }
 
-    public AtmosphereParamsGpu Params => new()
+    public AtmosphereParamsGpu Params => GetParams(activeSlot);
+
+    public AtmosphereParamsGpu GetParams(int frameSlotIndex = 0)
     {
-        SunDir = SafeNormalizeDirection(preset.SunDir),
-        PlanetRadiusM = preset.PlanetRadiusM,
-        SunIlluminance = preset.SunIlluminance,
-        AtmosphereRadiusM = preset.AtmosphereRadiusM,
-        RayleighScattering = preset.RayleighScattering,
-        RayleighScaleHeightM = preset.RayleighScaleHeightM,
-        MieScattering = preset.MieScattering,
-        MieScaleHeightM = preset.MieScaleHeightM,
-        MieAbsorption = preset.MieAbsorption,
-        MieG = preset.MieG,
-        OzoneAbsorption = preset.OzoneAbsorption,
-        ObserverAltM = preset.ObserverAltM,
-        GroundAlbedo = preset.GroundAlbedo,
-        HorizonElevRad = HorizonElevRad,
-        TransmittanceSrv = transmittanceSrv.Index,
-        MultiScatteringSrv = multiScatteringSrv.Index,
-        SkyViewSrv = skyViewSrv.Index,
-        ClampSamplerIdx = clampSampler.Index,
-    };
+        ValidateFrameSlot(frameSlotIndex);
+        return new()
+        {
+            SunDir = SafeNormalizeDirection(preset.SunDir),
+            PlanetRadiusM = preset.PlanetRadiusM,
+            SunIlluminance = preset.SunIlluminance,
+            AtmosphereRadiusM = preset.AtmosphereRadiusM,
+            RayleighScattering = preset.RayleighScattering,
+            RayleighScaleHeightM = preset.RayleighScaleHeightM,
+            MieScattering = preset.MieScattering,
+            MieScaleHeightM = preset.MieScaleHeightM,
+            MieAbsorption = preset.MieAbsorption,
+            MieG = preset.MieG,
+            OzoneAbsorption = preset.OzoneAbsorption,
+            ObserverAltM = preset.ObserverAltM,
+            GroundAlbedo = preset.GroundAlbedo,
+            HorizonElevRad = HorizonElevRad,
+            TransmittanceSrv = transmittanceSrv[frameSlotIndex].Index,
+            MultiScatteringSrv = multiScatteringSrv[frameSlotIndex].Index,
+            SkyViewSrv = skyViewSrv[frameSlotIndex].Index,
+            ClampSamplerIdx = clampSampler.Index,
+        };
+    }
 
     public void SetPreset(AtmospherePreset newPreset)
     {
@@ -286,7 +353,7 @@ public sealed unsafe class AtmospherePass : IDisposable
         }
 
         preset = normalized;
-        isDirty = true;
+        MarkDirty();
     }
 
     public void SetSunDirection(Vector3 sunDir)
@@ -298,73 +365,77 @@ public sealed unsafe class AtmospherePass : IDisposable
         }
 
         preset = preset with { SunDir = normalized };
-        isDirty = true;
+        MarkDirty();
     }
 
-    public void MarkDirty() => isDirty = true;
+    public void MarkDirty() => Array.Fill(dirtyFlags, true);
 
     /// <summary>
-    /// Bakes Transmittance, MultiScattering, and SkyView LUTs if dirty.
+    /// Bakes Transmittance, MultiScattering, and SkyView LUTs if dirty for <paramref name="frameSlotIndex"/>.
     /// Accepts either a Direct or Compute command list; all 3 LUTs always return to
     /// <see cref="ResourceStates.Common"/> before returning.
     /// </summary>
-    public bool RecordComputeIfDirty(ID3D12GraphicsCommandList commandList, int frameSlotIndex)
+    public bool RecordComputeIfDirty(ID3D12GraphicsCommandList commandList, int frameSlotIndex = 0)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
-        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ValidateFrameSlot(frameSlotIndex);
 
-        if (!isDirty)
+        activeSlot = frameSlotIndex;
+        if (!dirtyFlags[frameSlotIndex])
         {
             return false;
         }
 
-        var gpuParams = Params;
+        var gpuParams = GetParams(frameSlotIndex);
         void* mapped = null;
         paramsBuffers[frameSlotIndex]!.Map(0, null, &mapped);
         *(AtmosphereParamsGpu*)mapped = gpuParams;
         paramsBuffers[frameSlotIndex]!.Unmap(0);
 
         var paramSrv = paramsSrvs[frameSlotIndex].Index;
+        var transTex = transmittanceTex[frameSlotIndex]!;
+        var multiTex = multiScatteringTex[frameSlotIndex]!;
+        var skyTex = skyViewTex[frameSlotIndex]!;
 
         bindless.Bind(commandList);
         commandList.SetComputeRootSignature(bindless.RootSignature);
 
         // 1. Transmittance LUT (256x64)
-        transmittanceTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+        transTex.Transition(commandList, ResourceStates.UnorderedAccess);
         commandList.SetPipelineState(transmittancePso!);
         var rcT = new BakeRootConstants
         {
             ParamsSrv = paramSrv,
-            OutUav = transmittanceUav.Index,
+            OutUav = transmittanceUav[frameSlotIndex].Index,
             Width = TransmittanceWidth,
             Height = TransmittanceHeight,
         };
         commandList.SetComputeRoot32BitConstants(0, 4, &rcT, 0);
         commandList.Dispatch((TransmittanceWidth + 7) / 8, (TransmittanceHeight + 7) / 8, 1);
-        transmittanceTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        transTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
 
         // 2. MultiScattering LUT (32x32) - reads Transmittance
-        multiScatteringTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+        multiTex.Transition(commandList, ResourceStates.UnorderedAccess);
         commandList.SetPipelineState(multiScatteringPso!);
         var rcM = new BakeRootConstants
         {
             ParamsSrv = paramSrv,
-            OutUav = multiScatteringUav.Index,
+            OutUav = multiScatteringUav[frameSlotIndex].Index,
             Width = MultiScatteringWidth,
             Height = MultiScatteringHeight,
         };
         commandList.SetComputeRoot32BitConstants(0, 4, &rcM, 0);
         commandList.Dispatch((MultiScatteringWidth + 7) / 8, (MultiScatteringHeight + 7) / 8, 1);
-        multiScatteringTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
+        multiTex.Transition(commandList, ResourceStates.NonPixelShaderResource);
 
         // 3. SkyView LUT (256x128) - reads Transmittance + MultiScattering
-        skyViewTex!.Transition(commandList, ResourceStates.UnorderedAccess);
+        skyTex.Transition(commandList, ResourceStates.UnorderedAccess);
         commandList.SetPipelineState(skyViewPso!);
         var rcS = new BakeRootConstants
         {
             ParamsSrv = paramSrv,
-            OutUav = skyViewUav.Index,
+            OutUav = skyViewUav[frameSlotIndex].Index,
             Width = SkyViewWidth,
             Height = SkyViewHeight,
         };
@@ -372,12 +443,18 @@ public sealed unsafe class AtmospherePass : IDisposable
         commandList.Dispatch((SkyViewWidth + 7) / 8, (SkyViewHeight + 7) / 8, 1);
 
         // Return all 3 LUTs to Common for cross-queue safety.
-        skyViewTex.Transition(commandList, ResourceStates.Common);
-        multiScatteringTex.Transition(commandList, ResourceStates.Common);
-        transmittanceTex.Transition(commandList, ResourceStates.Common);
+        skyTex.Transition(commandList, ResourceStates.Common);
+        multiTex.Transition(commandList, ResourceStates.Common);
+        transTex.Transition(commandList, ResourceStates.Common);
 
-        isDirty = false;
+        dirtyFlags[frameSlotIndex] = false;
         return true;
+    }
+
+    private void ValidateFrameSlot(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
     }
 
     private (D3D12TrackedResource Tex, BindlessSrv Srv, BindlessUav Uav) CreateLut(
@@ -435,43 +512,46 @@ public sealed unsafe class AtmospherePass : IDisposable
             }
             paramsBuffers[i]?.Dispose();
             paramsBuffers[i] = null;
-        }
 
-        if (skyViewUav.IsValid)
-        {
-            bindless.Free(skyViewUav);
-            skyViewUav = BindlessUav.Invalid;
-        }
-        if (skyViewSrv.IsValid)
-        {
-            bindless.Free(skyViewSrv);
-            skyViewSrv = BindlessSrv.Invalid;
-        }
-        skyViewTex?.Dispose();
+            if (skyViewUav[i].IsValid)
+            {
+                bindless.Free(skyViewUav[i]);
+                skyViewUav[i] = BindlessUav.Invalid;
+            }
+            if (skyViewSrv[i].IsValid)
+            {
+                bindless.Free(skyViewSrv[i]);
+                skyViewSrv[i] = BindlessSrv.Invalid;
+            }
+            skyViewTex[i]?.Dispose();
+            skyViewTex[i] = null;
 
-        if (multiScatteringUav.IsValid)
-        {
-            bindless.Free(multiScatteringUav);
-            multiScatteringUav = BindlessUav.Invalid;
-        }
-        if (multiScatteringSrv.IsValid)
-        {
-            bindless.Free(multiScatteringSrv);
-            multiScatteringSrv = BindlessSrv.Invalid;
-        }
-        multiScatteringTex?.Dispose();
+            if (multiScatteringUav[i].IsValid)
+            {
+                bindless.Free(multiScatteringUav[i]);
+                multiScatteringUav[i] = BindlessUav.Invalid;
+            }
+            if (multiScatteringSrv[i].IsValid)
+            {
+                bindless.Free(multiScatteringSrv[i]);
+                multiScatteringSrv[i] = BindlessSrv.Invalid;
+            }
+            multiScatteringTex[i]?.Dispose();
+            multiScatteringTex[i] = null;
 
-        if (transmittanceUav.IsValid)
-        {
-            bindless.Free(transmittanceUav);
-            transmittanceUav = BindlessUav.Invalid;
+            if (transmittanceUav[i].IsValid)
+            {
+                bindless.Free(transmittanceUav[i]);
+                transmittanceUav[i] = BindlessUav.Invalid;
+            }
+            if (transmittanceSrv[i].IsValid)
+            {
+                bindless.Free(transmittanceSrv[i]);
+                transmittanceSrv[i] = BindlessSrv.Invalid;
+            }
+            transmittanceTex[i]?.Dispose();
+            transmittanceTex[i] = null;
         }
-        if (transmittanceSrv.IsValid)
-        {
-            bindless.Free(transmittanceSrv);
-            transmittanceSrv = BindlessSrv.Invalid;
-        }
-        transmittanceTex?.Dispose();
 
         if (skyViewSampler.IsValid)
         {

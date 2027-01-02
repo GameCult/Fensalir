@@ -1,3 +1,4 @@
+using SharpGen.Runtime;
 using Vortice.Direct3D;
 using Vortice.Direct3D12;
 using Vortice.Direct3D12.Debug;
@@ -7,6 +8,31 @@ using static Vortice.DXGI.DXGI;
 
 namespace Fensalir.D3D12;
 
+public sealed class FensalirDeviceLostException : InvalidOperationException
+{
+    public FensalirDeviceLostException(
+        Result hresultCode,
+        Result deviceRemovedReason,
+        string operation,
+        string? message = null,
+        Exception? innerException = null)
+        : base(
+            message ?? $"D3D12 device lost during '{operation}' (HR={hresultCode}, DeviceRemovedReason={deviceRemovedReason}).",
+            innerException)
+    {
+        HResultCode = hresultCode;
+        DeviceRemovedReason = deviceRemovedReason;
+        Operation = operation;
+        HResult = hresultCode.Code;
+    }
+
+    public Result HResultCode { get; }
+
+    public Result DeviceRemovedReason { get; }
+
+    public string Operation { get; }
+}
+
 /// <summary>
 /// Owns the D3D12 device (SM 6.6 required), Direct + Async Compute queues,
 /// and either a windowed DXGI swap chain or a pure headless offscreen target + readback buffer.
@@ -15,8 +41,13 @@ public sealed unsafe class FensalirDevice : IDisposable
 {
     public const int SwapChainBufferCount = 3;
     public const Format BackBufferFormat = Format.B8G8R8A8_UNorm;
+    public static readonly TimeSpan DefaultFenceWaitTimeout = TimeSpan.FromSeconds(15);
 
+    private static readonly Result DxgiStatusOccluded = new(0x087A0001);
+    private static readonly Result WaitTimeoutHResult = new(unchecked((int)0x80070102));
     private static readonly object DeviceCreationLock = new();
+    private static bool debugLayerActivated;
+    private static bool activeGbvEnabled;
 
     private readonly IDXGIFactory4? factory;
     private readonly IDXGISwapChain3? swapChain;
@@ -27,6 +58,10 @@ public sealed unsafe class FensalirDevice : IDisposable
     private readonly ID3D12Fence idleFence;
     private readonly AutoResetEvent idleEvent = new(false);
     private ulong idleFenceValue;
+
+    private volatile bool isDeviceLost;
+    private int deviceRemovedReasonCode;
+    private int deviceLostRaised;
 
     private D3D12TrackedResource? headlessTarget;
     private ID3D12Resource? readbackBuffer;
@@ -66,23 +101,40 @@ public sealed unsafe class FensalirDevice : IDisposable
         Height = Math.Max(1u, height);
         IsHeadless = swapChain is null;
 
-        rtvHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
-            DescriptorHeapType.RenderTargetView,
-            IsHeadless ? 1u : (uint)SwapChainBufferCount,
-            DescriptorHeapFlags.None));
-        rtvHeap.Name = "Fensalir.RtvHeap";
-        rtvDescriptorSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.RenderTargetView);
-
-        idleFence = device.CreateFence(0, FenceFlags.None);
-        idleFence.Name = "Fensalir.IdleFence";
-
-        if (IsHeadless)
+        try
         {
-            CreateHeadlessResources(Width, Height);
+            rtvHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
+                DescriptorHeapType.RenderTargetView,
+                IsHeadless ? 1u : (uint)SwapChainBufferCount,
+                DescriptorHeapFlags.None));
+            rtvHeap.Name = "Fensalir.RtvHeap";
+            rtvDescriptorSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.RenderTargetView);
+
+            idleFence = device.CreateFence(0, FenceFlags.None);
+            idleFence.Name = "Fensalir.IdleFence";
+
+            if (IsHeadless)
+            {
+                CreateHeadlessResources(Width, Height);
+            }
+            else
+            {
+                AcquireSwapChainBuffers();
+            }
         }
-        else
+        catch
         {
-            AcquireSwapChainBuffers();
+            headlessTarget?.Dispose();
+            readbackBuffer?.Dispose();
+            for (var i = 0; i < swapChainBuffers.Length; i++)
+            {
+                swapChainBuffers[i]?.Dispose();
+                swapChainBuffers[i] = null;
+            }
+            idleFence?.Dispose();
+            idleEvent.Dispose();
+            rtvHeap?.Dispose();
+            throw;
         }
     }
 
@@ -101,6 +153,12 @@ public sealed unsafe class FensalirDevice : IDisposable
     public bool GpuBasedValidationEnabled { get; }
 
     public bool IsHeadless { get; }
+
+    public bool IsDeviceLost => isDeviceLost;
+
+    public Result DeviceRemovedReason => new(Volatile.Read(ref deviceRemovedReasonCode));
+
+    public event Action<Result, string>? DeviceLost;
 
     public uint Width { get; private set; }
 
@@ -154,21 +212,27 @@ public sealed unsafe class FensalirDevice : IDisposable
         var gbvEnabled = false;
         if (enableDebugLayer)
         {
-            if (D3D12GetDebugInterface(out ID3D12Debug? debug).Success && debug is not null)
+            if (!debugLayerActivated)
             {
-                using (debug)
+                if (D3D12GetDebugInterface(out ID3D12Debug? debug).Success && debug is not null)
                 {
-                    debug.EnableDebugLayer();
-                    debugEnabled = true;
-
-                    using var debug1 = debug.QueryInterfaceOrNull<ID3D12Debug1>();
-                    if (debug1 is not null)
+                    using (debug)
                     {
-                        debug1.SetEnableGPUBasedValidation(enableGpuBasedValidation);
-                        gbvEnabled = enableGpuBasedValidation;
+                        debug.EnableDebugLayer();
+                        debugLayerActivated = true;
+
+                        using var debug1 = debug.QueryInterfaceOrNull<ID3D12Debug1>();
+                        if (debug1 is not null)
+                        {
+                            debug1.SetEnableGPUBasedValidation(enableGpuBasedValidation);
+                            activeGbvEnabled = enableGpuBasedValidation;
+                        }
                     }
                 }
             }
+
+            debugEnabled = debugLayerActivated;
+            gbvEnabled = activeGbvEnabled;
         }
 
         using var factoryBase = CreateDXGIFactory2<IDXGIFactory4>(debugEnabled);
@@ -178,111 +242,192 @@ public sealed unsafe class FensalirDevice : IDisposable
         }
 
         ID3D12Device? device = null;
-        var adapterDescription = "Unknown";
+        ID3D12InfoQueue? infoQueue = null;
+        ID3D12CommandQueue? directQueue = null;
+        ID3D12CommandQueue? computeQueue = null;
+        IDXGIFactory4? retainedFactory = null;
+        IDXGISwapChain3? swapChain = null;
 
-        // Prefer first hardware adapter supporting D3D_FEATURE_LEVEL_12_0.
-        for (uint i = 0; factoryBase.EnumAdapters1(i, out var adapter).Success; i++)
+        try
         {
-            using (adapter)
+            var adapterDescription = "Unknown";
+            var highestShaderModel = ShaderModel.Model6_6;
+            string? rejectReason = null;
+
+            static bool TryCreateSm66Device(
+                IDXGIAdapter1 adapter,
+                bool allowSoftware,
+                out ID3D12Device? createdDevice,
+                out ShaderModel highestSm,
+                out string? failureReason)
             {
+                createdDevice = null;
+                highestSm = default;
+                failureReason = null;
+
                 var desc = adapter.Description1;
-                if ((desc.Flags & AdapterFlags.Software) != 0)
+                if (!allowSoftware && (desc.Flags & AdapterFlags.Software) != 0)
                 {
-                    continue;
+                    return false;
                 }
 
-                if (D3D12CreateDevice(adapter, FeatureLevel.Level_12_0, out ID3D12Device? candidate).Success && candidate is not null)
+                if (!D3D12CreateDevice(adapter, FeatureLevel.Level_12_0, out ID3D12Device? candidate).Success ||
+                    candidate is null)
                 {
-                    device = candidate;
-                    adapterDescription = desc.Description;
-                    break;
+                    return false;
                 }
+
+                var smData = new FeatureDataShaderModel { HighestShaderModel = ShaderModel.Model6_6 };
+                var smSupported = candidate.CheckFeatureSupport(Vortice.Direct3D12.Feature.ShaderModel, ref smData);
+                if (!smSupported || smData.HighestShaderModel < ShaderModel.Model6_6)
+                {
+                    failureReason =
+                        $"Adapter '{desc.Description}' CheckFeatureSupport={smSupported}, HighestShaderModel={smData.HighestShaderModel}.";
+                    candidate.Dispose();
+                    return false;
+                }
+
+                createdDevice = candidate;
+                highestSm = smData.HighestShaderModel;
+                return true;
             }
-        }
 
-        // Fallback to WARP software adapter if no hardware D3D12 adapter is available.
-        if (device is null)
-        {
-            if (factoryBase.EnumWarpAdapter(out IDXGIAdapter1? warpAdapter).Success && warpAdapter is not null)
+            // Prefer HighPerformance GPU ordering via IDXGIFactory6 when available, falling back to EnumAdapters1.
+            using var factory6 = factoryBase.QueryInterfaceOrNull<IDXGIFactory6>();
+            if (factory6 is not null)
             {
-                using (warpAdapter)
+                for (uint i = 0; factory6.EnumAdapterByGpuPreference(i, GpuPreference.HighPerformance, out IDXGIAdapter1? adapter).Success; i++)
                 {
-                    if (D3D12CreateDevice(warpAdapter, FeatureLevel.Level_12_0, out ID3D12Device? candidate).Success && candidate is not null)
+                    if (adapter is null)
                     {
-                        device = candidate;
-                        adapterDescription = warpAdapter.Description1.Description + " (WARP)";
+                        continue;
+                    }
+
+                    using (adapter)
+                    {
+                        if (TryCreateSm66Device(adapter, allowSoftware: false, out device, out highestShaderModel, out var reason))
+                        {
+                            adapterDescription = adapter.Description1.Description;
+                            break;
+                        }
+
+                        if (reason is not null)
+                        {
+                            rejectReason ??= reason;
+                        }
                     }
                 }
             }
-        }
-
-        if (device is null)
-        {
-            throw new NotSupportedException("No D3D12 adapter supporting FeatureLevel 12.0 was found.");
-        }
-
-        // Enforce Shader Model 6.6 minimum (required for ResourceDescriptorHeap / SamplerDescriptorHeap).
-        var smData = new FeatureDataShaderModel { HighestShaderModel = ShaderModel.Model6_6 };
-        var smSupported = device.CheckFeatureSupport(Vortice.Direct3D12.Feature.ShaderModel, ref smData);
-        if (!smSupported || smData.HighestShaderModel < ShaderModel.Model6_6)
-        {
-            var found = smData.HighestShaderModel;
-            device.Dispose();
-            throw new NotSupportedException(
-                $"Fensalir v2 requires Shader Model 6.6+ for bindless descriptor heaps. " +
-                $"Adapter '{adapterDescription}' CheckFeatureSupport={smSupported}, HighestShaderModel={found}.");
-        }
-
-        ID3D12InfoQueue? infoQueue = null;
-        if (debugEnabled)
-        {
-            infoQueue = device.QueryInterfaceOrNull<ID3D12InfoQueue>();
-        }
-
-        var directQueue = device.CreateCommandQueue(new CommandQueueDescription(CommandListType.Direct));
-        directQueue.Name = "Fensalir.DirectQueue";
-
-        var computeQueue = device.CreateCommandQueue(new CommandQueueDescription(CommandListType.Compute));
-        computeQueue.Name = "Fensalir.ComputeQueue";
-
-        IDXGIFactory4? retainedFactory = null;
-        IDXGISwapChain3? swapChain = null;
-        if (hwnd != IntPtr.Zero)
-        {
-            retainedFactory = factoryBase.QueryInterface<IDXGIFactory4>();
-            var swapDesc = new SwapChainDescription1
+            else
             {
-                Width = Math.Max(1u, width),
-                Height = Math.Max(1u, height),
-                Format = BackBufferFormat,
-                Stereo = false,
-                SampleDescription = new SampleDescription(1, 0),
-                BufferUsage = Usage.RenderTargetOutput,
-                BufferCount = SwapChainBufferCount,
-                SwapEffect = SwapEffect.FlipDiscard,
-                Scaling = Scaling.Stretch,
-                AlphaMode = AlphaMode.Ignore,
-                Flags = SwapChainFlags.None,
-            };
+                for (uint i = 0; factoryBase.EnumAdapters1(i, out var adapter).Success; i++)
+                {
+                    if (adapter is null)
+                    {
+                        continue;
+                    }
 
-            using var swapChain1 = retainedFactory.CreateSwapChainForHwnd(directQueue, hwnd, swapDesc);
-            retainedFactory.MakeWindowAssociation(hwnd, WindowAssociationFlags.IgnoreAltEnter);
-            swapChain = swapChain1.QueryInterface<IDXGISwapChain3>();
+                    using (adapter)
+                    {
+                        if (TryCreateSm66Device(adapter, allowSoftware: false, out device, out highestShaderModel, out var reason))
+                        {
+                            adapterDescription = adapter.Description1.Description;
+                            break;
+                        }
+
+                        if (reason is not null)
+                        {
+                            rejectReason ??= reason;
+                        }
+                    }
+                }
+            }
+
+            // Fallback to WARP software adapter if no hardware SM 6.6+ D3D12 adapter is available.
+            if (device is null)
+            {
+                if (factoryBase.EnumWarpAdapter(out IDXGIAdapter1? warpAdapter).Success && warpAdapter is not null)
+                {
+                    using (warpAdapter)
+                    {
+                        if (TryCreateSm66Device(warpAdapter, allowSoftware: true, out device, out highestShaderModel, out var reason))
+                        {
+                            adapterDescription = warpAdapter.Description1.Description + " (WARP)";
+                        }
+                        else if (reason is not null)
+                        {
+                            rejectReason ??= reason;
+                        }
+                    }
+                }
+            }
+
+            if (device is null)
+            {
+                throw new NotSupportedException(
+                    rejectReason is not null
+                        ? $"Fensalir v2 requires Shader Model 6.6+ for bindless descriptor heaps. {rejectReason}"
+                        : "No D3D12 adapter supporting FeatureLevel 12.0 and Shader Model 6.6+ was found.");
+            }
+
+            if (debugEnabled)
+            {
+                infoQueue = device.QueryInterfaceOrNull<ID3D12InfoQueue>();
+            }
+
+            directQueue = device.CreateCommandQueue(new CommandQueueDescription(CommandListType.Direct));
+            directQueue.Name = "Fensalir.DirectQueue";
+
+            computeQueue = device.CreateCommandQueue(new CommandQueueDescription(CommandListType.Compute));
+            computeQueue.Name = "Fensalir.ComputeQueue";
+
+            if (hwnd != IntPtr.Zero)
+            {
+                retainedFactory = factoryBase.QueryInterface<IDXGIFactory4>();
+                var swapDesc = new SwapChainDescription1
+                {
+                    Width = Math.Max(1u, width),
+                    Height = Math.Max(1u, height),
+                    Format = BackBufferFormat,
+                    Stereo = false,
+                    SampleDescription = new SampleDescription(1, 0),
+                    BufferUsage = Usage.RenderTargetOutput,
+                    BufferCount = SwapChainBufferCount,
+                    SwapEffect = SwapEffect.FlipDiscard,
+                    Scaling = Scaling.Stretch,
+                    AlphaMode = AlphaMode.Ignore,
+                    Flags = SwapChainFlags.None,
+                };
+
+                using var swapChain1 = retainedFactory.CreateSwapChainForHwnd(directQueue, hwnd, swapDesc);
+                retainedFactory.MakeWindowAssociation(hwnd, WindowAssociationFlags.IgnoreAltEnter);
+                swapChain = swapChain1.QueryInterface<IDXGISwapChain3>();
+            }
+
+            return new FensalirDevice(
+                device,
+                directQueue,
+                computeQueue,
+                highestShaderModel,
+                adapterDescription,
+                debugEnabled,
+                gbvEnabled,
+                infoQueue,
+                retainedFactory,
+                swapChain,
+                width,
+                height);
         }
-
-        return new FensalirDevice(
-            device,
-            directQueue,
-            computeQueue,
-            smData.HighestShaderModel,
-            adapterDescription,
-            debugEnabled,
-            gbvEnabled,
-            infoQueue,
-            retainedFactory,
-            swapChain,
-            width,
-            height);
+        catch
+        {
+            swapChain?.Dispose();
+            retainedFactory?.Dispose();
+            computeQueue?.Dispose();
+            directQueue?.Dispose();
+            infoQueue?.Dispose();
+            device?.Dispose();
+            throw;
+        }
     }
 
     public CpuDescriptorHandle GetCurrentRtv()
@@ -448,7 +593,25 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     public void Present(uint syncInterval = 1)
     {
-        swapChain?.Present(syncInterval, PresentFlags.None);
+        if (swapChain is null)
+        {
+            return;
+        }
+
+        Result hr = swapChain.Present(syncInterval, PresentFlags.None);
+        if (hr == DxgiStatusOccluded || hr.Success)
+        {
+            return;
+        }
+
+        if (IsDeviceLostHResult(hr))
+        {
+            Result reason = QueryDeviceRemovedReason(Device);
+            LatchDeviceLost(reason.Failure ? reason : hr, "FensalirDevice.Present");
+            throw new FensalirDeviceLostException(hr, reason, "FensalirDevice.Present");
+        }
+
+        hr.CheckError();
     }
 
     public void Resize(uint width, uint height)
@@ -485,7 +648,19 @@ public sealed unsafe class FensalirDevice : IDisposable
             swapChainBuffers[i] = null;
         }
 
-        swapChain!.ResizeBuffers(SwapChainBufferCount, width, height, BackBufferFormat, SwapChainFlags.None);
+        Result hr = swapChain!.ResizeBuffers(SwapChainBufferCount, width, height, BackBufferFormat, SwapChainFlags.None);
+        if (hr.Failure)
+        {
+            if (IsDeviceLostHResult(hr))
+            {
+                Result reason = QueryDeviceRemovedReason(Device);
+                LatchDeviceLost(reason.Failure ? reason : hr, "FensalirDevice.Resize");
+                throw new FensalirDeviceLostException(hr, reason, "FensalirDevice.Resize");
+            }
+
+            hr.CheckError();
+        }
+
         AcquireSwapChainBuffers();
     }
 
@@ -502,10 +677,108 @@ public sealed unsafe class FensalirDevice : IDisposable
     {
         var value = ++idleFenceValue;
         queue.Signal(idleFence, value);
-        if (idleFence.CompletedValue < value)
+        WaitForFenceBounded(
+            Device,
+            idleFence,
+            value,
+            idleEvent,
+            DefaultFenceWaitTimeout,
+            "FensalirDevice.WaitQueueIdle",
+            LatchDeviceLost);
+    }
+
+    internal static void WaitForFenceBounded(
+        ID3D12Device? device,
+        ID3D12Fence fence,
+        ulong targetValue,
+        AutoResetEvent fenceEvent,
+        TimeSpan timeout,
+        string operation,
+        Action<Result, string>? onDeviceLost = null)
+    {
+        ArgumentNullException.ThrowIfNull(fence);
+        ArgumentNullException.ThrowIfNull(fenceEvent);
+        if (timeout <= TimeSpan.Zero)
         {
-            idleFence.SetEventOnCompletion(value, idleEvent);
-            idleEvent.WaitOne();
+            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "Fence wait timeout must be positive.");
+        }
+
+        ulong completed = fence.CompletedValue;
+        if (completed == ulong.MaxValue)
+        {
+            Result reason = QueryDeviceRemovedReason(device);
+            Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
+            onDeviceLost?.Invoke(hr, operation);
+            throw new FensalirDeviceLostException(hr, reason, operation);
+        }
+
+        if (completed >= targetValue)
+        {
+            return;
+        }
+
+        try
+        {
+            fence.SetEventOnCompletion(targetValue, fenceEvent.SafeWaitHandle.DangerousGetHandle());
+        }
+        catch (SharpGenException ex) when (IsDeviceLostHResult(ex.ResultCode) || fence.CompletedValue == ulong.MaxValue)
+        {
+            Result reason = QueryDeviceRemovedReason(device);
+            Result hr = reason.Failure ? reason : ex.ResultCode;
+            onDeviceLost?.Invoke(hr, operation);
+            throw new FensalirDeviceLostException(hr, reason, operation, innerException: ex);
+        }
+
+        bool signaled = fenceEvent.WaitOne(timeout);
+        completed = fence.CompletedValue;
+        if (!signaled || completed == ulong.MaxValue || completed < targetValue)
+        {
+            Result reason = QueryDeviceRemovedReason(device);
+            Result hr = reason.Failure
+                ? reason
+                : (completed == ulong.MaxValue ? Vortice.DXGI.ResultCode.DeviceRemoved : WaitTimeoutHResult);
+            onDeviceLost?.Invoke(hr, operation);
+            string detail = !signaled
+                ? $"Timed out after {timeout.TotalMilliseconds:0.###} ms waiting for fence value {targetValue} (completed={completed}) during '{operation}' (DeviceRemovedReason={reason})."
+                : $"Fence wait failed (completed={completed}, target={targetValue}) during '{operation}' (DeviceRemovedReason={reason}).";
+            throw new FensalirDeviceLostException(hr, reason, operation, detail);
+        }
+    }
+
+    internal static Result QueryDeviceRemovedReason(ID3D12Device? device)
+    {
+        if (device is null)
+        {
+            return Vortice.DXGI.ResultCode.DeviceRemoved;
+        }
+
+        try
+        {
+            return device.DeviceRemovedReason;
+        }
+        catch (SharpGenException ex)
+        {
+            return ex.ResultCode;
+        }
+        catch
+        {
+            return Vortice.DXGI.ResultCode.DeviceRemoved;
+        }
+    }
+
+    private static bool IsDeviceLostHResult(Result hr) =>
+        hr == Vortice.DXGI.ResultCode.DeviceRemoved ||
+        hr == Vortice.DXGI.ResultCode.DeviceReset ||
+        hr == Vortice.DXGI.ResultCode.DeviceHung ||
+        hr == Vortice.DXGI.ResultCode.DriverInternalError;
+
+    private void LatchDeviceLost(Result reason, string operation)
+    {
+        isDeviceLost = true;
+        if (Interlocked.Exchange(ref deviceLostRaised, 1) == 0)
+        {
+            Volatile.Write(ref deviceRemovedReasonCode, reason.Code);
+            DeviceLost?.Invoke(reason, operation);
         }
     }
 

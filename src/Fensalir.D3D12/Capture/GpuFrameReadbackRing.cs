@@ -1,3 +1,4 @@
+using SharpGen.Runtime;
 using Vortice.Direct3D12;
 using Vortice.DXGI;
 
@@ -315,8 +316,16 @@ public sealed class GpuFrameReadbackRing : IDisposable
         int drained = 0;
         while (_occupiedCount > 0)
         {
+            ulong completed = _fence.CompletedValue;
+            if (completed == ulong.MaxValue)
+            {
+                Result reason = FensalirDevice.QueryDeviceRemovedReason(_device);
+                Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
+                throw new FensalirDeviceLostException(hr, reason, "GpuFrameReadbackRing.DrainCompleted");
+            }
+
             ReadbackSlot slot = _slots[_head];
-            if (slot.State != SlotState.Pending || _fence.CompletedValue < slot.FenceValue)
+            if (slot.State != SlotState.Pending || completed < slot.FenceValue)
             {
                 break;
             }
@@ -339,8 +348,16 @@ public sealed class GpuFrameReadbackRing : IDisposable
         int drained = 0;
         while (_occupiedCount > 0)
         {
+            ulong completed = _fence.CompletedValue;
+            if (completed == ulong.MaxValue)
+            {
+                Result reason = FensalirDevice.QueryDeviceRemovedReason(_device);
+                Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
+                throw new FensalirDeviceLostException(hr, reason, "GpuFrameReadbackRing.DrainCompletedRaw");
+            }
+
             ReadbackSlot slot = _slots[_head];
-            if (slot.State != SlotState.Pending || _fence.CompletedValue < slot.FenceValue)
+            if (slot.State != SlotState.Pending || completed < slot.FenceValue)
             {
                 break;
             }
@@ -651,11 +668,13 @@ public sealed class GpuFrameReadbackRing : IDisposable
                 $"Cannot wait on oldest readback slot {_head} because it is in state {slot.State} (missing MarkSubmitted?).");
         }
 
-        if (_fence.CompletedValue < slot.FenceValue)
-        {
-            _fence.SetEventOnCompletion(slot.FenceValue, _fenceEvent);
-            _fenceEvent.WaitOne();
-        }
+        FensalirDevice.WaitForFenceBounded(
+            _device,
+            _fence,
+            slot.FenceValue,
+            _fenceEvent,
+            FensalirDevice.DefaultFenceWaitTimeout,
+            $"GpuFrameReadbackRing.WaitForHeadSlotFence(slot={_head})");
     }
 
     private void WaitForAllPendingFences()
@@ -671,10 +690,15 @@ public sealed class GpuFrameReadbackRing : IDisposable
             }
         }
 
-        if (maxFence > 0 && _fence.CompletedValue < maxFence)
+        if (maxFence > 0)
         {
-            _fence.SetEventOnCompletion(maxFence, _fenceEvent);
-            _fenceEvent.WaitOne();
+            FensalirDevice.WaitForFenceBounded(
+                _device,
+                _fence,
+                maxFence,
+                _fenceEvent,
+                FensalirDevice.DefaultFenceWaitTimeout,
+                "GpuFrameReadbackRing.WaitForAllPendingFences");
         }
     }
 

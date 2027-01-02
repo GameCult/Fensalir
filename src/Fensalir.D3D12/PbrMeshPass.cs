@@ -78,6 +78,9 @@ public readonly record struct ZoneLightmapParams(
     float SkyBoost = 2.0f,
     float Intensity = 0.5f)
 {
+    /// <summary>
+    /// Maps Aetheria's centered grid parameters so <c>uv = (worldPos.xz - center) / gridWorldSize + 0.5</c>.
+    /// </summary>
     public static ZoneLightmapParams FromAetheria(
         BindlessSrv? tintSrv,
         Vector2 gridCenterXZ,
@@ -88,8 +91,8 @@ public readonly record struct ZoneLightmapParams(
         float intensity = 0.5f)
         => new(
             tintSrv,
-            gridCenterXZ + new Vector2(gridWorldSize * 0.5f),
-            new Vector2(-gridWorldSize, -gridWorldSize),
+            gridCenterXZ - new Vector2(gridWorldSize * 0.5f),
+            new Vector2(gridWorldSize, gridWorldSize),
             lodLow,
             lodHigh,
             skyBoost,

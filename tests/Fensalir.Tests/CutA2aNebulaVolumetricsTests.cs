@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -7,11 +8,12 @@ using Vortice.Direct3D12;
 using Vortice.DXGI;
 using Vortice.Mathematics;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Fensalir.Tests;
 
 [Collection("D3D12Gpu")]
-public sealed class CutA2aNebulaVolumetricsTests
+public sealed class CutA2aNebulaVolumetricsTests(ITestOutputHelper output)
 {
     [Fact]
     [Trait("Category", "Cpu")]
@@ -361,6 +363,366 @@ public sealed class CutA2aNebulaVolumetricsTests
             bindless.Free(tintSrv);
             bindless.Free(slabPatchSrv);
             bindless.Free(whitePatchSrv);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void Dxc_Compiles_VolumetricMarchSpecializations_AndShrinksNoBricksDxil()
+    {
+        var shaderPath = Path.Combine(AppContext.BaseDirectory, "Shaders", "VolumetricMarch.cs.hlsl");
+        var compiler = new DxcShaderCompiler();
+
+        var noBricks = compiler.LoadOrCompile(
+            shaderPath, "main", DxcShaderCompiler.DefaultComputeProfile, defines: ["VOL_ENABLE_BRICKS=0"]);
+        var withBricks = compiler.LoadOrCompile(
+            shaderPath, "main", DxcShaderCompiler.DefaultComputeProfile, defines: ["VOL_ENABLE_BRICKS=1"]);
+
+        var resolvePath = Path.Combine(AppContext.BaseDirectory, "Shaders", "VolumetricResolve.cs.hlsl");
+        var resolveNoBricks = compiler.LoadOrCompile(
+            resolvePath, "main", DxcShaderCompiler.DefaultComputeProfile, defines: ["VOL_ENABLE_BRICKS=0"]);
+        var resolveWithBricks = compiler.LoadOrCompile(
+            resolvePath, "main", DxcShaderCompiler.DefaultComputeProfile, defines: ["VOL_ENABLE_BRICKS=1"]);
+
+        output.WriteLine($"VolumetricMarch.cs.hlsl DXIL sizes: VOL_ENABLE_BRICKS=0 -> {noBricks.Length} bytes, VOL_ENABLE_BRICKS=1 -> {withBricks.Length} bytes");
+        output.WriteLine($"VolumetricResolve.cs.hlsl DXIL sizes: VOL_ENABLE_BRICKS=0 -> {resolveNoBricks.Length} bytes, VOL_ENABLE_BRICKS=1 -> {resolveWithBricks.Length} bytes");
+
+        Assert.True(noBricks.Length > 0);
+        Assert.True(withBricks.Length > 0);
+        Assert.True(
+            noBricks.Length < withBricks.Length,
+            $"Expected VolumetricMarch VOL_ENABLE_BRICKS=0 ({noBricks.Length} B) < VOL_ENABLE_BRICKS=1 ({withBricks.Length} B).");
+        Assert.True(
+            resolveNoBricks.Length < resolveWithBricks.Length,
+            $"Expected VolumetricResolve VOL_ENABLE_BRICKS=0 ({resolveNoBricks.Length} B) < VOL_ENABLE_BRICKS=1 ({resolveWithBricks.Length} B).");
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void TwoSequentialDevices_NebulaVolumetric_NoGbvStall_ZeroErrors()
+    {
+        (double CtorSeconds, double MarchSeconds, float CenterLuma) RunDeviceNebulaSession(
+            uint width,
+            uint height,
+            bool simulateResize)
+        {
+            var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.72f, -0.55f));
+            var nebula = HeightFogParamsGpu.FromNebula(
+                fillDensity: 0.04f,
+                fillDistance: 200f,
+                fillExponent: 1.0f,
+                fillOffset: 0f,
+                patchDensity: 0f,
+                floorOffset: 0f,
+                floorBlend: 1f,
+                patchBlend: 1f,
+                luminance: 1.2f,
+                extinction: 1.0f,
+                tintLodExponent: 0f,
+                safetyDistance: 0f,
+                albedo: new Vector3(0.6f, 0.8f, 1.0f),
+                noiseAmplitude: 0f,
+                flowAmplitude: 0f);
+
+            var swCtor = Stopwatch.StartNew();
+            using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: true, enableGpuBasedValidation: true);
+            using var bindless = new BindlessHeap(device.Device);
+            using var frameRing = new FrameRing(device.Device);
+            var pbrPass = new PbrMeshPass(device, bindless, width, height, frameCount: frameRing.FrameCount);
+            using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
+            var volumetricPass = new VolumetricPass(device, bindless, width, height, VolumetricMarchScale.Half, frameCount: frameRing.FrameCount);
+            swCtor.Stop();
+
+            try
+            {
+                if (simulateResize)
+                {
+                    volumetricPass.Dispose();
+                    pbrPass.Dispose();
+                    width += 32u;
+                    height += 16u;
+                    device.Resize(width, height);
+                    pbrPass = new PbrMeshPass(device, bindless, width, height, frameCount: frameRing.FrameCount);
+                    volumetricPass = new VolumetricPass(device, bindless, width, height, VolumetricMarchScale.Half, frameCount: frameRing.FrameCount);
+                }
+
+                var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), (float)width / height, 0.25f, 4000f);
+                var camPos = Vector3.Zero;
+                var view = Matrix4x4.CreateLookAt(camPos, new Vector3(0f, 0f, -10f), Vector3.UnitY);
+                var vp = view * proj;
+
+                var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, width, height, out var hdrBytes);
+                using var rb = CreateReadback(device.Device, hdrBytes);
+
+                var swMarch = Stopwatch.StartNew();
+                var slot = frameRing.BeginFrame();
+                var camSrv = pbrPass.UpdateFrameCamera(slot.Index, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+                var t0 = Stopwatch.GetTimestamp();
+                atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
+                var t1 = Stopwatch.GetTimestamp();
+                pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+                pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+                cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+                cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
+                pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                volumetricPass.RecordAsyncCompute(
+                    cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                    nebula, CloudParamsGpu.None, [],
+                    sunDir, sunIntensity: 0f, frameIndex: 0u, cameraPos: camPos);
+                var t2 = Stopwatch.GetTimestamp();
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
+                var t3 = Stopwatch.GetTimestamp();
+                CopyTex2D(cmd, pbrPass.HdrColor, rb, hdrFootprint);
+                cmd.Close();
+                var t4 = Stopwatch.GetTimestamp();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+                device.WaitForIdle();
+                var t5 = Stopwatch.GetTimestamp();
+                swMarch.Stop();
+
+                double Secs(long a, long b) => (double)(b - a) / Stopwatch.Frequency;
+                output.WriteLine($"  Breakdown (resize={simulateResize}): atm={Secs(t0, t1):F3}s, async={Secs(t1, t2):F3}s, resolve={Secs(t2, t3):F3}s, close={Secs(t3, t4):F3}s, exec+idle={Secs(t4, t5):F3}s");
+
+                AssertNoDebugErrors(device);
+                var px = ReadRgba16fAssertFinite(rb, hdrFootprint, width, height);
+                var centerLuma = Luma(AverageCenter(px, width, height));
+                Assert.True(centerLuma > 0.05f, $"Expected non-zero nebula output, got luma={centerLuma:F6}");
+
+                return (swCtor.Elapsed.TotalSeconds, swMarch.Elapsed.TotalSeconds, centerLuma);
+            }
+            finally
+            {
+                volumetricPass.Dispose();
+                pbrPass.Dispose();
+            }
+        }
+
+        var d1 = RunDeviceNebulaSession(64, 64, simulateResize: false);
+        var d2 = RunDeviceNebulaSession(64, 64, simulateResize: true);
+
+        output.WriteLine($"Device 1 (GBV=true): ctor={d1.CtorSeconds:F3}s, march+resolve={d1.MarchSeconds:F3}s, luma={d1.CenterLuma:F4}");
+        output.WriteLine($"Device 2 (GBV=true, resized): ctor={d2.CtorSeconds:F3}s, march+resolve={d2.MarchSeconds:F3}s, luma={d2.CenterLuma:F4}");
+
+        Assert.True(d1.MarchSeconds < 90.0, $"Device 1 march stalled under GBV: {d1.MarchSeconds:F2}s");
+        Assert.True(d2.MarchSeconds < 90.0, $"Device 2 march stalled under GBV: {d2.MarchSeconds:F2}s");
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void RecordResolve_ValidatesExternalSourceArguments()
+    {
+        const uint w = 32;
+        const uint h = 32;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: false);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var volumetricPass = new VolumetricPass(device, bindless, w, h, VolumetricMarchScale.Half, frameCount: frameRing.FrameCount);
+
+        var dummyTex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(PbrMeshPass.HdrFormat, w, h, 1, 1),
+            ResourceStates.Common);
+        using var trackedDummy = new D3D12TrackedResource(dummyTex, ResourceStates.Common, "Cut17.DummySrcHdr");
+        var validSrv = bindless.AllocateSrv(dummyTex, new ShaderResourceViewDescription
+        {
+            Format = PbrMeshPass.HdrFormat,
+            ViewDimension = ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        try
+        {
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, Matrix4x4.Identity, Matrix4x4.Identity, Matrix4x4.Identity, Vector3.Zero, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            // 1. Half-specified: srcHdrResource only
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: trackedDummy, srcHdrSrv: null));
+
+            // 2. Half-specified: srcHdrSrv only
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: null, srcHdrSrv: validSrv));
+
+            // 3. Invalid srcHdrSrv with non-null srcHdrResource
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: trackedDummy, srcHdrSrv: BindlessSrv.Invalid));
+
+            // 4. Aliased pbrPass.HdrColor (same tracked wrapper)
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: pbrPass.HdrColor, srcHdrSrv: pbrPass.HdrColorSrv));
+
+            // 5. Aliased pbrPass.HdrColor via distinct RCW / D3D12TrackedResource sharing NativePointer
+            using var aliasRc = pbrPass.HdrColor.Resource.QueryInterface<ID3D12Resource>();
+            using var aliasTracked = new D3D12TrackedResource(aliasRc, pbrPass.HdrColor.State, "Cut17.AliasNativePtr", ownsResource: true);
+            Assert.False(ReferenceEquals(aliasRc, pbrPass.HdrColor.Resource));
+            Assert.Equal(pbrPass.HdrColor.Resource.NativePointer, aliasRc.NativePointer);
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: aliasTracked, srcHdrSrv: validSrv));
+
+            // 6. Aliased pbrPass.HdrColorSrv with a distinct srcHdrResource
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: trackedDummy, srcHdrSrv: pbrPass.HdrColorSrv));
+
+            cmd.Close();
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+            AssertNoDebugErrors(device);
+        }
+        finally
+        {
+            bindless.Free(validSrv);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void RecordResolve_ExternalSource_WritesCompositedOutputToHdrColor_LeavesSourceUnmodified_ZeroGbvErrors()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        var sunDir = Vector3.Normalize(new Vector3(0.35f, 0.72f, -0.55f));
+        using var atmospherePass = new AtmospherePass(device, bindless, AtmospherePreset.ClearSion(sunDir), frameCount: frameRing.FrameCount);
+        using var volumetricPass = new VolumetricPass(device, bindless, w, h, VolumetricMarchScale.Half, frameCount: frameRing.FrameCount);
+
+        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+        using var rbDst = CreateReadback(device.Device, hdrBytes);
+        using var rbSrc = CreateReadback(device.Device, hdrBytes);
+
+        // Initialize a separate R16G16B16A16_Float source HDR texture to (0.25, 0.50, 0.75, 1.0).
+        var srcTex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(PbrMeshPass.HdrFormat, w, h, 1, 1),
+            ResourceStates.CopyDest);
+        using var srcTracked = new D3D12TrackedResource(srcTex, ResourceStates.CopyDest, "Cut17.ExternalSrcHdr");
+
+        using var srcUpload = device.Device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(hdrBytes),
+            ResourceStates.GenericRead);
+
+        var mapped = srcUpload.Map<byte>(0, (int)hdrBytes);
+        try
+        {
+            var rH = (Half)0.25f;
+            var gH = (Half)0.50f;
+            var bH = (Half)0.75f;
+            var aH = (Half)1.00f;
+            for (var y = 0; y < (int)h; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(mapped.Slice(y * (int)hdrFootprint.Footprint.RowPitch, (int)(w * 8u)));
+                for (var x = 0; x < (int)w; x++)
+                {
+                    row[x * 4 + 0] = rH;
+                    row[x * 4 + 1] = gH;
+                    row[x * 4 + 2] = bH;
+                    row[x * 4 + 3] = aH;
+                }
+            }
+        }
+        finally
+        {
+            srcUpload.Unmap(0, null);
+        }
+
+        var srcSrv = bindless.AllocateSrv(srcTex, new ShaderResourceViewDescription
+        {
+            Format = PbrMeshPass.HdrFormat,
+            ViewDimension = ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        try
+        {
+            var initSlot = frameRing.BeginFrame();
+            using (var initCmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, initSlot.DirectAllocator))
+            {
+                initCmd.CopyTextureRegion(new TextureCopyLocation(srcTex, 0), 0, 0, 0, new TextureCopyLocation(srcUpload, hdrFootprint), null);
+                srcTracked.Transition(initCmd, ResourceStates.Common);
+                initCmd.Close();
+                device.DirectQueue.ExecuteCommandList(initCmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(55f * (MathF.PI / 180f), 1.0f, 0.25f, 4000f);
+            var camPos = Vector3.Zero;
+            var view = Matrix4x4.CreateLookAt(camPos, new Vector3(0f, 0f, -10f), Vector3.UnitY);
+            var vp = view * proj;
+
+            var fog = HeightFogParamsGpu.FromNebula(
+                fillDensity: 0.05f,
+                fillDistance: 200f,
+                fillExponent: 1.0f,
+                fillOffset: 0f,
+                patchDensity: 0f,
+                floorOffset: 0f,
+                floorBlend: 1f,
+                patchBlend: 1f,
+                luminance: 1.5f,
+                extinction: 1.0f,
+                tintLodExponent: 0f,
+                safetyDistance: 0f,
+                albedo: new Vector3(1.0f, 0.2f, 0.1f),
+                noiseAmplitude: 0f,
+                flowAmplitude: 0f);
+
+            var slot = frameRing.BeginFrame();
+            var camSrv = pbrPass.UpdateFrameCamera(slot.Index, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+            atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+            pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
+            cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
+            cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
+
+            pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            volumetricPass.RecordAsyncCompute(
+                cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
+                fog, CloudParamsGpu.None, [], sunDir, sunIntensity: 0f, frameIndex: 0u, cameraPos: camPos);
+            volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcTracked, srcSrv);
+
+            CopyTex2D(cmd, pbrPass.HdrColor, rbDst, hdrFootprint);
+            CopyTex2D(cmd, srcTracked, rbSrc, hdrFootprint);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            AssertNoDebugErrors(device);
+
+            var dstPx = ReadRgba16fAssertFinite(rbDst, hdrFootprint, w, h);
+            var srcPx = ReadRgba16fAssertFinite(rbSrc, hdrFootprint, w, h);
+
+            var srcAvg = AverageCenter(srcPx, w, h);
+            var dstAvg = AverageCenter(dstPx, w, h);
+
+            // External source stays strictly unmodified (0.25, 0.50, 0.75, 1.0).
+            Assert.InRange(MathF.Abs(srcAvg.X - 0.25f), 0f, 1e-3f);
+            Assert.InRange(MathF.Abs(srcAvg.Y - 0.50f), 0f, 1e-3f);
+            Assert.InRange(MathF.Abs(srcAvg.Z - 0.75f), 0f, 1e-3f);
+            Assert.InRange(MathF.Abs(srcAvg.W - 1.00f), 0f, 1e-3f);
+
+            // HdrColor has composited output: attenuated source + reddish nebula inscatter (R > src.R, B < src.B).
+            Assert.True(dstAvg.X > 0.25f, $"Expected composited R > source 0.25 due to reddish nebula, got {dstAvg.X:F4}");
+            Assert.True(dstAvg.Z < 0.75f && dstAvg.Z > 0.01f, $"Expected composited B attenuated from 0.75, got {dstAvg.Z:F4}");
+        }
+        finally
+        {
+            bindless.Free(srcSrv);
         }
     }
 

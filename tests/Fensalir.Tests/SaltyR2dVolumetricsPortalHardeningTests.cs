@@ -571,9 +571,13 @@ public sealed class SaltyR2dVolumetricsPortalHardeningTests
             (int)SparseFluidConstants.FlowCacheDimZ);
         foreach (var v in flowData)
         {
-            Assert.True(float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z));
-            Assert.True(MathF.Abs(v.X) < 1e-4f && MathF.Abs(v.Y) < 1e-4f && MathF.Abs(v.Z) < 1e-4f,
-                $"Expected cleared FlowCacheTex after Reconfigure+Reset even when paused, got {v}");
+            Assert.True(float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) && float.IsFinite(v.W));
+            // FluidExportFlowCache writes ambient wind + gentle gust (up to ~0.35 m/s) and shockP == 0
+            // when indirTex is cleared; verify the pre-reset high-velocity jet is gone and shockP is 0.
+            Assert.InRange(v.X - pausedParams.AmbientWindX, -0.5f, 0.5f);
+            Assert.InRange(v.Y - pausedParams.AmbientWindY, -0.5f, 0.5f);
+            Assert.InRange(v.Z - pausedParams.AmbientWindZ, -0.5f, 0.5f);
+            Assert.Equal(0f, v.W, 3);
         }
     }
 

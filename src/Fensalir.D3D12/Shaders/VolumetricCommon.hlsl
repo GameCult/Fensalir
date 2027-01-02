@@ -628,7 +628,9 @@ float triNoise3d(float3 worldPos, HeightFogParams fog)
     // Single 2-octave evaluation for decoupled coarse height fog (scrolled smoothly by NoiseTime).
     float3 p = worldPos * max(fog.NoiseScale, 1e-4f) + float3(fog.NoiseTime * fog.FlowScroll, 0.0f, -fog.NoiseTime * fog.FlowScroll * 0.7f);
     float n = Tri3DFogScalar(p, 0.12f, fog.NoiseTime * 0.25f);
-    return pow(saturate(n * 1.45f), max(fog.NoiseExponent, 0.05f));
+    float safeExp = isfinite(fog.NoiseExponent) ? clamp(fog.NoiseExponent, 0.1f, 16.0f) : 1.0f;
+    float baseN = saturate(n * 1.45f);
+    return baseN > 0.0f ? pow(baseN, safeExp) : 0.0f;
 }
 
 float tri2(float x)

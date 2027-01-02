@@ -35,12 +35,30 @@ void UnpackBrickEntry(uint packed, out uint cascadeIdx, out uint3 brickCoord)
 float ClosestPointOnSegmentT(float3 p, float3 a, float3 b)
 {
     float3 ab = b - a;
-    float lenSq = dot(ab, ab);
-    if (lenSq <= 1e-6f)
+    float3 ap = p - a;
+    float maxComp = max(max(abs(ab.x), abs(ab.y)), abs(ab.z));
+    if (!isfinite(maxComp) || maxComp <= 1e-6f)
     {
         return 0.0f;
     }
-    return saturate(dot(p - a, ab) / lenSq);
+    if (maxComp > 1e18f)
+    {
+        ab *= 1e-18f;
+        ap *= 1e-18f;
+        maxComp *= 1e-18f;
+        if (maxComp > 1e18f)
+        {
+            ab *= 1e-18f;
+            ap *= 1e-18f;
+        }
+    }
+    float lenSq = dot(ab, ab);
+    if (!isfinite(lenSq) || lenSq <= 1e-12f)
+    {
+        return 0.0f;
+    }
+    float t = dot(ap, ab) / lenSq;
+    return isfinite(t) ? saturate(t) : 0.0f;
 }
 
 float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)

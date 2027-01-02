@@ -1096,6 +1096,21 @@ public sealed unsafe class PortalAperturePass : IDisposable
             sBuf.Unmap(0, null);
         }
 
+        // Validate overrideAtmospheres slot bounds BEFORE issuing any resource state transitions.
+        if (overrideAtmospheres is not null)
+        {
+            for (var i = 0; i < overrideAtmospheres.Count; i++)
+            {
+                var ov = overrideAtmospheres[i];
+                if (ov is null)
+                {
+                    continue;
+                }
+                _ = ov.GetSkyViewTex(frameSlotIndex);
+                _ = ov.GetTransmittanceTex(frameSlotIndex);
+            }
+        }
+
         const ResourceStates lutReadState = ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource;
         skyViewTex.Transition(commandList, lutReadState);
         transmittanceTex.Transition(commandList, lutReadState);

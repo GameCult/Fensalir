@@ -20,6 +20,10 @@ void PatinaBlurStoreDst(RWTexture2D<float4> dstTex, int2 pos, float4 v, uint out
     {
         dstTex[pos] = gray4(v.r);
     }
+    else if (outCh == 4u)
+    {
+        dstTex[pos] = v;
+    }
     else
     {
         dstTex[pos] = float4(v.rgb, 1.0f);

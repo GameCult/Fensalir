@@ -332,6 +332,7 @@ public sealed class PatinaMaterialInstance : IDisposable
 {
     private readonly BindlessHeap bindless;
     internal readonly Dictionary<PatinaNodeRef, CachedSlot> CachedOutputs = new();
+    internal readonly Dictionary<string, CachedLargeTable> LargeTableCache = new(StringComparer.Ordinal);
     private bool disposed;
 
     internal sealed class CachedSlot
@@ -341,6 +342,13 @@ public sealed class PatinaMaterialInstance : IDisposable
         public required BindlessUav Uav { get; init; }
         public required Format Format { get; init; }
         public string? NodeKey { get; set; }
+    }
+
+    internal sealed class CachedLargeTable
+    {
+        public required ID3D12Resource Resource { get; init; }
+        public required BindlessSrv Srv { get; init; }
+        public required long ByteSize { get; init; }
     }
 
     internal PatinaMaterialInstance(
@@ -396,6 +404,12 @@ public sealed class PatinaMaterialInstance : IDisposable
             slot.Resource.Dispose();
         }
         CachedOutputs.Clear();
+        foreach (var table in LargeTableCache.Values)
+        {
+            bindless.Free(table.Srv);
+            table.Resource.Dispose();
+        }
+        LargeTableCache.Clear();
         Outputs.Dispose();
     }
 }

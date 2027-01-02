@@ -277,7 +277,7 @@ public static class PatinaGraphPlanner
         for (var stepIdx = 0; stepIdx < scheduledNodes.Count; stepIdx++)
         {
             var node = scheduledNodes[stepIdx];
-            var decl = PatinaNodeCatalog.GetDecl(node.Type);
+            var decl = PatinaNodeCatalog.GetDecl(node.Type, graph.OwnNodes);
 
             // Capture inputs first (do NOT release dead inputs yet!).
             var stepInputs = new List<PatinaStepInput>(node.Inputs.Count);
@@ -483,7 +483,8 @@ public static class PatinaGraphPlanner
                 }
 
                 var nodeDecl = PatinaNodeCatalog.GetDecl(
-                    graph.Nodes.First(n => n.Id == resolved.NodeId).Type);
+                    graph.Nodes.First(n => n.Id == resolved.NodeId).Type,
+                    graph.OwnNodes);
                 var pDecl = nodeDecl.ParamsByName[resolved.ParamName];
 
                 object boxed;
@@ -543,7 +544,8 @@ public static class PatinaGraphPlanner
                 }
 
                 var nodeDecl = PatinaNodeCatalog.GetDecl(
-                    graph.Nodes.First(n => n.Id == resolved.NodeId).Type);
+                    graph.Nodes.First(n => n.Id == resolved.NodeId).Type,
+                    graph.OwnNodes);
                 var pDecl = nodeDecl.ParamsByName[resolved.ParamName];
 
                 void CheckComponent(string axis, float c)

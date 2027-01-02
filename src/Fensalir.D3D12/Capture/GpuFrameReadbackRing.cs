@@ -45,6 +45,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
     private readonly ReadbackSlot[] _slots;
     private readonly ID3D12Fence _fence;
     private readonly AutoResetEvent _fenceEvent = new(false);
+    private readonly Action<Result, string>? _onDeviceLost;
 
     private ulong _nextFenceValue = 1;
     private ID3D12CommandQueue? _submittedQueue;
@@ -60,9 +61,11 @@ public sealed class GpuFrameReadbackRing : IDisposable
         uint width,
         uint height,
         Format format = Format.B8G8R8A8_UNorm,
-        int slotCount = DefaultSlotCount)
+        int slotCount = DefaultSlotCount,
+        Action<Result, string>? onDeviceLost = null)
     {
         _device = device ?? throw new ArgumentNullException(nameof(device));
+        _onDeviceLost = onDeviceLost;
         if (slotCount < 2)
         {
             throw new ArgumentOutOfRangeException(nameof(slotCount), slotCount, "Readback ring requires at least 2 slots.");
@@ -321,6 +324,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
             {
                 Result reason = FensalirDevice.QueryDeviceRemovedReason(_device);
                 Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
+                _onDeviceLost?.Invoke(hr, "GpuFrameReadbackRing.DrainCompleted");
                 throw new FensalirDeviceLostException(hr, reason, "GpuFrameReadbackRing.DrainCompleted");
             }
 
@@ -353,6 +357,7 @@ public sealed class GpuFrameReadbackRing : IDisposable
             {
                 Result reason = FensalirDevice.QueryDeviceRemovedReason(_device);
                 Result hr = reason.Failure ? reason : Vortice.DXGI.ResultCode.DeviceRemoved;
+                _onDeviceLost?.Invoke(hr, "GpuFrameReadbackRing.DrainCompletedRaw");
                 throw new FensalirDeviceLostException(hr, reason, "GpuFrameReadbackRing.DrainCompletedRaw");
             }
 
@@ -674,7 +679,8 @@ public sealed class GpuFrameReadbackRing : IDisposable
             slot.FenceValue,
             _fenceEvent,
             FensalirDevice.DefaultFenceWaitTimeout,
-            $"GpuFrameReadbackRing.WaitForHeadSlotFence(slot={_head})");
+            $"GpuFrameReadbackRing.WaitForHeadSlotFence(slot={_head})",
+            _onDeviceLost);
     }
 
     private void WaitForAllPendingFences()
@@ -698,7 +704,8 @@ public sealed class GpuFrameReadbackRing : IDisposable
                 maxFence,
                 _fenceEvent,
                 FensalirDevice.DefaultFenceWaitTimeout,
-                "GpuFrameReadbackRing.WaitForAllPendingFences");
+                "GpuFrameReadbackRing.WaitForAllPendingFences",
+                _onDeviceLost);
         }
     }
 

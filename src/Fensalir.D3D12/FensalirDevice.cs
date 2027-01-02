@@ -48,6 +48,7 @@ public sealed unsafe class FensalirDevice : IDisposable
     private static readonly object DeviceCreationLock = new();
     private static bool debugLayerActivated;
     private static bool activeGbvEnabled;
+    private static int liveDeviceCount;
 
     private readonly IDXGIFactory4? factory;
     private readonly IDXGISwapChain3? swapChain;
@@ -62,6 +63,7 @@ public sealed unsafe class FensalirDevice : IDisposable
     private volatile bool isDeviceLost;
     private int deviceRemovedReasonCode;
     private int deviceLostRaised;
+    private int disposed;
 
     private D3D12TrackedResource? headlessTarget;
     private ID3D12Resource? readbackBuffer;
@@ -121,6 +123,8 @@ public sealed unsafe class FensalirDevice : IDisposable
             {
                 AcquireSwapChainBuffers();
             }
+
+            Interlocked.Increment(ref liveDeviceCount);
         }
         catch
         {
@@ -159,6 +163,8 @@ public sealed unsafe class FensalirDevice : IDisposable
     public Result DeviceRemovedReason => new(Volatile.Read(ref deviceRemovedReasonCode));
 
     public event Action<Result, string>? DeviceLost;
+
+    internal Action<Result, string> DeviceLostCallback => LatchDeviceLost;
 
     public uint Width { get; private set; }
 
@@ -208,26 +214,52 @@ public sealed unsafe class FensalirDevice : IDisposable
         bool enableDebugLayer,
         bool enableGpuBasedValidation)
     {
+        if (enableGpuBasedValidation && !enableDebugLayer)
+        {
+            throw new InvalidOperationException(
+                "GPU-Based Validation requires the D3D12 debug layer (enableDebugLayer must be true).");
+        }
+
         var debugEnabled = false;
         var gbvEnabled = false;
         if (enableDebugLayer)
         {
-            if (!debugLayerActivated)
+            if (enableGpuBasedValidation && !activeGbvEnabled && Volatile.Read(ref liveDeviceCount) > 0)
+            {
+                throw new InvalidOperationException(
+                    "Cannot enable GPU-Based Validation while another ID3D12Device is live in-process without GBV.");
+            }
+
+            if (!debugLayerActivated || (enableGpuBasedValidation && !activeGbvEnabled))
             {
                 if (D3D12GetDebugInterface(out ID3D12Debug? debug).Success && debug is not null)
                 {
                     using (debug)
                     {
-                        debug.EnableDebugLayer();
-                        debugLayerActivated = true;
-
-                        using var debug1 = debug.QueryInterfaceOrNull<ID3D12Debug1>();
-                        if (debug1 is not null)
+                        if (!debugLayerActivated)
                         {
-                            debug1.SetEnableGPUBasedValidation(enableGpuBasedValidation);
-                            activeGbvEnabled = enableGpuBasedValidation;
+                            debug.EnableDebugLayer();
+                            debugLayerActivated = true;
+                        }
+
+                        if (enableGpuBasedValidation && !activeGbvEnabled)
+                        {
+                            using var debug1 = debug.QueryInterfaceOrNull<ID3D12Debug1>();
+                            if (debug1 is null)
+                            {
+                                throw new InvalidOperationException(
+                                    "ID3D12Debug1 is unavailable; cannot enable GPU-Based Validation.");
+                            }
+
+                            debug1.SetEnableGPUBasedValidation(true);
+                            activeGbvEnabled = true;
                         }
                     }
+                }
+                else if (enableGpuBasedValidation && !activeGbvEnabled)
+                {
+                    throw new InvalidOperationException(
+                        "ID3D12Debug is unavailable; cannot enable GPU-Based Validation.");
                 }
             }
 
@@ -774,11 +806,19 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     private void LatchDeviceLost(Result reason, string operation)
     {
-        isDeviceLost = true;
         if (Interlocked.Exchange(ref deviceLostRaised, 1) == 0)
         {
             Volatile.Write(ref deviceRemovedReasonCode, reason.Code);
+            isDeviceLost = true;
             DeviceLost?.Invoke(reason, operation);
+        }
+        else
+        {
+            var spinner = new SpinWait();
+            while (!isDeviceLost)
+            {
+                spinner.SpinOnce();
+            }
         }
     }
 
@@ -853,32 +893,44 @@ public sealed unsafe class FensalirDevice : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
-            WaitForIdle();
-        }
-        catch
-        {
-            // Device may already be lost during teardown.
-        }
+            try
+            {
+                WaitForIdle();
+            }
+            catch
+            {
+                // Device may already be lost during teardown.
+            }
 
-        headlessTarget?.Dispose();
-        readbackBuffer?.Dispose();
-        captureReadbackBuffer?.Dispose();
-        for (var i = 0; i < swapChainBuffers.Length; i++)
-        {
-            swapChainBuffers[i]?.Dispose();
-            swapChainBuffers[i] = null;
-        }
+            headlessTarget?.Dispose();
+            readbackBuffer?.Dispose();
+            captureReadbackBuffer?.Dispose();
+            for (var i = 0; i < swapChainBuffers.Length; i++)
+            {
+                swapChainBuffers[i]?.Dispose();
+                swapChainBuffers[i] = null;
+            }
 
-        idleFence.Dispose();
-        idleEvent.Dispose();
-        rtvHeap.Dispose();
-        swapChain?.Dispose();
-        factory?.Dispose();
-        infoQueue?.Dispose();
-        ComputeQueue.Dispose();
-        DirectQueue.Dispose();
-        Device.Dispose();
+            idleFence.Dispose();
+            idleEvent.Dispose();
+            rtvHeap.Dispose();
+            swapChain?.Dispose();
+            factory?.Dispose();
+            infoQueue?.Dispose();
+            ComputeQueue.Dispose();
+            DirectQueue.Dispose();
+            Device.Dispose();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref liveDeviceCount);
+        }
     }
 }

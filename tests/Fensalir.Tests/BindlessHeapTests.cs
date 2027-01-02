@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Fensalir.Contracts;
 using Fensalir.D3D12;
+using SharpGen.Runtime;
 using Vortice.Direct3D12;
 using Vortice.DXGI;
 
@@ -174,6 +175,7 @@ public sealed class BindlessHeapTests
     public void BindlessHeap_DeferredRetirement_HoldsSlotsUntilDrain_RejectsDoubleRetire_AndFlushesOnDispose()
     {
         using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true, enableGpuBasedValidation: true);
+        Assert.True(device.GpuBasedValidationEnabled);
         using var tex = device.Device.CreateCommittedResource(
             HeapType.Default,
             ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 16, 16, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
@@ -272,6 +274,7 @@ public sealed class BindlessHeapTests
     public void HiZPyramidPass_MidFrameResize_DefersRetirementAndPassesGbv()
     {
         using var device = FensalirDevice.CreateHeadless(128, 128, enableDebugLayer: true, enableGpuBasedValidation: true);
+        Assert.True(device.GpuBasedValidationEnabled);
         using var heap = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device, frameCount: 3, bindless: heap);
         using var hiZ = new HiZPyramidPass(device, heap, 128, 128);
@@ -344,10 +347,228 @@ public sealed class BindlessHeapTests
         Assert.Equal(1, callbackCount);
     }
 
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void BindlessHeap_DisposedBeforeFrameRing_FlushesRetirementsAndAllowsFrameRingDispose()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true);
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 16, 16, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+
+        var tracker = new TrackingDisposable();
+        var heap = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device, frameCount: 3, bindless: heap);
+
+        _ = frameRing.BeginFrame();
+        var srv = heap.AllocateSrv(tex);
+        heap.Retire(srv);
+        heap.RetireResource(tracker);
+        frameRing.EndFrame(device.DirectQueue);
+
+        device.WaitForIdle();
+
+        // Dispose BindlessHeap BEFORE FrameRing (reverse disposal order).
+        heap.Dispose();
+        Assert.True(tracker.Disposed);
+        Assert.False(heap.IsDeferredRetirementActive);
+
+        // Subsequent FrameRing operations and Dispose must safely no-op on the disposed BindlessHeap.
+        _ = frameRing.BeginFrame();
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+        frameRing.Dispose();
+
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void BindlessHeap_Dispose_WhenRetiredObjectThrows_StillCleansUpHeap()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true);
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 16, 16, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+
+        var throwing = new ThrowingDisposable();
+        var trackerAfterThrow = new TrackingDisposable();
+        var heap = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device, frameCount: 3, bindless: heap);
+
+        _ = frameRing.BeginFrame();
+        var srv = heap.AllocateSrv(tex);
+        heap.Retire(srv);
+        heap.RetireResource(throwing);
+        heap.RetireResource(trackerAfterThrow);
+        frameRing.EndFrame(device.DirectQueue);
+
+        device.WaitForIdle();
+
+        Assert.Throws<InvalidOperationException>(() => heap.Dispose());
+        Assert.True(throwing.DisposeCalled);
+        Assert.True(trackerAfterThrow.Disposed);
+        Assert.Equal(0, heap.PendingResourceRetirementCount);
+        Assert.Equal(0, heap.PendingObjectRetirementCount);
+        Assert.False(heap.IsDeferredRetirementActive);
+
+        // Idempotent second Dispose should be a clean no-op.
+        heap.Dispose();
+        frameRing.Dispose();
+
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void BindlessHeap_AttachRetirementOwner_RejectsNonEmptyRetiredBatches()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true);
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 16, 16, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+
+        using var heap = new BindlessHeap(device.Device);
+        var tracker = new TrackingDisposable();
+
+        using (var frameRing = new FrameRing(device.Device, frameCount: 3, bindless: heap))
+        {
+            _ = frameRing.BeginFrame();
+            var srv = heap.AllocateSrv(tex);
+            heap.Retire(srv);
+            heap.RetireResource(tracker);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        Assert.False(heap.IsDeferredRetirementActive);
+        Assert.False(tracker.Disposed);
+
+        Assert.Throws<InvalidOperationException>(() => new FrameRing(device.Device, frameCount: 3, bindless: heap));
+        Assert.False(heap.IsDeferredRetirementActive);
+
+        device.WaitForIdle();
+        heap.FlushAllRetired();
+        Assert.True(tracker.Disposed);
+
+        using (var reattachedRing = new FrameRing(device.Device, frameCount: 3, bindless: heap))
+        {
+            Assert.True(heap.IsDeferredRetirementActive);
+        }
+
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void BindlessHeap_DrainCompletedRetirements_WaitsForComputeFenceBeforeReclaiming()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true);
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 16, 16, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+
+        using var heap = new BindlessHeap(device.Device);
+        using var computeFence = device.Device.CreateFence(0, FenceFlags.None);
+        var tracker = new TrackingDisposable();
+
+        heap.AttachRetirementOwner();
+        var srv = heap.AllocateSrv(tex);
+        heap.Retire(srv);
+        heap.RetireResource(tracker);
+        heap.SealPendingRetirements(directFenceValue: 1, computeFence: computeFence, computeFenceValue: 1);
+
+        // Direct fence completed, but compute fence has not yet reached 1: batch must remain pending.
+        heap.DrainCompletedRetirements(completedDirectFenceValue: 1);
+        Assert.False(tracker.Disposed);
+        Assert.Equal(1, heap.PendingResourceRetirementCount);
+        Assert.Equal(1, heap.PendingObjectRetirementCount);
+
+        device.ComputeQueue.Signal(computeFence, 1);
+        device.WaitForIdle();
+
+        // Both direct and compute fences are now complete: batch reclaims.
+        heap.DrainCompletedRetirements(completedDirectFenceValue: 1);
+        Assert.True(tracker.Disposed);
+        Assert.Equal(0, heap.PendingResourceRetirementCount);
+        Assert.Equal(0, heap.PendingObjectRetirementCount);
+
+        heap.DetachRetirementOwner();
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void FrameRing_Timeout_InvokesOnDeviceLostAndLatchesDeviceLost()
+    {
+        using (var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: false))
+        {
+            using var frameRing = new FrameRing(
+                device.Device,
+                frameCount: 2,
+                fenceWaitTimeout: TimeSpan.FromMilliseconds(15),
+                onDeviceLost: device.DeviceLostCallback);
+
+            Result callbackReason = default;
+            string? callbackOperation = null;
+            var eventCount = 0;
+            device.DeviceLost += (reason, op) =>
+            {
+                callbackReason = reason;
+                callbackOperation = op;
+                eventCount++;
+            };
+
+            var ex = Assert.Throws<FensalirDeviceLostException>(() => frameRing.WaitForFenceValue(1));
+            Assert.Equal("FrameRing.WaitForFenceValue(1)", ex.Operation);
+            Assert.True(device.IsDeviceLost);
+            Assert.Equal(ex.HResultCode, device.DeviceRemovedReason);
+            Assert.Equal(1, eventCount);
+            Assert.Equal(ex.HResultCode, callbackReason);
+            Assert.Equal("FrameRing.WaitForFenceValue(1)", callbackOperation);
+        }
+
+        using (var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: false))
+        {
+            using var frameRing = new FrameRing(
+                device.Device,
+                frameCount: 2,
+                fenceWaitTimeout: TimeSpan.FromMilliseconds(15),
+                onDeviceLost: device.DeviceLostCallback);
+            using var unsignaledComputeFence = device.Device.CreateFence(0, FenceFlags.None);
+
+            var slot0 = frameRing.BeginFrame();
+            slot0.RecordComputeSubmission(unsignaledComputeFence, 1);
+            frameRing.EndFrame(device.DirectQueue);
+
+            _ = frameRing.BeginFrame();
+            frameRing.EndFrame(device.DirectQueue);
+
+            var ex = Assert.Throws<FensalirDeviceLostException>(() => frameRing.BeginFrame());
+            Assert.Contains("compute", ex.Operation, StringComparison.Ordinal);
+            Assert.True(device.IsDeviceLost);
+            Assert.Equal(ex.HResultCode, device.DeviceRemovedReason);
+        }
+    }
+
     private sealed class TrackingDisposable : IDisposable
     {
         public bool Disposed { get; private set; }
 
         public void Dispose() => Disposed = true;
+    }
+
+    private sealed class ThrowingDisposable : IDisposable
+    {
+        public bool DisposeCalled { get; private set; }
+
+        public void Dispose()
+        {
+            DisposeCalled = true;
+            throw new InvalidOperationException("Simulated retirement disposal failure.");
+        }
     }
 }

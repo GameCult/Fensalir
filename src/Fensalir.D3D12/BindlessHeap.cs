@@ -336,10 +336,18 @@ public sealed class BindlessHeap : IDisposable
     {
         lock (syncLock)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
+
             if (frameEpochActive)
             {
                 throw new InvalidOperationException(
                     "BindlessHeap already has an active FrameRing retirement owner.");
+            }
+
+            if (retiredBatches.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "Cannot attach a FrameRing retirement owner while BindlessHeap still has un-drained retired batches; call FlushAllRetired() first.");
             }
 
             frameEpochActive = true;
@@ -358,7 +366,7 @@ public sealed class BindlessHeap : IDisposable
     {
         lock (syncLock)
         {
-            if (pendingCurrentFrame.IsEmpty)
+            if (disposed || pendingCurrentFrame.IsEmpty)
             {
                 return;
             }
@@ -384,6 +392,11 @@ public sealed class BindlessHeap : IDisposable
         List<IDisposable>? objectsToDispose = null;
         lock (syncLock)
         {
+            if (disposed)
+            {
+                return;
+            }
+
             while (retiredBatches.TryPeek(out var batch))
             {
                 if (batch.DirectFenceValue > completedDirectFenceValue)
@@ -710,17 +723,26 @@ public sealed class BindlessHeap : IDisposable
 
     public void Dispose()
     {
-        if (disposed)
+        lock (syncLock)
         {
-            return;
+            if (disposed)
+            {
+                return;
+            }
+
+            disposed = true;
+            frameEpochActive = false;
         }
 
-        disposed = true;
-        DetachRetirementOwner();
-        FlushAllRetired();
-
-        RootSignature.Dispose();
-        samplerHeap.Dispose();
-        resourceHeap.Dispose();
+        try
+        {
+            FlushAllRetired();
+        }
+        finally
+        {
+            RootSignature.Dispose();
+            samplerHeap.Dispose();
+            resourceHeap.Dispose();
+        }
     }
 }

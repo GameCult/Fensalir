@@ -1,3 +1,4 @@
+using SharpGen.Runtime;
 using Vortice.Direct3D12;
 
 namespace Fensalir.D3D12;
@@ -15,6 +16,7 @@ public sealed class FrameRing : IDisposable
     private readonly ID3D12Device device;
     private readonly BindlessHeap? bindless;
     private readonly TimeSpan fenceWaitTimeout;
+    private readonly Action<Result, string>? onDeviceLost;
     private readonly FrameSlot[] slots;
     private readonly ID3D12Fence frameFence;
     private readonly AutoResetEvent frameEvent = new(false);
@@ -27,11 +29,13 @@ public sealed class FrameRing : IDisposable
         int frameCount = DefaultFrameCount,
         int uploadBytesPerFrame = DefaultUploadBytesPerFrame,
         BindlessHeap? bindless = null,
-        TimeSpan? fenceWaitTimeout = null)
+        TimeSpan? fenceWaitTimeout = null,
+        Action<Result, string>? onDeviceLost = null)
     {
         this.device = device ?? throw new ArgumentNullException(nameof(device));
         this.bindless = bindless;
         this.fenceWaitTimeout = fenceWaitTimeout ?? FensalirDevice.DefaultFenceWaitTimeout;
+        this.onDeviceLost = onDeviceLost;
         if (this.fenceWaitTimeout <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(
@@ -106,7 +110,8 @@ public sealed class FrameRing : IDisposable
                 slot.FenceValue,
                 frameEvent,
                 fenceWaitTimeout,
-                $"FrameRing.BeginFrame(slot={CurrentSlotIndex}, direct)");
+                $"FrameRing.BeginFrame(slot={CurrentSlotIndex}, direct)",
+                onDeviceLost);
         }
 
         if (slot.ComputeFence is not null && slot.ComputeFenceValue != 0)
@@ -117,7 +122,8 @@ public sealed class FrameRing : IDisposable
                 slot.ComputeFenceValue,
                 frameEvent,
                 fenceWaitTimeout,
-                $"FrameRing.BeginFrame(slot={CurrentSlotIndex}, compute)");
+                $"FrameRing.BeginFrame(slot={CurrentSlotIndex}, compute)",
+                onDeviceLost);
         }
 
         slot.ComputeFence = null;
@@ -162,7 +168,8 @@ public sealed class FrameRing : IDisposable
             fenceValue,
             frameEvent,
             fenceWaitTimeout,
-            $"FrameRing.WaitForFenceValue({fenceValue})");
+            $"FrameRing.WaitForFenceValue({fenceValue})",
+            onDeviceLost);
     }
 
     public void Dispose()

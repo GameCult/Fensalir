@@ -107,7 +107,7 @@ struct RigidDebrisStepParams
     float LinearDrag;
     float AngularDrag;
 
-    float4 DemInfo;
+    float4 DemInfo; // x = demMinY, y = demScaleSpan, z = mapSize, w = demGridRes
     float4 DeltaTileOriginSizeInner;
     float4 DeltaTexGutterBounds;
 
@@ -210,9 +210,9 @@ float SampleBaseDem(float2 worldXz, RigidDebrisStepParams p)
     }
     Texture2D<float> baseDem = ResourceDescriptorHeap[p.BaseDemSrv];
     SamplerState clampSamp = SamplerDescriptorHeap[p.LinearClampSampler];
-    float mapSize = max(1.0f, p.DemInfo.w);
+    float mapSize = max(1.0f, p.DemInfo.z);
     float halfArena = mapSize * 0.5f;
-    float gridRes = max(2.0f, p.DemInfo.z);
+    float gridRes = max(2.0f, p.DemInfo.w);
     float maxIdx = gridRes - 1.0f;
     float2 clamped = clamp(worldXz, -halfArena, halfArena);
     float2 demUv = ((clamped + halfArena) / mapSize * maxIdx + 0.5f) / gridRes;
@@ -222,7 +222,7 @@ float SampleBaseDem(float2 worldXz, RigidDebrisStepParams p)
 
 float SampleDemWorldHeight(float2 worldXz, RigidDebrisStepParams p)
 {
-    float mapSize = max(1.0f, p.DemInfo.w);
+    float mapSize = max(1.0f, p.DemInfo.z);
     float halfArena = mapSize * 0.5f;
     float baseH = SampleBaseDem(worldXz, p);
     float hMin = p.DeltaTexGutterBounds.z;

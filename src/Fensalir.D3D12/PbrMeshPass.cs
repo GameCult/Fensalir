@@ -879,8 +879,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         Vector2 skyVisWorldMinXZ = default,
         Vector2 skyVisWorldSizeXZ = default,
         Vector3? iblTint = null,
-        ZoneLightmapParams? zoneLightmap = null,
-        BindlessSrv? frameCameraSrv = null)
+        ZoneLightmapParams? zoneLightmap = null)
     {
         var invSizeXZ = (skyVisWorldSizeXZ.X > 1e-5f && skyVisWorldSizeXZ.Y > 1e-5f)
             ? new Vector2(1.0f / skyVisWorldSizeXZ.X, 1.0f / skyVisWorldSizeXZ.Y)
@@ -1023,7 +1022,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     switch (customSlot.DepthMode)
                     {
                         case CustomShaderDepthMode.StandardOpaque:
-                            (isNegativeScale ? opaqueCwCommands : opaqueCommands).Add((item.Mesh, sub, baseInst));
+                            // Keep custom shaders on depthPrepassOpaquePso even when det < 0: the main pass
+                            // renders custom materials with the caller's single MainPso/PrepassShadedPso (no CW
+                            // variant), so depth prepass winding must match the custom PSO.
+                            opaqueCommands.Add((item.Mesh, sub, baseInst));
                             break;
                         case CustomShaderDepthMode.StandardMask:
                             maskCommands.Add((item.Mesh, sub, baseInst));
@@ -1247,8 +1249,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? verseIdSrv = null,
         BindlessSrv? portalBufferSrv = null,
         bool clearTargets = true,
-        ZoneLightmapParams? zoneLightmap = null,
-        BindlessSrv? frameCameraSrv = null)
+        ZoneLightmapParams? zoneLightmap = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);

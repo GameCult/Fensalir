@@ -421,7 +421,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
     float rawDepth = depthTex.Load(int3(fullPx, 0));
-    if (rawDepth <= 1e-6f)
+    if (!(rawDepth > 1e-6f) || !isfinite(rawDepth))
     {
         spatialOut[pixelIdx] = EmptyReservoir();
         return;
@@ -430,7 +430,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
     float4 nr = normRoughTex.Load(int3(fullPx, 0));
     float nLen2 = dot(nr.xyz, nr.xyz);
-    if (nLen2 < 1e-6f)
+    if (!(nLen2 > 1e-6f) || !isfinite(nLen2))
     {
         spatialOut[pixelIdx] = EmptyReservoir();
         return;
@@ -526,7 +526,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 prevN = prevNormTex.Load(int3(prevPx, 0)).xyz;
             float prevNLen2 = dot(prevN, prevN);
 
-            if (prevRawDepth > 1e-6f && prevNLen2 > 1e-6f)
+            if (prevRawDepth > 1e-6f && isfinite(prevRawDepth) && prevNLen2 > 1e-6f && isfinite(prevNLen2))
             {
                 float prevLinearZ = LinearizeReverseZ(prevRawDepth, p.ZNear, p.ZFar);
                 prevN *= rsqrt(prevNLen2);
@@ -630,7 +630,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     prevNormOut[px] = nr;
 
     uint totalLights = GetTotalLightCount(p);
-    if (totalLights == 0u || rawDepth <= 1e-6f || dot(nr.xyz, nr.xyz) < 1e-6f)
+    float nrLen2 = dot(nr.xyz, nr.xyz);
+    if (totalLights == 0u || !(rawDepth > 1e-6f) || !isfinite(rawDepth) || !(nrLen2 > 1e-6f) || !isfinite(nrLen2))
     {
         if (p.OutputMode != 0u)
         {
@@ -641,7 +642,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    float3 N = normalize(nr.xyz);
+    float3 N = SafeNormalize(nr.xyz, float3(0.0f, 1.0f, 0.0f));
     float roughness = clamp(nr.w, 0.05f, 1.0f);
 
     Texture2D<float4> albMetTex = ResourceDescriptorHeap[p.AlbedoMetallicSrv];
@@ -697,7 +698,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         uint2 nbFullPx = TraceToFullPx(uint2(nbPx), p);
         float nbRawDepth = depthTex.Load(int3(nbFullPx, 0));
-        if (nbRawDepth <= 1e-6f)
+        if (!(nbRawDepth > 1e-6f) || !isfinite(nbRawDepth))
         {
             continue;
         }
@@ -709,7 +710,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         float4 nbNr = normRoughTex.Load(int3(nbFullPx, 0));
         float nbNLen2 = dot(nbNr.xyz, nbNr.xyz);
-        if (nbNLen2 < 1e-6f)
+        if (!(nbNLen2 > 1e-6f) || !isfinite(nbNLen2))
         {
             continue;
         }

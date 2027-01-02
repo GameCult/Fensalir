@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Fensalir.Contracts;
 using Fensalir.D3D12;
 using Vortice.Direct3D12;
 using Vortice.DXGI;
@@ -260,6 +261,61 @@ public sealed class SaltyS2aCpuTests
     }
 
     [Fact]
+    public void RigidDebrisDemConfig_DemInfo_MatchesTerrainSurfaceMinYScaleSpanMapSizeGridResLayout()
+    {
+        Assert.Equal(48, (int)Marshal.OffsetOf<RigidDebrisStepParamsGpu>(nameof(RigidDebrisStepParamsGpu.DemInfo)));
+
+        const float minY = -12.5f;
+        const float scaleSpan = 120.0f;
+        const float mapSizeM = 3072.0f;
+        const float gridRes = 513.0f;
+
+        var terrainParams = new TerrainSurfaceParamsGpu
+        {
+            DemInfo = new Vector4(minY, scaleSpan, mapSizeM, gridRes),
+        };
+
+        var fromRaw = RigidDebrisDemConfig.FromRawDem(new BindlessSrv(7u), gridRes: gridRes, mapSizeM: mapSizeM);
+        Assert.Equal(mapSizeM, fromRaw.DemInfo.Z);
+        Assert.Equal(gridRes, fromRaw.DemInfo.W);
+        Assert.Equal(new Vector4(0f, 0f, terrainParams.DemInfo.Z, terrainParams.DemInfo.W), fromRaw.DemInfo);
+
+        var terrainStub = (TerrainPass)RuntimeHelpers.GetUninitializedObject(typeof(TerrainPass));
+        var fromTerrain = RigidDebrisDemConfig.FromTerrainPass(
+            new BindlessSrv(7u),
+            terrainParams.DemInfo,
+            new Vector2(-1536f, -1536f),
+            192f,
+            terrainStub);
+        Assert.Equal(terrainParams.DemInfo, fromTerrain.DemInfo);
+        Assert.Equal(mapSizeM, fromTerrain.DemInfo.Z);
+        Assert.Equal(gridRes, fromTerrain.DemInfo.W);
+
+        var repoRoot = FindRepoRoot();
+        var debrisStepSource = File.ReadAllText(Path.Combine(repoRoot, "src", "Fensalir.D3D12", "Shaders", "RigidDebrisStep.cs.hlsl"));
+        Assert.Contains("float mapSize = max(1.0f, p.DemInfo.z);", debrisStepSource);
+        Assert.Contains("float gridRes = max(2.0f, p.DemInfo.w);", debrisStepSource);
+    }
+
+    [Fact]
+    public void GltfMeshLoader_AllowsDegenerateUvAndCollinearTriangle_WithUnitNormals()
+    {
+        var tempDir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), "fensalir-s2a-degen-cpu-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var gltfPath = WriteDegenerateUvCollinearGltf(tempDir, unitNormals: true);
+            var asset = GltfMeshLoader.DecodeFromFile(gltfPath);
+            Assert.Equal(7, asset.Vertices.Count);
+            Assert.Equal(9, asset.Indices.Count);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void GtaoBlurConstants_LayoutAndReverseZLinearDepthMath_AreExact()
     {
         Assert.Equal(48, Marshal.SizeOf<GtaoPass.GtaoBlurConstants>());
@@ -303,9 +359,41 @@ public sealed class SaltyS2aCpuTests
         Assert.DoesNotContain("math.pi / sample_count", source);
 
         // Verify irradiance_face on a constant unit-radiance environment returns ~1.0 (E / PI), not PI.
-        try
+        string? pythonExe = null;
+        foreach (var candidate in new[] { "python", "python3" })
         {
-            var psi = new ProcessStartInfo("python3")
+            try
+            {
+                var probe = new ProcessStartInfo(candidate)
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                probe.ArgumentList.Add("-B");
+                probe.ArgumentList.Add("-c");
+                probe.ArgumentList.Add("import numpy; print('OK')");
+                using var probeProc = Process.Start(probe);
+                if (probeProc is not null)
+                {
+                    var probeOut = probeProc.StandardOutput.ReadToEnd().Trim();
+                    probeProc.StandardError.ReadToEnd();
+                    if (probeProc.WaitForExit(10_000) && probeProc.ExitCode == 0 && probeOut == "OK")
+                    {
+                        pythonExe = candidate;
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // Candidate interpreter not present on this host; try next.
+            }
+        }
+
+        if (pythonExe is not null)
+        {
+            var psi = new ProcessStartInfo(pythonExe)
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -321,20 +409,83 @@ public sealed class SaltyS2aCpuTests
                 "out = m.irradiance_face(env, 0, 4, 32); " +
                 "print(f'{out.mean():.6f}')");
             using var proc = Process.Start(psi);
-            if (proc is not null)
+            Assert.NotNull(proc);
+            var stdout = proc!.StandardOutput.ReadToEnd().Trim();
+            var stderr = proc.StandardError.ReadToEnd().Trim();
+            Assert.True(proc.WaitForExit(10_000), $"{pythonExe} timed out running bake-pmrem-cubemap.py");
+            Assert.True(proc.ExitCode == 0, $"{pythonExe} failed (exit {proc.ExitCode}): {stderr}");
+            Assert.True(
+                float.TryParse(stdout, System.Globalization.CultureInfo.InvariantCulture, out var mean),
+                $"Expected numeric irradiance mean from {pythonExe}, got '{stdout}'");
+            Assert.InRange(mean, 0.99f, 1.01f);
+        }
+    }
+
+    internal static string WriteDegenerateUvCollinearGltf(string tempDir, bool unitNormals)
+    {
+        var pngPath = Path.Combine(tempDir, "norm.png");
+        PngImageWriter.WriteRgba(pngPath, 2, 2, [128, 128, 255, 255, 200, 128, 255, 255, 128, 200, 255, 255, 64, 64, 255, 255]);
+        var pngB64 = Convert.ToBase64String(File.ReadAllBytes(pngPath));
+
+        var pos = new float[]
+        {
+            -1f, -1f, 0f,  1f, -1f, 0f,  1f, 1f, 0f,  -1f, 1f, 0f,
+            -0.5f, 0f, 0.1f,  0.0f, 0f, 0.1f,  0.5f, 0f, 0.1f,
+        };
+        var nrm = new float[pos.Length];
+        if (unitNormals)
+        {
+            for (var i = 0; i < nrm.Length; i += 3)
             {
-                var stdout = proc.StandardOutput.ReadToEnd().Trim();
-                proc.WaitForExit(10_000);
-                if (proc.ExitCode == 0 && float.TryParse(stdout, System.Globalization.CultureInfo.InvariantCulture, out var mean))
-                {
-                    Assert.InRange(mean, 0.99f, 1.01f);
-                }
+                nrm[i + 2] = 1.0f;
             }
         }
-        catch
+        var uv = new float[]
         {
-            // python3/numpy optional on minimal hosts; static script check above already verified 1/N.
-        }
+            0.5f, 0.5f,  0.5f, 0.5f,  0.5f, 0.5f,  0.5f, 0.5f,
+            0f, 0f,  0f, 0f,  0f, 0f,
+        };
+        var idx = new ushort[] { 0, 1, 2, 0, 2, 3, 4, 5, 6 };
+        var bin = new byte[pos.Length * 4 + nrm.Length * 4 + uv.Length * 4 + idx.Length * 2 + 2];
+        var off0 = 0;
+        var off1 = pos.Length * 4;
+        var off2 = off1 + nrm.Length * 4;
+        var off3 = off2 + uv.Length * 4;
+        Buffer.BlockCopy(pos, 0, bin, off0, pos.Length * 4);
+        Buffer.BlockCopy(nrm, 0, bin, off1, nrm.Length * 4);
+        Buffer.BlockCopy(uv, 0, bin, off2, uv.Length * 4);
+        Buffer.BlockCopy(idx, 0, bin, off3, idx.Length * 2);
+
+        var gltfPath = Path.Combine(tempDir, "degen.gltf");
+        File.WriteAllText(gltfPath, $$"""
+            {
+              "asset": { "version": "2.0" },
+              "scene": 0,
+              "scenes": [{ "nodes": [0] }],
+              "nodes": [{ "mesh": 0 }],
+              "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }, "indices": 3, "material": 0 }] }],
+              "images": [{ "uri": "data:image/png;base64,{{pngB64}}" }],
+              "textures": [{ "source": 0 }],
+              "materials": [{
+                "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.4, 0.2, 1.0], "metallicFactor": 0.5, "roughnessFactor": 0.0 },
+                "normalTexture": { "index": 0 }
+              }],
+              "buffers": [{ "uri": "data:application/octet-stream;base64,{{Convert.ToBase64String(bin)}}", "byteLength": {{bin.Length}} }],
+              "bufferViews": [
+                { "buffer": 0, "byteOffset": {{off0}}, "byteLength": {{pos.Length * 4}} },
+                { "buffer": 0, "byteOffset": {{off1}}, "byteLength": {{nrm.Length * 4}} },
+                { "buffer": 0, "byteOffset": {{off2}}, "byteLength": {{uv.Length * 4}} },
+                { "buffer": 0, "byteOffset": {{off3}}, "byteLength": {{idx.Length * 2}} }
+              ],
+              "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 7, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 7, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 7, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5123, "count": 9, "type": "SCALAR" }
+              ]
+            }
+            """, new UTF8Encoding(false));
+        return gltfPath;
     }
 
     private static void AssertMatrixFinite(Matrix4x4 m, string label)
@@ -467,120 +618,157 @@ public sealed class SaltyS2aGpuTests
         using var frameRing = new FrameRing(device.Device);
         using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
 
-        // Upload a 2x2 normal texture via glTF with constant degenerate UVs (0.5, 0.5) so PerturbNormal runs,
-        // plus a collinear triangle with zero normal.
+        // Feed zero normals + constant degenerate UVs + a normal texture + collinear triangle directly
+        // via CreateProcedural (bypassing SharpGLTF schema validation which forbids zero normals)
+        // so PerturbNormal's zero-normal / zero-tangent / collinear NaN guards run on real GPU.
+        var normPixels = new byte[] { 128, 128, 255, 255, 200, 128, 255, 255, 128, 200, 255, 255, 64, 64, 255, 255 };
+        using var normTex = CreateUploadedTex2D(device, Format.R8G8B8A8_UNorm, 2, 2, normPixels, 4);
+        var normSrv = bindless.AllocateSrv(normTex.Resource, new ShaderResourceViewDescription
+        {
+            Format = Format.R8G8B8A8_UNorm,
+            ViewDimension = ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+        try
+        {
+            var vertices = new PbrVertex[]
+            {
+                new() { Position = new Vector3(-1f, -1f, 0f), Normal = Vector3.Zero, Uv = new Vector2(0.5f, 0.5f) },
+                new() { Position = new Vector3( 1f, -1f, 0f), Normal = Vector3.Zero, Uv = new Vector2(0.5f, 0.5f) },
+                new() { Position = new Vector3( 1f,  1f, 0f), Normal = Vector3.Zero, Uv = new Vector2(0.5f, 0.5f) },
+                new() { Position = new Vector3(-1f,  1f, 0f), Normal = Vector3.Zero, Uv = new Vector2(0.5f, 0.5f) },
+                new() { Position = new Vector3(-0.5f, 0f, 0.1f), Normal = Vector3.Zero, Uv = Vector2.Zero },
+                new() { Position = new Vector3( 0.0f, 0f, 0.1f), Normal = Vector3.Zero, Uv = Vector2.Zero },
+                new() { Position = new Vector3( 0.5f, 0f, 0.1f), Normal = Vector3.Zero, Uv = Vector2.Zero },
+            };
+            var indices = new uint[] { 0, 1, 2, 0, 2, 3, 4, 5, 6 };
+            var mat = new PbrMaterialGpu
+            {
+                BaseColorFactor = new Vector4(0.8f, 0.4f, 0.2f, 1.0f),
+                EmissiveFactorAndMetallic = new Vector4(0f, 0f, 0f, 0.5f),
+                RoughnessFactor = 0.0f,
+                NormalScale = 1.0f,
+                BaseColorSrv = uint.MaxValue,
+                MetallicRoughnessSrv = uint.MaxValue,
+                NormalSrv = normSrv.Index,
+                EmissiveSrv = uint.MaxValue,
+                DoubleSided = 0u,
+            };
+
+            using var mesh = GltfMeshLoader.CreateProcedural(device, bindless, "DegenZeroNormal", vertices, indices, mat);
+            AssertFinitePbrOutputForMesh(device, frameRing, pbrPass, mesh, w, h);
+        }
+        finally
+        {
+            bindless.Free(normSrv);
+        }
+    }
+
+    [Fact]
+    public void GltfDegenerateUvAndCollinearTriangle_WithUnitNormals_ProducesFinitePbrOutput()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+
         var tempDir = Directory.CreateDirectory(
             Path.Combine(Path.GetTempPath(), "fensalir-s2a-degen-" + Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            var pngPath = Path.Combine(tempDir, "norm.png");
-            PngImageWriter.WriteRgba(pngPath, 2, 2, [128, 128, 255, 255, 200, 128, 255, 255, 128, 200, 255, 255, 64, 64, 255, 255]);
-            var pngB64 = Convert.ToBase64String(File.ReadAllBytes(pngPath));
-
-            var pos = new float[]
-            {
-                -1f, -1f, 0f,  1f, -1f, 0f,  1f, 1f, 0f,  -1f, 1f, 0f,
-                -0.5f, 0f, 0.1f,  0.0f, 0f, 0.1f,  0.5f, 0f, 0.1f,
-            };
-            var nrm = new float[pos.Length]; // all zero normals
-            var uv = new float[]
-            {
-                0.5f, 0.5f,  0.5f, 0.5f,  0.5f, 0.5f,  0.5f, 0.5f,
-                0f, 0f,  0f, 0f,  0f, 0f,
-            };
-            var idx = new ushort[] { 0, 1, 2, 0, 2, 3, 4, 5, 6 };
-            var bin = new byte[pos.Length * 4 + nrm.Length * 4 + uv.Length * 4 + idx.Length * 2 + 2];
-            var off0 = 0;
-            var off1 = pos.Length * 4;
-            var off2 = off1 + nrm.Length * 4;
-            var off3 = off2 + uv.Length * 4;
-            Buffer.BlockCopy(pos, 0, bin, off0, pos.Length * 4);
-            Buffer.BlockCopy(nrm, 0, bin, off1, nrm.Length * 4);
-            Buffer.BlockCopy(uv, 0, bin, off2, uv.Length * 4);
-            Buffer.BlockCopy(idx, 0, bin, off3, idx.Length * 2);
-
-            var gltfPath = Path.Combine(tempDir, "degen.gltf");
-            File.WriteAllText(gltfPath, $$"""
-                {
-                  "asset": { "version": "2.0" },
-                  "scene": 0,
-                  "scenes": [{ "nodes": [0] }],
-                  "nodes": [{ "mesh": 0 }],
-                  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }, "indices": 3, "material": 0 }] }],
-                  "images": [{ "uri": "data:image/png;base64,{{pngB64}}" }],
-                  "textures": [{ "source": 0 }],
-                  "materials": [{
-                    "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.4, 0.2, 1.0], "metallicFactor": 0.5, "roughnessFactor": 0.0 },
-                    "normalTexture": { "index": 0 }
-                  }],
-                  "buffers": [{ "uri": "data:application/octet-stream;base64,{{Convert.ToBase64String(bin)}}", "byteLength": {{bin.Length}} }],
-                  "bufferViews": [
-                    { "buffer": 0, "byteOffset": {{off0}}, "byteLength": {{pos.Length * 4}} },
-                    { "buffer": 0, "byteOffset": {{off1}}, "byteLength": {{nrm.Length * 4}} },
-                    { "buffer": 0, "byteOffset": {{off2}}, "byteLength": {{uv.Length * 4}} },
-                    { "buffer": 0, "byteOffset": {{off3}}, "byteLength": {{idx.Length * 2}} }
-                  ],
-                  "accessors": [
-                    { "bufferView": 0, "componentType": 5126, "count": 7, "type": "VEC3" },
-                    { "bufferView": 1, "componentType": 5126, "count": 7, "type": "VEC3" },
-                    { "bufferView": 2, "componentType": 5126, "count": 7, "type": "VEC2" },
-                    { "bufferView": 3, "componentType": 5123, "count": 9, "type": "SCALAR" }
-                  ]
-                }
-                """, new UTF8Encoding(false));
-
+            var gltfPath = SaltyS2aCpuTests.WriteDegenerateUvCollinearGltf(tempDir, unitNormals: true);
             using var mesh = GltfMeshLoader.LoadFromFile(device, bindless, gltfPath);
-
-            var camPos = new Vector3(0f, 0f, 3.0f);
-            var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
-            var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1.0f, 0.1f, 50f);
-            var viewProj = view * proj;
-            // Place previous transform behind the camera (prevClip.w < 0) to trigger velocity guard.
-            var prevWorldBehindCam = Matrix4x4.CreateTranslation(0f, 0f, 20.0f);
-
-            var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
-            var velFp = GetPlacedFootprint(PbrMeshPass.VelocityFormat, w, h, out var velBytes);
-            var normFp = GetPlacedFootprint(PbrMeshPass.NormalRoughnessFormat, w, h, out var normBytes);
-            using var hdrRb = CreateReadback(device.Device, hdrBytes);
-            using var velRb = CreateReadback(device.Device, velBytes);
-            using var normRb = CreateReadback(device.Device, normBytes);
-
-            var slot = frameRing.BeginFrame();
-            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            pbrPass.Record(
-                cmd, slot.Index, viewProj, camPos,
-                [new PbrMeshPass.DrawItem(mesh, Matrix4x4.Identity, prevWorldBehindCam)],
-                new Color4(0f, 0f, 0f, 1f));
-            CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
-            CopyTex2D(cmd, pbrPass.VelocityTarget, velRb, velFp);
-            CopyTex2D(cmd, pbrPass.NormalRoughnessTarget, normRb, normFp);
-            cmd.Close();
-            device.DirectQueue.ExecuteCommandList(cmd);
-            frameRing.EndFrame(device.DirectQueue);
-            device.WaitForIdle();
-
-            var errors = device.DrainValidationErrors();
-            Assert.True(errors.Count == 0, $"Expected 0 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
-
-            var hdr = ReadRgba16f(hdrRb, hdrFp, w, h);
-            var vel = ReadRg16f(velRb, velFp, w, h);
-            var norm = ReadRgba16f(normRb, normFp, w, h);
-
-            for (var i = 0; i < hdr.Length; i++)
-            {
-                Assert.True(float.IsFinite(hdr[i].X) && float.IsFinite(hdr[i].Y) && float.IsFinite(hdr[i].Z), $"Non-finite HDR at {i}");
-                Assert.True(float.IsFinite(vel[i].X) && float.IsFinite(vel[i].Y), $"Non-finite velocity at {i}");
-                Assert.True(float.IsFinite(norm[i].X) && float.IsFinite(norm[i].Y) && float.IsFinite(norm[i].Z), $"Non-finite normal at {i}");
-            }
-
-            var center = (int)(h / 2 * w + w / 2);
-            Assert.Equal(0f, vel[center].X);
-            Assert.Equal(0f, vel[center].Y);
+            AssertFinitePbrOutputForMesh(device, frameRing, pbrPass, mesh, w, h);
         }
         finally
         {
             Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void RestirDenoiserPass_Record_MismatchedScaleOrSourcePass_ThrowsInvalidOperationException()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: false);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var restirHalf = new RestirDiPass(device, bindless, w, h, frameCount: frameRing.FrameCount, scale: RestirScale.Half);
+        using var denoiserFull = new RestirDenoiserPass(device, bindless, w, h, frameCount: frameRing.FrameCount, scale: RestirScale.Full);
+
+        var slot = frameRing.BeginFrame();
+        using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            denoiserFull.Record(cmd, slot.Index, pbrPass, expectedScale: RestirScale.Half));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            denoiserFull.Record(cmd, slot.Index, pbrPass, sourcePass: restirHalf));
+
+        cmd.Close();
+        frameRing.EndFrame(device.DirectQueue);
+    }
+
+    private static void AssertFinitePbrOutputForMesh(
+        FensalirDevice device,
+        FrameRing frameRing,
+        PbrMeshPass pbrPass,
+        GltfGpuMesh mesh,
+        uint w,
+        uint h)
+    {
+        var camPos = new Vector3(0f, 0f, 3.0f);
+        var view = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY);
+        var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1.0f, 0.1f, 50f);
+        var viewProj = view * proj;
+        // Place previous transform behind the camera (prevClip.w < 0) to trigger velocity guard.
+        var prevWorldBehindCam = Matrix4x4.CreateTranslation(0f, 0f, 20.0f);
+
+        var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
+        var velFp = GetPlacedFootprint(PbrMeshPass.VelocityFormat, w, h, out var velBytes);
+        var normFp = GetPlacedFootprint(PbrMeshPass.NormalRoughnessFormat, w, h, out var normBytes);
+        using var hdrRb = CreateReadback(device.Device, hdrBytes);
+        using var velRb = CreateReadback(device.Device, velBytes);
+        using var normRb = CreateReadback(device.Device, normBytes);
+
+        var slot = frameRing.BeginFrame();
+        using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+        pbrPass.Record(
+            cmd, slot.Index, viewProj, camPos,
+            [new PbrMeshPass.DrawItem(mesh, Matrix4x4.Identity, prevWorldBehindCam)],
+            new Color4(0f, 0f, 0f, 1f));
+        CopyTex2D(cmd, pbrPass.HdrColor, hdrRb, hdrFp);
+        CopyTex2D(cmd, pbrPass.VelocityTarget, velRb, velFp);
+        CopyTex2D(cmd, pbrPass.NormalRoughnessTarget, normRb, normFp);
+        cmd.Close();
+        device.DirectQueue.ExecuteCommandList(cmd);
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+        var hdr = ReadRgba16f(hdrRb, hdrFp, w, h);
+        var vel = ReadRg16f(velRb, velFp, w, h);
+        var norm = ReadRgba16f(normRb, normFp, w, h);
+
+        for (var i = 0; i < hdr.Length; i++)
+        {
+            Assert.True(float.IsFinite(hdr[i].X) && float.IsFinite(hdr[i].Y) && float.IsFinite(hdr[i].Z), $"Non-finite HDR at {i}");
+            Assert.True(float.IsFinite(vel[i].X) && float.IsFinite(vel[i].Y), $"Non-finite velocity at {i}");
+            Assert.True(float.IsFinite(norm[i].X) && float.IsFinite(norm[i].Y) && float.IsFinite(norm[i].Z), $"Non-finite normal at {i}");
+        }
+
+        var center = (int)(h / 2 * w + w / 2);
+        Assert.Equal(0f, vel[center].X);
+        Assert.Equal(0f, vel[center].Y);
     }
 
     [Fact]

@@ -230,8 +230,9 @@ PsOut main(PsIn input)
 
     float3 wp = input.WorldPos;
     float3 camVec = cam.CameraPos - wp;
-    float camDist = max(1e-4f, length(camVec));
-    float3 viewDir = camVec / camDist;
+    float camLen2 = dot(camVec, camVec);
+    float camDist = (camLen2 > 1e-12f && isfinite(camLen2)) ? sqrt(camLen2) : 0.0f;
+    float3 viewDir = SafeNormalize(camVec, float3(0.0f, 1.0f, 0.0f));
 
     float3 worldNormal = SafeNormalize(input.MacroNormal, float3(0.0f, 1.0f, 0.0f));
     bool isSion = (tp.srvFlags.x != 0u);

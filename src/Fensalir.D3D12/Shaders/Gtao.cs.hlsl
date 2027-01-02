@@ -60,7 +60,7 @@ float3 ReconstructViewNormal(Texture2D<float> depthTex, int2 px, float3 centerPo
     // Keep the degeneracy guard far below close-range pixel differentials to avoid snapping normals to (0,0,1).
     float3 n = cross(dy, dx);
     float len2 = dot(n, n);
-    if (len2 < 1e-20f)
+    if (!(len2 > 1e-20f) || !isfinite(len2))
     {
         float cLen2 = dot(centerPos, centerPos);
         return (cLen2 > 1e-12f && isfinite(cLen2)) ? (-centerPos * rsqrt(cLen2)) : float3(0.0f, 0.0f, 1.0f);
@@ -81,7 +81,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<float> outAo = ResourceDescriptorHeap[gRoot.OutputUav];
 
     float centerDepth = depthTex.Load(int3(px, 0));
-    if (centerDepth <= 1e-6f)
+    if (!(centerDepth > 1e-6f) || !isfinite(centerDepth))
     {
         outAo[px] = 1.0f;
         return;
@@ -114,7 +114,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float3 dirVec = float3(omega.x, -omega.y, 0.0f);
         float3 orthoDir = dirVec - viewDir * dot(dirVec, viewDir);
         float orthoLen = length(orthoDir);
-        if (orthoLen < 1e-4f)
+        if (!(orthoLen > 1e-4f) || !isfinite(orthoLen))
         {
             continue;
         }
@@ -122,14 +122,14 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         float3 axisRaw = cross(viewDir, orthoDir);
         float axisLen2 = dot(axisRaw, axisRaw);
-        if (axisLen2 < 1e-12f || !isfinite(axisLen2))
+        if (!(axisLen2 > 1e-12f) || !isfinite(axisLen2))
         {
             continue;
         }
         float3 axisVec = axisRaw * rsqrt(axisLen2);
         float3 projNormal = viewNormal - axisVec * dot(viewNormal, axisVec);
         float projNormalLen = length(projNormal);
-        if (projNormalLen < 1e-4f)
+        if (!(projNormalLen > 1e-4f) || !isfinite(projNormalLen))
         {
             continue;
         }

@@ -109,6 +109,11 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         var grainTexels = GetFloat(node, "grain", 0.0015f) * res;
 
         var table = PatinaFiltersMath.BuildPaletteTable(stops, blend);
+        if (table.Length == 0 || table.Length > 16)
+        {
+            throw new PatinaIrException(
+                $"Node '{node.Id}' (type '{node.Type}'): palette supports 1..16 colors, got {table.Length}.");
+        }
         var tableSrv = slice.WriteStructuredTable<Vector4>(table);
         var (gain, norm) = PatinaFiltersMath.PaletteOctaveGain(detail);
         var (grains, single) = PatinaFiltersMath.PaletteGrainCells(grainTexels, res);

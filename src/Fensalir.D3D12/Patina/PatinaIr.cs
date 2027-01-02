@@ -565,9 +565,11 @@ public sealed class PatinaGraph
             {
                 throw new PatinaIrException($"Patina IR 'own[\"{name}\"]' must be a JSON object.");
             }
-            if (!prop.Value.TryGetProperty("wgsl", out var wgslEl) || wgslEl.ValueKind != JsonValueKind.String)
+            if (!prop.Value.TryGetProperty("wgsl", out var wgslEl) ||
+                wgslEl.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(wgslEl.GetString()))
             {
-                throw new PatinaIrException($"Patina IR 'own[\"{name}\"]' must have a string 'wgsl'.");
+                throw new PatinaIrException($"Patina IR 'own[\"{name}\"]' must have a non-empty string 'wgsl'.");
             }
             var wgsl = wgslEl.GetString()!;
 
@@ -805,10 +807,10 @@ public sealed class PatinaGraph
                 }
                 case "ColorStops":
                 {
-                    if (val is not IReadOnlyList<object?> stops || stops.Count == 0)
+                    if (val is not IReadOnlyList<object?> stops || stops.Count == 0 || stops.Count > 16)
                     {
                         throw new PatinaIrException(
-                            $"Node '{nodeId}' (type '{nodeType}'): ColorStops '{paramName}' must be a non-empty array.");
+                            $"Node '{nodeId}' (type '{nodeType}'): ColorStops '{paramName}' must be an array of 1..16 stops.");
                     }
                     for (var i = 0; i < stops.Count; i++)
                     {
@@ -820,17 +822,17 @@ public sealed class PatinaGraph
                         double pos;
                         if (stop.Count == 4)
                         {
-                            pos = AsFiniteDouble(stop[0], nodeId, nodeType, $"{paramName}[{i}][0]");
-                            _ = AsFiniteDouble(stop[1], nodeId, nodeType, $"{paramName}[{i}][1]");
-                            _ = AsFiniteDouble(stop[2], nodeId, nodeType, $"{paramName}[{i}][2]");
-                            _ = AsFiniteDouble(stop[3], nodeId, nodeType, $"{paramName}[{i}][3]");
+                            pos = AsFiniteFloat(stop[0], nodeId, nodeType, $"{paramName}[{i}][0]");
+                            _ = AsFiniteFloat(stop[1], nodeId, nodeType, $"{paramName}[{i}][1]");
+                            _ = AsFiniteFloat(stop[2], nodeId, nodeType, $"{paramName}[{i}][2]");
+                            _ = AsFiniteFloat(stop[3], nodeId, nodeType, $"{paramName}[{i}][3]");
                         }
                         else if (stop.Count == 2 && stop[1] is IReadOnlyList<object?> rgb && rgb.Count == 3)
                         {
-                            pos = AsFiniteDouble(stop[0], nodeId, nodeType, $"{paramName}[{i}][0]");
-                            _ = AsFiniteDouble(rgb[0], nodeId, nodeType, $"{paramName}[{i}][1][0]");
-                            _ = AsFiniteDouble(rgb[1], nodeId, nodeType, $"{paramName}[{i}][1][1]");
-                            _ = AsFiniteDouble(rgb[2], nodeId, nodeType, $"{paramName}[{i}][1][2]");
+                            pos = AsFiniteFloat(stop[0], nodeId, nodeType, $"{paramName}[{i}][0]");
+                            _ = AsFiniteFloat(rgb[0], nodeId, nodeType, $"{paramName}[{i}][1][0]");
+                            _ = AsFiniteFloat(rgb[1], nodeId, nodeType, $"{paramName}[{i}][1][1]");
+                            _ = AsFiniteFloat(rgb[2], nodeId, nodeType, $"{paramName}[{i}][1][2]");
                         }
                         else
                         {
@@ -848,6 +850,18 @@ public sealed class PatinaGraph
                 }
             }
         }
+    }
+
+    internal static float AsFiniteFloat(object? val, string nodeId, string nodeType, string paramName)
+    {
+        var d = AsFiniteDouble(val, nodeId, nodeType, paramName);
+        var f = (float)d;
+        if (!float.IsFinite(f))
+        {
+            throw new PatinaIrException(
+                $"Node '{nodeId}' (type '{nodeType}'): parameter '{paramName}' value {d} overflows finite float32.");
+        }
+        return f;
     }
 
     internal static double AsFiniteDouble(object? val, string nodeId, string nodeType, string paramName)

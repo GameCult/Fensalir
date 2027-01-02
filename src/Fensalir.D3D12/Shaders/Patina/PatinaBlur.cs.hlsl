@@ -8,7 +8,7 @@ struct PatinaBlurParams
     int2 Axis;
     int Radius;
     int Factor;
-    uint OutChannels; // 1=Gray, 3=Color
+    uint OutChannels; // 1=Gray, 3=Color, 4=Color+Alpha
     uint HasConstSrc;
     float2 Pad0;
     float4 ConstSrc;

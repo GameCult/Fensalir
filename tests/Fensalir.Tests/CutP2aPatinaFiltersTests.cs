@@ -6,6 +6,7 @@ using Fensalir.D3D12.Patina;
 using StbImageSharp;
 using Vortice.Direct3D12;
 using Vortice.DXGI;
+using Xunit.Abstractions;
 
 namespace Fensalir.Tests;
 
@@ -50,7 +51,7 @@ public sealed class CutP2aPatinaFiltersTests
         var g2 = PatinaGraph.LoadIrJson(WrapRamp("[[0.0, [0.1, 0.2, 0.3]], [1.0, [0.8, 0.7, 0.6]]]"));
         Assert.Equal(2, g2.Nodes.Count);
 
-        // Reject empty, non-array, malformed, NaN/Inf, out-of-range pos.
+        // Reject empty, non-array, malformed, NaN/Inf, out-of-range pos, >16 stops, and float32-overflowing RGB.
         Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("[]")));
         Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("\"bad\"")));
         Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("[[0.0, 0.1, 0.2]]")));
@@ -59,6 +60,30 @@ public sealed class CutP2aPatinaFiltersTests
         Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("[[0.0, \"Infinity\", 0.2, 0.3]]")));
         Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("[[-0.1, 0.1, 0.2, 0.3]]")));
         Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("[[1.1, 0.1, 0.2, 0.3]]")));
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp("[[0.0, 1e39, 0.2, 0.3]]")));
+
+        static string MakeStops(int count) =>
+            "[" + string.Join(", ", Enumerable.Range(0, count).Select(i =>
+                $"[{((double)i / Math.Max(count - 1, 1)).ToString("F4", System.Globalization.CultureInfo.InvariantCulture)}, 0.2, 0.3, 0.4]")) + "]";
+
+        // 16 stops is valid (matches palette.wgsl score[16] & ColorStops max_len=16); 17 stops must fail loudly.
+        var g16 = PatinaGraph.LoadIrJson(WrapRamp(MakeStops(16)));
+        Assert.Equal(2, g16.Nodes.Count);
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(WrapRamp(MakeStops(17))));
+
+        var palette17 = $$"""
+            {
+              "patina_ir": 1,
+              "kind": "material",
+              "seed": 1,
+              "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "palette", "version": 1, "params": { "colors": {{MakeStops(17)}}, "size": 0.2, "seed": 1 }, "inputs": {} }
+              ],
+              "outputs": { "albedo": "n0.color" }
+            }
+            """;
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(palette17));
     }
 
     [Fact]
@@ -94,6 +119,10 @@ public sealed class CutP2aPatinaFiltersTests
 
         var planA = PatinaGraphPlanner.BuildPlan(gA, 256);
         Assert.Single(planA.Steps);
+
+        // Empty/whitespace wgsl in "own" must be rejected loudly.
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(inlineOwnTemplate.Replace("{{WGSL}}", "")));
+        Assert.Throws<PatinaIrException>(() => PatinaGraph.LoadIrJson(inlineOwnTemplate.Replace("{{WGSL}}", "   ")));
 
         // Real roof IRs (when scratch directory is present).
         var clayPath = Path.Combine(ScratchIrDir, "building_06_clay_roof_tiles.ir.json");
@@ -258,6 +287,10 @@ public sealed class CutP2aPatinaGpuTests
     private const string Terrain00ExportDir =
         @"F:\Temp\patina-export\terrain_00_valais_cliff";
 
+    private readonly ITestOutputHelper output;
+
+    public CutP2aPatinaGpuTests(ITestOutputHelper output) => this.output = output;
+
     [Fact]
     [Trait("Category", "Gpu")]
     public void Evaluate_AllCutP2aNodes_BlurAlpha_LargeTableCache_AndUnknownOwnThrows_ZeroGbvErrors()
@@ -301,86 +334,109 @@ public sealed class CutP2aPatinaGpuTests
         using var device = FensalirDevice.CreateHeadless((uint)res, (uint)res, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
-        using var evaluator = new PatinaMaterialEvaluator(device, bindless, frameCount: frameRing.FrameCount);
 
-        var baselineLiveSrvs = bindless.LiveResourceCount;
+        Assert.Equal(0, bindless.LiveResourceCount);
 
-        using (var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true))
+        using (var evaluator = new PatinaMaterialEvaluator(device, bindless, frameCount: frameRing.FrameCount))
         {
-            var slot0 = frameRing.BeginFrame();
-            evaluator.BeginFrame(slot0.Index);
-            PatinaEvalStats stats;
-            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot0.DirectAllocator))
+            int liveDuringEval;
+            using (var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true))
             {
-                stats = evaluator.Evaluate(cmd, slot0.Index, instance);
-
-                // Verify LargeTableCache hit/reuse within same instance.
-                var buildCalls = 0;
-                var srv1 = evaluator.GetOrUploadLargeTableForTest(cmd, slot0.Index, instance, "test_large", () =>
+                var slot0 = frameRing.BeginFrame();
+                evaluator.BeginFrame(slot0.Index);
+                PatinaEvalStats stats;
+                using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot0.DirectAllocator))
                 {
-                    buildCalls++;
-                    return new Vector4[256];
-                });
-                var srv2 = evaluator.GetOrUploadLargeTableForTest(cmd, slot0.Index, instance, "test_large", () =>
-                {
-                    buildCalls++;
-                    return new Vector4[256];
-                });
-                Assert.Equal(1, buildCalls);
-                Assert.Equal(srv1.Index, srv2.Index);
-                Assert.Single(instance.LargeTableCache);
+                    stats = evaluator.Evaluate(cmd, slot0.Index, instance);
+                    var liveBeforeLargeTable = bindless.LiveResourceCount;
 
-                cmd.Close();
-                device.DirectQueue.ExecuteCommandList(cmd);
-            }
-            frameRing.EndFrame(device.DirectQueue);
-            device.WaitForIdle();
+                    // Verify LargeTableCache miss allocates +1 SRV and hit reuses it with 0 extra SRVs.
+                    var buildCalls = 0;
+                    var srv1 = evaluator.GetOrUploadLargeTableForTest(cmd, slot0.Index, instance, "test_large", () =>
+                    {
+                        buildCalls++;
+                        return new Vector4[256];
+                    });
+                    Assert.Equal(liveBeforeLargeTable + 1, bindless.LiveResourceCount);
+                    var srv2 = evaluator.GetOrUploadLargeTableForTest(cmd, slot0.Index, instance, "test_large", () =>
+                    {
+                        buildCalls++;
+                        return new Vector4[256];
+                    });
+                    Assert.Equal(1, buildCalls);
+                    Assert.Equal(srv1.Index, srv2.Index);
+                    Assert.Equal(liveBeforeLargeTable + 1, bindless.LiveResourceCount);
+                    Assert.Single(instance.LargeTableCache);
 
-            Assert.True(stats.ExecutedSteps > 0);
-            var alb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
-            AssertHasVariance(alb, 4, 0, "AllP2a.Albedo.R");
-        }
-
-        // LargeTableCache SRV + CachedOutputs must be completely freed after instance.Dispose().
-        Assert.Equal(baselineLiveSrvs, bindless.LiveResourceCount);
-
-        // Verify PatinaBlur outCh=4 preserves alpha != 1.0f.
-        VerifyBlurPreservesAlpha4(device, frameRing, bindless);
-
-        // Verify unknown own_* node throws NotSupportedException loudly.
-        const string unknownOwnIr = """
-            {
-              "patina_ir": 1,
-              "kind": "material",
-              "seed": 1,
-              "wrap": true,
-              "own": {
-                "own_unknown_shader_123456789abc": {
-                  "inputs": {},
-                  "outputs": { "height": "Gray" },
-                  "wgsl": "// unknown"
+                    liveDuringEval = bindless.LiveResourceCount;
+                    cmd.Close();
+                    device.DirectQueue.ExecuteCommandList(cmd);
                 }
-              },
-              "nodes": [
-                { "id": "n0", "type": "own_unknown_shader_123456789abc", "version": 1, "params": { "numbers": [100.0], "seed": 0 }, "inputs": {} }
-              ],
-              "outputs": { "height": "n0.height" }
-            }
-            """;
-        var unknownGraph = PatinaGraph.LoadIrJson(unknownOwnIr);
-        using var unknownInst = evaluator.CreateInstance(unknownGraph, 64);
-        var slotU = frameRing.BeginFrame();
-        evaluator.BeginFrame(slotU.Index);
-        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slotU.DirectAllocator))
-        {
-            Assert.Throws<NotSupportedException>(() => evaluator.Evaluate(cmd, slotU.Index, unknownInst));
-            cmd.Close();
-        }
-        frameRing.EndFrame(device.DirectQueue);
-        device.WaitForIdle();
+                frameRing.EndFrame(device.DirectQueue);
+                device.WaitForIdle();
 
-        var errors = device.DrainValidationErrors();
-        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+                Assert.True(stats.ExecutedSteps > 0);
+                var alb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+                AssertHasVariance(alb, 4, 0, "AllP2a.Albedo.R");
+            }
+
+            // instance.Dispose() must free all Outputs + CachedOutputs + LargeTableCache SRVs.
+            var liveAfterInstanceDispose = bindless.LiveResourceCount;
+            Assert.True(
+                liveAfterInstanceDispose < liveDuringEval,
+                $"Expected instance.Dispose() to release instance & LargeTableCache descriptors ({liveAfterInstanceDispose} < {liveDuringEval}).");
+
+            // BeginFrame resets frameSlices[0].transientSrvs (ctx + small tables) down to just evaluator's texturePool + ParamsByteSrvs.
+            evaluator.BeginFrame(0);
+            var liveAfterFrameReset = bindless.LiveResourceCount;
+            Assert.True(
+                liveAfterFrameReset <= liveAfterInstanceDispose,
+                $"Expected BeginFrame(0) to release transient slice SRVs ({liveAfterFrameReset} <= {liveAfterInstanceDispose}).");
+
+            // Verify PatinaBlur outCh=4 preserves alpha != 1.0f without leaking descriptors.
+            VerifyBlurPreservesAlpha4(device, frameRing, bindless);
+            Assert.Equal(liveAfterFrameReset, bindless.LiveResourceCount);
+
+            // Verify unknown own_* node throws NotSupportedException loudly.
+            const string unknownOwnIr = """
+                {
+                  "patina_ir": 1,
+                  "kind": "material",
+                  "seed": 1,
+                  "wrap": true,
+                  "own": {
+                    "own_unknown_shader_123456789abc": {
+                      "inputs": {},
+                      "outputs": { "height": "Gray" },
+                      "wgsl": "// unknown"
+                    }
+                  },
+                  "nodes": [
+                    { "id": "n0", "type": "own_unknown_shader_123456789abc", "version": 1, "params": { "numbers": [100.0], "seed": 0 }, "inputs": {} }
+                  ],
+                  "outputs": { "height": "n0.height" }
+                }
+                """;
+            var unknownGraph = PatinaGraph.LoadIrJson(unknownOwnIr);
+            using (var unknownInst = evaluator.CreateInstance(unknownGraph, 64))
+            {
+                var slotU = frameRing.BeginFrame();
+                evaluator.BeginFrame(slotU.Index);
+                using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slotU.DirectAllocator))
+                {
+                    Assert.Throws<NotSupportedException>(() => evaluator.Evaluate(cmd, slotU.Index, unknownInst));
+                    cmd.Close();
+                }
+                frameRing.EndFrame(device.DirectQueue);
+                device.WaitForIdle();
+            }
+
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+        }
+
+        // After evaluator.Dispose() (texturePool + ParamsByteSrvs freed), zero bindless descriptors remain live.
+        Assert.Equal(0, bindless.LiveResourceCount);
     }
 
     [Fact]
@@ -398,55 +454,98 @@ public sealed class CutP2aPatinaGpuTests
         using var device = FensalirDevice.CreateHeadless((uint)res, (uint)res, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
-        using var evaluator = new PatinaMaterialEvaluator(device, bindless, frameCount: frameRing.FrameCount);
-        using var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
 
-        var slot = frameRing.BeginFrame();
-        evaluator.BeginFrame(slot.Index);
-        PatinaEvalStats stats;
-        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
+        using (var evaluator = new PatinaMaterialEvaluator(device, bindless, frameCount: frameRing.FrameCount))
+        using (var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true))
         {
-            stats = evaluator.Evaluate(cmd, slot.Index, instance);
-            cmd.Close();
-            device.DirectQueue.ExecuteCommandList(cmd);
-        }
-        frameRing.EndFrame(device.DirectQueue);
-        device.WaitForIdle();
-
-        Assert.True(stats.ExecutedSteps > 0);
-        var albedo = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
-        var normal = ReadbackTextureRgba8(device, frameRing, instance.Outputs.NormalChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
-        var mr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
-        var occ = ReadbackTextureR8(device, frameRing, instance.Outputs.OcclusionChannel.Resource, (uint)res, (uint)res, 0u);
-        var height = ReadbackTextureR16(device, frameRing, instance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
-
-        AssertHasVariance(albedo, 4, 0, "Terrain00.Albedo");
-        AssertHasVariance(normal, 4, 0, "Terrain00.Normal");
-        AssertHasVariance(mr, 4, 1, "Terrain00.Roughness");
-        AssertHasVariance(occ, 1, 0, "Terrain00.Occlusion");
-        AssertHasVariance(height, "Terrain00.Height");
-
-        if (Directory.Exists(Terrain00ExportDir))
-        {
-            var albRefPath = Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_albedo.png");
-            if (File.Exists(albRefPath))
+            var slot = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot.Index);
+            PatinaEvalStats stats;
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator))
             {
-                var albRef = LoadPngRgba8(albRefPath, res, res);
-                var maeAlb = ComputeMaeRgba8(albedo, albRef);
-                Assert.True(maeAlb < 0.04f, $"Terrain00 Albedo MAE vs reference PNG too high: {maeAlb:F4}");
+                stats = evaluator.Evaluate(cmd, slot.Index, instance);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            Assert.True(stats.ExecutedSteps > 0);
+            var albedo = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            var normal = ReadbackTextureRgba8(device, frameRing, instance.Outputs.NormalChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            var normalLast = ReadbackTextureRgba8(device, frameRing, instance.Outputs.NormalChannel.Resource, Format.R8G8B8A8_UNorm, 1u, 1u, instance.Outputs.MipCount - 1u);
+            var mr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            var occ = ReadbackTextureR8(device, frameRing, instance.Outputs.OcclusionChannel.Resource, (uint)res, (uint)res, 0u);
+            var height = ReadbackTextureR16(device, frameRing, instance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
+
+            AssertHasVariance(albedo, 4, 0, "Terrain00.Albedo");
+            AssertHasVariance(normal, 4, 0, "Terrain00.Normal");
+            AssertHasVariance(mr, 4, 1, "Terrain00.Roughness");
+            AssertHasVariance(occ, 1, 0, "Terrain00.Occlusion");
+            AssertHasVariance(height, "Terrain00.Height");
+
+            // ORM.R must match Occlusion within 1 LSB.
+            for (var i = 0; i < res * res; i++)
+            {
+                Assert.InRange(Math.Abs(mr[i * 4 + 0] - occ[i]), 0, 1);
             }
 
-            var occRefPath = Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_ao.png");
-            if (File.Exists(occRefPath))
+            // Unit-length normal on final mip N-1 (1x1) + OpenGL tangent handedness vs Height gradient.
+            var lastNx = normalLast[0] / 255.0f * 2.0f - 1.0f;
+            var lastNy = normalLast[1] / 255.0f * 2.0f - 1.0f;
+            var lastNz = normalLast[2] / 255.0f * 2.0f - 1.0f;
+            var lastLen = MathF.Sqrt(lastNx * lastNx + lastNy * lastNy + lastNz * lastNz);
+            Assert.InRange(lastLen, 0.96f, 1.04f);
+
+            var (corrGlX, corrGlY) = MeasureOpenGlNormalHandedness(normal, height, res);
+            Assert.True(corrGlX > 0.7f, $"Expected OpenGL tangent normal X vs -dH/dx correlation > 0.7, got {corrGlX:F4}");
+            Assert.True(corrGlY > 0.7f, $"Expected OpenGL tangent normal Y (+Y up) vs +dH/dy correlation > 0.7, got {corrGlY:F4}");
+
+            // Periodic X/Y wrap seam check on Albedo and Height.
+            var (seamXAlb, seamYAlb, intDxAlb, intDyAlb) = MeasurePeriodicSeamAndInteriorRgba8(albedo, res);
+            Assert.True(seamXAlb <= MathF.Max(intDxAlb * 1.5f, 2.0f), $"Albedo X seam too high: {seamXAlb:F2} vs interior {intDxAlb:F2}");
+            Assert.True(seamYAlb <= MathF.Max(intDyAlb * 1.5f, 2.0f), $"Albedo Y seam too high: {seamYAlb:F2} vs interior {intDyAlb:F2}");
+
+            var (seamXH, seamYH, intDxH, intDyH) = MeasurePeriodicSeamAndInteriorU16(height, res);
+            Assert.True(seamXH <= MathF.Max(intDxH * 1.5f, 1e-4f), $"Height X seam too high: {seamXH:F5} vs interior {intDxH:F5}");
+            Assert.True(seamYH <= MathF.Max(intDyH * 1.5f, 1e-4f), $"Height Y seam too high: {seamYH:F5} vs interior {intDyH:F5}");
+
+            var summary = $"terrain_00_valais_cliff @1024 OpenGL handedness=({corrGlX:F3}, {corrGlY:F3}) seamRatioAlb=({seamXAlb / MathF.Max(intDxAlb, 1e-6f):F2}, {seamYAlb / MathF.Max(intDyAlb, 1e-6f):F2}) seamRatioH=({seamXH / MathF.Max(intDxH, 1e-6f):F2}, {seamYH / MathF.Max(intDyH, 1e-6f):F2})";
+            output.WriteLine(summary);
+
+            if (Directory.Exists(Terrain00ExportDir))
             {
-                var occRef = LoadPngRgba8(occRefPath, res, res);
-                var maeOcc = ComputeMaeR8VsRgba8(occ, occRef);
-                Assert.True(maeOcc < 0.04f, $"Terrain00 AO MAE vs reference PNG too high: {maeOcc:F4}");
+                var albRef = LoadPngRgba8(Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_albedo.png"), res, res);
+                var nrmRef = LoadPngRgba8(Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_normal.png"), res, res);
+                var rghRef = LoadPngRgba8(Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_roughness.png"), res, res);
+                var metRef = LoadPngRgba8(Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_metallic.png"), res, res);
+                var occRef = LoadPngRgba8(Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_ao.png"), res, res);
+                var hgtRef = LoadPngRgba8(Path.Combine(Terrain00ExportDir, "terrain_00_valais_cliff_height.png"), res, res);
+
+                var (maeAlb, corrAlb) = CompareRgb(albedo, albRef);
+                var (maeNrm, corrNrm) = CompareRgb(normal, nrmRef);
+                var (maeRgh, corrRgh) = CompareChannelVsPngR(mr, stride: 4, channel: 1, rghRef);
+                var (maeMet, _) = CompareChannelVsPngR(mr, stride: 4, channel: 2, metRef);
+                var (maeOcc, corrOcc) = CompareChannelVsPngR(occ, stride: 1, channel: 0, occRef);
+                var (maeHgt, corrHgt) = CompareU16VsPngR(height, hgtRef);
+
+                var parityLine = $"Parity vs patina-export: albedo=(MAE={maeAlb:F4}, corr={corrAlb:F4}) normal=(MAE={maeNrm:F4}, corr={corrNrm:F4}) roughness=(MAE={maeRgh:F4}, corr={corrRgh:F4}) metallic=(MAE={maeMet:F4}) ao=(MAE={maeOcc:F4}, corr={corrOcc:F4}) height=(MAE={maeHgt:F4}, corr={corrHgt:F5})";
+                output.WriteLine(parityLine);
+                Console.WriteLine(parityLine);
+
+                Assert.True(maeAlb < 0.025f && corrAlb > 0.90f, $"Terrain00 Albedo parity failed: MAE={maeAlb:F4}, corr={corrAlb:F4}");
+                Assert.True(maeNrm < 0.025f && corrNrm > 0.98f, $"Terrain00 Normal parity failed: MAE={maeNrm:F4}, corr={corrNrm:F4}");
+                Assert.True(maeRgh < 0.025f && corrRgh > 0.93f, $"Terrain00 Roughness parity failed: MAE={maeRgh:F4}, corr={corrRgh:F4}");
+                Assert.True(maeMet < 0.005f, $"Terrain00 Metallic parity failed: MAE={maeMet:F4}");
+                Assert.True(maeOcc < 0.025f && corrOcc > 0.95f, $"Terrain00 AO parity failed: MAE={maeOcc:F4}, corr={corrOcc:F4}");
+                Assert.True(maeHgt < 0.025f && corrHgt > 0.995f, $"Terrain00 Height parity failed: MAE={maeHgt:F4}, corr={corrHgt:F5}");
             }
+
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
         }
 
-        var errors = device.DrainValidationErrors();
-        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+        Assert.Equal(0, bindless.LiveResourceCount);
     }
 
     private static void VerifyBlurPreservesAlpha4(FensalirDevice device, FrameRing frameRing, BindlessHeap bindless)
@@ -594,26 +693,162 @@ public sealed class CutP2aPatinaGpuTests
         return img.Data;
     }
 
-    private static float ComputeMaeRgba8(byte[] a, byte[] b)
+    private static (float Mae, float Corr) CompareRgb(byte[] a, byte[] b)
     {
-        double sum = 0;
-        var count = a.Length / 4;
-        for (var i = 0; i < count; i++)
+        var n = a.Length / 4;
+        double sumAbs = 0;
+        double sumA = 0, sumB = 0, sumAA = 0, sumBB = 0, sumAB = 0;
+        var count = n * 3;
+        for (var i = 0; i < n; i++)
         {
             var idx = i * 4;
-            sum += (Math.Abs(a[idx] - b[idx]) + Math.Abs(a[idx + 1] - b[idx + 1]) + Math.Abs(a[idx + 2] - b[idx + 2])) / (255.0 * 3.0);
+            for (var c = 0; c < 3; c++)
+            {
+                var va = a[idx + c] / 255.0;
+                var vb = b[idx + c] / 255.0;
+                sumAbs += Math.Abs(va - vb);
+                sumA += va;
+                sumB += vb;
+                sumAA += va * va;
+                sumBB += vb * vb;
+                sumAB += va * vb;
+            }
         }
-        return (float)(sum / count);
+        return ((float)(sumAbs / count), ComputePearsonFromSums(count, sumA, sumB, sumAA, sumBB, sumAB));
     }
 
-    private static float ComputeMaeR8VsRgba8(byte[] aR8, byte[] bRgba)
+    private static (float Mae, float Corr) CompareChannelVsPngR(byte[] data, int stride, int channel, byte[] pngRgba)
     {
-        double sum = 0;
-        for (var i = 0; i < aR8.Length; i++)
+        var count = data.Length / stride;
+        double sumAbs = 0;
+        double sumA = 0, sumB = 0, sumAA = 0, sumBB = 0, sumAB = 0;
+        for (var i = 0; i < count; i++)
         {
-            sum += Math.Abs(aR8[i] - bRgba[i * 4]) / 255.0;
+            var va = data[i * stride + channel] / 255.0;
+            var vb = pngRgba[i * 4] / 255.0;
+            sumAbs += Math.Abs(va - vb);
+            sumA += va;
+            sumB += vb;
+            sumAA += va * va;
+            sumBB += vb * vb;
+            sumAB += va * vb;
         }
-        return (float)(sum / aR8.Length);
+        return ((float)(sumAbs / count), ComputePearsonFromSums(count, sumA, sumB, sumAA, sumBB, sumAB));
+    }
+
+    private static (float Mae, float Corr) CompareU16VsPngR(ushort[] data, byte[] pngRgba)
+    {
+        var count = data.Length;
+        double sumAbs = 0;
+        double sumA = 0, sumB = 0, sumAA = 0, sumBB = 0, sumAB = 0;
+        for (var i = 0; i < count; i++)
+        {
+            var va = data[i] / 65535.0;
+            var vb = pngRgba[i * 4] / 255.0;
+            sumAbs += Math.Abs(va - vb);
+            sumA += va;
+            sumB += vb;
+            sumAA += va * va;
+            sumBB += vb * vb;
+            sumAB += va * vb;
+        }
+        return ((float)(sumAbs / count), ComputePearsonFromSums(count, sumA, sumB, sumAA, sumBB, sumAB));
+    }
+
+    private static float ComputePearsonFromSums(int count, double sumA, double sumB, double sumAA, double sumBB, double sumAB)
+    {
+        var num = count * sumAB - sumA * sumB;
+        var varA = count * sumAA - sumA * sumA;
+        var varB = count * sumBB - sumB * sumB;
+        var denom = Math.Sqrt(Math.Max(varA, 0.0) * Math.Max(varB, 0.0));
+        return denom > 1e-12 ? (float)(num / denom) : 1.0f;
+    }
+
+    private static (float CorrX, float CorrY) MeasureOpenGlNormalHandedness(byte[] normalRgba, ushort[] heightU16, int res)
+    {
+        var count = res * res;
+        double sumNx = 0, sumDhx = 0, sumNx2 = 0, sumDhx2 = 0, sumNxDhx = 0;
+        double sumNy = 0, sumDhy = 0, sumNy2 = 0, sumDhy2 = 0, sumNyDhy = 0;
+        for (var y = 0; y < res; y++)
+        {
+            var ym = (y - 1 + res) % res;
+            var yp = (y + 1) % res;
+            for (var x = 0; x < res; x++)
+            {
+                var xm = (x - 1 + res) % res;
+                var xp = (x + 1) % res;
+                var idx = (y * res + x) * 4;
+                var nx = normalRgba[idx + 0] / 255.0 * 2.0 - 1.0;
+                var ny = normalRgba[idx + 1] / 255.0 * 2.0 - 1.0;
+                var negDhDx = -(heightU16[y * res + xp] - heightU16[y * res + xm]) / 65535.0;
+                var posDhDy = (heightU16[yp * res + x] - heightU16[ym * res + x]) / 65535.0;
+                sumNx += nx; sumDhx += negDhDx; sumNx2 += nx * nx; sumDhx2 += negDhDx * negDhDx; sumNxDhx += nx * negDhDx;
+                sumNy += ny; sumDhy += posDhDy; sumNy2 += ny * ny; sumDhy2 += posDhDy * posDhDy; sumNyDhy += ny * posDhDy;
+            }
+        }
+        return (
+            ComputePearsonFromSums(count, sumNx, sumDhx, sumNx2, sumDhx2, sumNxDhx),
+            ComputePearsonFromSums(count, sumNy, sumDhy, sumNy2, sumDhy2, sumNyDhy));
+    }
+
+    private static (float SeamX, float SeamY, float InteriorDx, float InteriorDy) MeasurePeriodicSeamAndInteriorRgba8(byte[] data, int res)
+    {
+        double seamX = 0, seamY = 0, intDx = 0, intDy = 0;
+        for (var i = 0; i < res; i++)
+        {
+            var left = (i * res + 0) * 4;
+            var right = (i * res + (res - 1)) * 4;
+            seamX += Math.Abs(data[left] - data[right]) + Math.Abs(data[left + 1] - data[right + 1]) + Math.Abs(data[left + 2] - data[right + 2]);
+            var top = (0 * res + i) * 4;
+            var bot = ((res - 1) * res + i) * 4;
+            seamY += Math.Abs(data[top] - data[bot]) + Math.Abs(data[top + 1] - data[bot + 1]) + Math.Abs(data[top + 2] - data[bot + 2]);
+        }
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res - 1; x++)
+            {
+                var a = (y * res + x) * 4;
+                var b = (y * res + x + 1) * 4;
+                intDx += Math.Abs(data[a] - data[b]) + Math.Abs(data[a + 1] - data[b + 1]) + Math.Abs(data[a + 2] - data[b + 2]);
+            }
+        }
+        for (var y = 0; y < res - 1; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                var a = (y * res + x) * 4;
+                var b = ((y + 1) * res + x) * 4;
+                intDy += Math.Abs(data[a] - data[b]) + Math.Abs(data[a + 1] - data[b + 1]) + Math.Abs(data[a + 2] - data[b + 2]);
+            }
+        }
+        var interiorCount = (double)res * (res - 1) * 3.0;
+        return ((float)(seamX / (res * 3)), (float)(seamY / (res * 3)), (float)(intDx / interiorCount), (float)(intDy / interiorCount));
+    }
+
+    private static (float SeamX, float SeamY, float InteriorDx, float InteriorDy) MeasurePeriodicSeamAndInteriorU16(ushort[] data, int res)
+    {
+        double seamX = 0, seamY = 0, intDx = 0, intDy = 0;
+        for (var i = 0; i < res; i++)
+        {
+            seamX += Math.Abs(data[i * res + 0] - data[i * res + (res - 1)]) / 65535.0;
+            seamY += Math.Abs(data[0 * res + i] - data[(res - 1) * res + i]) / 65535.0;
+        }
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res - 1; x++)
+            {
+                intDx += Math.Abs(data[y * res + x] - data[y * res + x + 1]) / 65535.0;
+            }
+        }
+        for (var y = 0; y < res - 1; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                intDy += Math.Abs(data[y * res + x] - data[(y + 1) * res + x]) / 65535.0;
+            }
+        }
+        var interiorCount = (double)res * (res - 1);
+        return ((float)(seamX / res), (float)(seamY / res), (float)(intDx / interiorCount), (float)(intDy / interiorCount));
     }
 
     private static byte[] ReadbackTextureRgba8(FensalirDevice device, FrameRing frameRing, D3D12TrackedResource tex, Format fmt, uint w, uint h, uint mip)

@@ -13,7 +13,7 @@ static const uint PATINA_INVALID_BINDLESS = 0xffffffffu;
 
 struct PatinaPackParams
 {
-    uint ConstFlags;          // bit0..5=const(albedo,normal,rough,metal,ao,height), bit6=NormalIsEncoded01
+    uint ConstFlags;          // bit0..5=const(albedo,normal,rough,metal,ao,height), bit6=NormalIsEncoded01, bit7=ObjectNormalIsEncoded01
     uint MeshAoSrv;
     uint MeshCurvatureSrv;
     uint MeshObjectNormalSrv;
@@ -33,20 +33,9 @@ struct PatinaPackParams
     float4 ConstNormal;
 };
 
-float3 PatinaDecodeObjectNormal(float3 raw)
+float3 PatinaDecodeObjectNormal(float3 raw, uint isEncoded01)
 {
-    float3 v;
-    if (any(raw < -0.001f) || any(raw > 1.001f))
-    {
-        v = raw;
-    }
-    else
-    {
-        float3 unpacked = raw * 2.0f - 1.0f;
-        float errDirect = abs(length(raw) - 1.0f);
-        float errUnpack = abs(length(unpacked) - 1.0f);
-        v = (errUnpack < errDirect) ? unpacked : raw;
-    }
+    float3 v = (isEncoded01 != 0u) ? (raw * 2.0f - 1.0f) : raw;
 
     float l2 = dot(v, v);
     if (!(l2 >= 1e-12f))
@@ -173,7 +162,7 @@ void main(uint3 gid : SV_DispatchThreadID)
         if (hasObjN)
         {
             Texture2D<float4> objNTex = ResourceDescriptorHeap[p.MeshObjectNormalSrv];
-            objN = PatinaDecodeObjectNormal(bilinear_clamp(objNTex, uv).xyz);
+            objN = PatinaDecodeObjectNormal(bilinear_clamp(objNTex, uv).xyz, (p.ConstFlags & 128u));
         }
 
         float posVar = 0.0f;

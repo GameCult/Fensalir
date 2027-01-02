@@ -289,15 +289,14 @@ void WeatherCut(uint3 gid : SV_DispatchThreadID)
     outDrift[pos] = gray4(f.w);
 }
 
-[numthreads(8, 8, 1)]
-void HistBlock(uint3 gid : SV_DispatchThreadID)
-{
-    PatinaCtxGpu ctx = PatinaGetCtx();
-    if (gid.x >= ctx.Size.x || gid.y >= ctx.Size.y)
-    {
-        return;
-    }
+groupshared uint sHist[256];
 
+[numthreads(8, 8, 1)]
+void HistBlock(
+    uint3 groupId : SV_GroupID,
+    uint3 localId : SV_GroupThreadID,
+    uint groupIndex : SV_GroupIndex)
+{
     ByteAddressBuffer paramsBuf = ResourceDescriptorHeap[gRoot.ParamsByteSrv];
     PatinaWeatherPassParams p = paramsBuf.Load<PatinaWeatherPassParams>(gRoot.ParamsByteOffset);
 
@@ -305,23 +304,28 @@ void HistBlock(uint3 gid : SV_DispatchThreadID)
     Texture2D<float4> mmTex = ResourceDescriptorHeap[gRoot.InputSrv1];
     RWTexture2D<uint> dstTex = ResourceDescriptorHeap[gRoot.OutputUav0];
 
+    uint tid = groupIndex;
+    [unroll]
+    for (uint c = 0u; c < 4u; c++)
+    {
+        sHist[tid + c * 64u] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     int2 n = patina_tex_dims(srcTex);
     float4 m = mmTex.Load(int3(0, 0, 0));
     float spread = m.y - m.x;
     float scale = (spread > 0.0f) ? (256.0f / spread) : 0.0f;
 
-    uint hist[256];
-    for (uint k = 0u; k < 256u; k++)
+    int2 blockBase = int2(groupId.xy) * 16;
+    int2 threadBase = blockBase + int2(localId.xy) * 2;
+    [unroll]
+    for (int j = 0; j < 2; j++)
     {
-        hist[k] = 0u;
-    }
-
-    int2 basePos = int2(gid.xy) * 16;
-    for (int j = 0; j < 16; j++)
-    {
-        for (int i = 0; i < 16; i++)
+        [unroll]
+        for (int i = 0; i < 2; i++)
         {
-            int2 q = basePos + int2(i, j);
+            int2 q = threadBase + int2(i, j);
             if (q.x < n.x && q.y < n.y)
             {
                 float4 v = srcTex.Load(int3(q, 0));
@@ -329,34 +333,38 @@ void HistBlock(uint3 gid : SV_DispatchThreadID)
                 {
                     float s0 = (v.x - m.x) * scale;
                     uint b0 = (s0 >= 0.0f) ? min(uint(floor(s0)), 255u) : 0u;
-                    hist[b0] = hist[b0] + 1u;
+                    InterlockedAdd(sHist[b0], 1u);
                 }
                 if (p.SrcChannels >= 2u)
                 {
                     float s1 = (v.y - m.x) * scale;
                     uint b1 = (s1 >= 0.0f) ? min(uint(floor(s1)), 255u) : 0u;
-                    hist[b1] = hist[b1] + 1u;
+                    InterlockedAdd(sHist[b1], 1u);
                 }
                 if (p.SrcChannels >= 3u)
                 {
                     float s2 = (v.z - m.x) * scale;
                     uint b2 = (s2 >= 0.0f) ? min(uint(floor(s2)), 255u) : 0u;
-                    hist[b2] = hist[b2] + 1u;
+                    InterlockedAdd(sHist[b2], 1u);
                 }
                 if (p.SrcChannels >= 4u)
                 {
                     float s3 = (v.w - m.x) * scale;
                     uint b3 = (s3 >= 0.0f) ? min(uint(floor(s3)), 255u) : 0u;
-                    hist[b3] = hist[b3] + 1u;
+                    InterlockedAdd(sHist[b3], 1u);
                 }
             }
         }
     }
 
-    for (uint k2 = 0u; k2 < 256u; k2++)
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint k = 0u; k < 4u; k++)
     {
-        int2 t = basePos + int2(int(k2 % 16u), int(k2 / 16u));
-        dstTex[t] = hist[k2];
+        uint bin = tid + k * 64u;
+        int2 t = blockBase + int2(int(bin % 16u), int(bin / 16u));
+        dstTex[t] = sHist[bin];
     }
 }
 

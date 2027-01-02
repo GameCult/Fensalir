@@ -19,12 +19,19 @@ public struct PatinaCtxGpu
     public uint Pad0;
 }
 
+public enum PatinaNormalEncoding
+{
+    Encoded01 = 0,
+    SignedUnit = 1,
+}
+
 public readonly record struct PatinaMeshMapInputs(
     BindlessSrv? AoSrv = null,
     BindlessSrv? CurvatureSrv = null,
     BindlessSrv? ObjectNormalSrv = null,
     BindlessSrv? PositionSrv = null,
-    BindlessSrv? ThicknessSrv = null)
+    BindlessSrv? ThicknessSrv = null,
+    PatinaNormalEncoding ObjectNormalEncoding = PatinaNormalEncoding.Encoded01)
 {
     public static PatinaMeshMapInputs None => default;
 
@@ -76,9 +83,11 @@ public sealed class PatinaOverrides
 {
     private readonly Dictionary<string, float> scalarOverrides = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Vector3> colorOverrides = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, uint> seedOverrides = new(StringComparer.Ordinal);
 
     public IReadOnlyDictionary<string, float> ScalarOverrides => scalarOverrides;
     public IReadOnlyDictionary<string, Vector3> ColorOverrides => colorOverrides;
+    public IReadOnlyDictionary<string, uint> SeedOverrides => seedOverrides;
     public PatinaWeatheringParams Weathering { get; private set; } = PatinaWeatheringParams.None;
     public uint? Seed { get; private set; }
 
@@ -91,6 +100,7 @@ public sealed class PatinaOverrides
         }
 
         colorOverrides.Remove(paramName);
+        seedOverrides.Remove(paramName);
         scalarOverrides[paramName] = value;
         return this;
     }
@@ -104,6 +114,7 @@ public sealed class PatinaOverrides
         }
 
         scalarOverrides.Remove(paramName);
+        seedOverrides.Remove(paramName);
         colorOverrides[paramName] = color;
         return this;
     }
@@ -117,6 +128,15 @@ public sealed class PatinaOverrides
     public PatinaOverrides SetSeed(uint? seed)
     {
         Seed = seed;
+        return this;
+    }
+
+    public PatinaOverrides SetSeed(string paramName, uint seed)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(paramName);
+        scalarOverrides.Remove(paramName);
+        colorOverrides.Remove(paramName);
+        seedOverrides[paramName] = seed;
         return this;
     }
 }
@@ -321,10 +341,10 @@ internal sealed class PatinaOutputChannel
 
     public void Dispose(BindlessHeap bindless)
     {
-        bindless.Free(FullSrv);
-        foreach (var s in PerMipSrvs) bindless.Free(s);
-        foreach (var u in PerMipUavs) bindless.Free(u);
-        Resource.Dispose();
+        bindless.Retire(FullSrv);
+        foreach (var s in PerMipSrvs) bindless.Retire(s);
+        foreach (var u in PerMipUavs) bindless.Retire(u);
+        bindless.RetireResource(Resource);
     }
 }
 
@@ -399,15 +419,15 @@ public sealed class PatinaMaterialInstance : IDisposable
         disposed = true;
         foreach (var slot in CachedOutputs.Values)
         {
-            bindless.Free(slot.Srv);
-            bindless.Free(slot.Uav);
-            slot.Resource.Dispose();
+            bindless.Retire(slot.Srv);
+            bindless.Retire(slot.Uav);
+            bindless.RetireResource(slot.Resource);
         }
         CachedOutputs.Clear();
         foreach (var table in LargeTableCache.Values)
         {
-            bindless.Free(table.Srv);
-            table.Resource.Dispose();
+            bindless.Retire(table.Srv);
+            bindless.RetireResource(table.Resource);
         }
         LargeTableCache.Clear();
         Outputs.Dispose();

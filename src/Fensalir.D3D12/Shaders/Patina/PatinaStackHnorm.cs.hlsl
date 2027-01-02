@@ -3,6 +3,8 @@
 
 #include "PatinaCommon.hlsl"
 
+static const uint PATINA_INVALID_BINDLESS = 0xffffffffu;
+
 struct PatinaHistMinMaxParams
 {
     uint SrcChannels; // 1=Gray, 3=Color
@@ -113,21 +115,22 @@ void StackHnorm(uint3 gid : SV_DispatchThreadID)
     PatinaStackHnormParams p = paramsBuf.Load<PatinaStackHnormParams>(gRoot.ParamsByteOffset);
 
     int2 pos = int2(gid.xy);
-    Texture2D<float4> mmTex = ResourceDescriptorHeap[gRoot.InputSrv1];
-    float2 r = mmTex.Load(int3(0, 0, 0)).xy;
-    float d = r.y - r.x;
-
+    float2 r;
     float hVal;
     if (p.HasConstH != 0u)
     {
+        r = float2(p.ConstH, p.ConstH);
         hVal = p.ConstH;
     }
     else
     {
+        Texture2D<float4> mmTex = ResourceDescriptorHeap[gRoot.InputSrv1];
+        r = mmTex.Load(int3(0, 0, 0)).xy;
         Texture2D<float4> hTex = ResourceDescriptorHeap[gRoot.InputSrv0];
         hVal = hTex.Load(int3(pos, 0)).r;
     }
 
+    float d = r.y - r.x;
     float v = 0.0f;
     if (d > 0.0f)
     {
@@ -136,4 +139,10 @@ void StackHnorm(uint3 gid : SV_DispatchThreadID)
 
     RWTexture2D<float4> dstTex = ResourceDescriptorHeap[gRoot.OutputUav0];
     dstTex[pos] = gray4(v);
+
+    if (gRoot.OutputUav1 != PATINA_INVALID_BINDLESS)
+    {
+        RWTexture2D<float4> outRange = ResourceDescriptorHeap[gRoot.OutputUav1];
+        outRange[pos] = float4(r.x, r.y, 0.0f, 0.0f);
+    }
 }

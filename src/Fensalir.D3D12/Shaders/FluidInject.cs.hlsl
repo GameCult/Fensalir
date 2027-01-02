@@ -16,7 +16,7 @@ ConstantBuffer<InjectRoot> gRoot : register(b0);
 groupshared uint sInjIdx[64];
 groupshared uint sInjCount;
 
-float3 SanitizeInjectVelocity(float3 v)
+float3 SafeNormalizeInjectDir(float3 v)
 {
     if (!all(isfinite(v)))
     {
@@ -27,21 +27,19 @@ float3 SanitizeInjectVelocity(float3 v)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
-    if (maxComp > 120.0f)
+    if (maxComp > 1e18f)
     {
-        float3 scaled = v / maxComp;
-        float len = length(scaled);
-        v = (len > 1e-6f) ? (scaled * (120.0f / len)) : float3(0.0f, 0.0f, 0.0f);
+        v *= 1e-18f;
+        maxComp *= 1e-18f;
     }
-    else
+    if (maxComp > 1e18f)
     {
-        float vLen = length(v);
-        if (vLen > 120.0f)
-        {
-            v *= 120.0f / vLen;
-        }
+        v *= 1e-18f;
+        maxComp *= 1e-18f;
     }
-    return all(isfinite(v)) ? v : float3(0.0f, 0.0f, 0.0f);
+    float3 scaled = v / maxComp;
+    float len = length(scaled);
+    return (len > 1e-6f && isfinite(len)) ? (scaled / len) : float3(0.0f, 0.0f, 0.0f);
 }
 
 // Dispatched as (2, 2, activeBrickCount * 2) for 16x16x16 interior voxels.
@@ -90,7 +88,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
             float radiusA = inj.PosARadius.w;
             if (all(isfinite(pA)) && all(isfinite(pB)) && isfinite(radiusA) && radiusA > 0.0f)
             {
-                float safeCone = isfinite(inj.TintAndConeParams.w) ? max(1.0f, inj.TintAndConeParams.w) : 1.0f;
+                float safeCone = isfinite(inj.TintAndConeParams.w) ? clamp(inj.TintAndConeParams.w, 1.0f, 256.0f) : 1.0f;
                 float rPad = (mode == 3u)
                     ? (radiusA * 1.2f + safeCone * 2.5f + dx)
                     : (radiusA * 1.5f + dx);
@@ -155,9 +153,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
             continue;
         }
         float radius = clamp(inj.PosARadius.w, 0.15f, 256.0f);
-        float3 dir = all(isfinite(inj.VelDirSpeed.xyz)) ? inj.VelDirSpeed.xyz : float3(0.0f, 0.0f, 0.0f);
+        float3 dir = SafeNormalizeInjectDir(inj.VelDirSpeed.xyz);
         float speed = isfinite(inj.VelDirSpeed.w) ? clamp(inj.VelDirSpeed.w, -120.0f, 120.0f) : 0.0f;
-        float coneParam = isfinite(inj.TintAndConeParams.w) ? max(inj.TintAndConeParams.w, 0.0f) : 0.0f;
+        float coneParam = isfinite(inj.TintAndConeParams.w) ? clamp(inj.TintAndConeParams.w, 0.0f, 256.0f) : 0.0f;
         float4 sootDustTempFuel = select(
             isfinite(inj.SootDustTempFuel),
             clamp(inj.SootDustTempFuel, float4(0.0f, 0.0f, 0.0f, 0.0f), float4(16.0f, 16.0f, 6.0f, 8.0f)),
@@ -210,7 +208,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
             float3 ab = pB - pA;
             float abLen = length(ab);
             float jetLen = max(0.5f, abLen);
-            float3 jDir = abLen > 1e-4f ? (ab / abLen) : (dot(dir, dir) > 1e-6f ? normalize(dir) : float3(0.0f, 1.0f, 0.0f));
+            float3 jDir = abLen > 1e-4f ? (ab / abLen) : (dot(dir, dir) > 1e-6f ? dir : float3(0.0f, 1.0f, 0.0f));
             float3 d = worldP - pA;
             float axial = dot(d, jDir);
             if (axial >= -0.5f * dx && axial <= jetLen * 1.15f)
@@ -272,7 +270,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
         }
 
         w = isfinite(w) ? saturate(w) : 0.0f;
-        velAdd = SanitizeInjectVelocity(velAdd);
+        velAdd = FluidSanitizeVelocity(velAdd);
 
         if (w > 1e-4f)
         {
@@ -292,7 +290,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
             isfinite(sc),
             clamp(sc, float4(0.0f, 0.0f, 0.0f, 0.0f), float4(16.0f, 16.0f, 6.0f, 8.0f)),
             float4(0.0f, 0.0f, 0.0f, 0.0f));
-        vel.xyz = SanitizeInjectVelocity(vel.xyz);
+        vel.xyz = FluidSanitizeVelocity(vel.xyz);
         scalarTex[texel] = sc;
         velTex[texel] = float4(vel.xyz, 0.0f);
     }

@@ -2,7 +2,7 @@
 // Entrypoints:
 // - ClearCs: clears R8G8_UInt buffer to uint2(CurrentVerse, 0)
 // - main: rasterizes portal aperture quads with GreaterEqual depth-read-only, writing uint2(TargetVerse, PortalIndex + 1)
-// - NearCapPs: marks pixels whose near-plane ray crosses a straddling portal plane as uint2(TargetVerse, 255)
+// - NearCapPs: marks pixels whose near-plane ray crosses a straddling portal plane as uint2(TargetVerse, PortalIndex + 1)
 // - DepthResetPs: resets Reverse-Z depth to 0.0f ONLY where VerseId != CurrentVerse
 // - NestedAperturePs: cuts depth-2 portals into pixels owned by CurrentVerse (from VerseId snapshot)
 // - DepthResetNestedPs: resets Reverse-Z depth to 0.0f ONLY for Hop-2 slots (> PortalCount && != 255)
@@ -74,6 +74,7 @@ uint2 NearCapPs(FullscreenPsIn input) : SV_Target0
     bool found = false;
     float bestT = 2.0f;
     uint bestVerse = gRoot.CurrentVerse;
+    uint bestSlot = 0u;
 
     for (uint i = 0u; i < gRoot.PortalCount; i++)
     {
@@ -94,6 +95,7 @@ uint2 NearCapPs(FullscreenPsIn input) : SV_Target0
             {
                 bestT = t;
                 bestVerse = q.TargetVerse;
+                bestSlot = i + 1u;
                 found = true;
             }
         }
@@ -104,7 +106,7 @@ uint2 NearCapPs(FullscreenPsIn input) : SV_Target0
         discard;
     }
 
-    return uint2(bestVerse, 255u);
+    return uint2(bestVerse, bestSlot);
 }
 
 float DepthResetPs(FullscreenPsIn input) : SV_Depth

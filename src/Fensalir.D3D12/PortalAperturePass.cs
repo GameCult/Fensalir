@@ -87,23 +87,25 @@ public sealed unsafe class PortalAperturePass : IDisposable
     public const uint MaxPortals = 254;
     public const Format VerseIdFormat = Format.R8G8_UInt;
 
+    private readonly ID3D12Device device;
     private readonly BindlessHeap bindless;
     private readonly int frameCount;
+    private readonly uint rtvIncrementSize;
 
-    private readonly ID3D12PipelineState? clearPso;
-    private readonly ID3D12PipelineState? portalAperturePso;
-    private readonly ID3D12PipelineState? portalNestedAperturePso;
-    private readonly ID3D12PipelineState? nearCapPso;
-    private readonly ID3D12PipelineState? depthResetPso;
-    private readonly ID3D12PipelineState? depthResetNestedPso;
-    private readonly ID3D12PipelineState? verseSkyPso;
+    private ID3D12PipelineState? clearPso;
+    private ID3D12PipelineState? portalAperturePso;
+    private ID3D12PipelineState? portalNestedAperturePso;
+    private ID3D12PipelineState? nearCapPso;
+    private ID3D12PipelineState? depthResetPso;
+    private ID3D12PipelineState? depthResetNestedPso;
+    private ID3D12PipelineState? verseSkyPso;
 
-    private readonly ID3D12DescriptorHeap? rtvHeap;
-    private D3D12TrackedResource? verseIdTex;
-    private BindlessSrv verseIdSrv = BindlessSrv.Invalid;
-    private BindlessUav verseIdUav = BindlessUav.Invalid;
-    private D3D12TrackedResource? verseIdSnapshotTex;
-    private BindlessSrv verseIdSnapshotSrv = BindlessSrv.Invalid;
+    private ID3D12DescriptorHeap? rtvHeap;
+    private readonly D3D12TrackedResource?[] verseIdTex;
+    private readonly BindlessSrv[] verseIdSrv;
+    private readonly BindlessUav[] verseIdUav;
+    private readonly D3D12TrackedResource?[] verseIdSnapshotTex;
+    private readonly BindlessSrv[] verseIdSnapshotSrv;
 
     private readonly ID3D12Resource?[] portalBuffers;
     private readonly BindlessSrv[] portalSrvs;
@@ -113,6 +115,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
     private readonly BindlessSrv[] skyParamsSrvs;
     private readonly Hop1FrameState[] hop1States;
 
+    private int activeFrameSlot;
     private bool disposed;
 
     public PortalAperturePass(
@@ -123,13 +126,20 @@ public sealed unsafe class PortalAperturePass : IDisposable
         int frameCount = FrameRing.DefaultFrameCount)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
+        this.device = fensalirDevice.Device;
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
         ArgumentOutOfRangeException.ThrowIfLessThan(frameCount, 1);
 
         Width = Math.Max(1u, width);
         Height = Math.Max(1u, height);
         this.frameCount = frameCount;
+        rtvIncrementSize = device.GetDescriptorHandleIncrementSize(DescriptorHeapType.RenderTargetView);
 
+        verseIdTex = new D3D12TrackedResource?[frameCount];
+        verseIdSrv = new BindlessSrv[frameCount];
+        verseIdUav = new BindlessUav[frameCount];
+        verseIdSnapshotTex = new D3D12TrackedResource?[frameCount];
+        verseIdSnapshotSrv = new BindlessSrv[frameCount];
         portalBuffers = new ID3D12Resource?[frameCount];
         portalSrvs = new BindlessSrv[frameCount];
         verseEnvBuffers = new ID3D12Resource?[frameCount];
@@ -137,13 +147,15 @@ public sealed unsafe class PortalAperturePass : IDisposable
         skyParamsBuffers = new ID3D12Resource?[frameCount];
         skyParamsSrvs = new BindlessSrv[frameCount];
         hop1States = new Hop1FrameState[frameCount];
+        Array.Fill(verseIdSrv, BindlessSrv.Invalid);
+        Array.Fill(verseIdUav, BindlessUav.Invalid);
+        Array.Fill(verseIdSnapshotSrv, BindlessSrv.Invalid);
         Array.Fill(portalSrvs, BindlessSrv.Invalid);
         Array.Fill(verseEnvSrvs, BindlessSrv.Invalid);
         Array.Fill(skyParamsSrvs, BindlessSrv.Invalid);
 
         try
         {
-            var device = fensalirDevice.Device;
             var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders");
             var compiler = new DxcShaderCompiler();
 
@@ -330,63 +342,11 @@ public sealed unsafe class PortalAperturePass : IDisposable
 
             rtvHeap = device.CreateDescriptorHeap(new DescriptorHeapDescription(
                 DescriptorHeapType.RenderTargetView,
-                1,
+                (uint)frameCount,
                 DescriptorHeapFlags.None));
             rtvHeap.Name = "Fensalir.PortalVerseIdRtvHeap";
 
-            var texDesc = ResourceDescription.Texture2D(
-                VerseIdFormat,
-                Width,
-                Height,
-                arraySize: 1,
-                mipLevels: 1,
-                sampleCount: 1,
-                sampleQuality: 0,
-                flags: ResourceFlags.AllowRenderTarget | ResourceFlags.AllowUnorderedAccess);
-            var texRes = device.CreateCommittedResource(
-                HeapType.Default,
-                texDesc,
-                ResourceStates.UnorderedAccess);
-            texRes.Name = "Fensalir.PortalVerseId";
-            verseIdTex = new D3D12TrackedResource(texRes, ResourceStates.UnorderedAccess, "Fensalir.PortalVerseId");
-
-            device.CreateRenderTargetView(texRes, null, rtvHeap.GetCPUDescriptorHandleForHeapStart());
-            verseIdSrv = bindless.AllocateSrv(texRes, new ShaderResourceViewDescription
-            {
-                Format = VerseIdFormat,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
-            });
-            verseIdUav = bindless.AllocateUav(texRes, null, new UnorderedAccessViewDescription
-            {
-                Format = VerseIdFormat,
-                ViewDimension = UnorderedAccessViewDimension.Texture2D,
-                Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
-            });
-
-            var snapDesc = ResourceDescription.Texture2D(
-                VerseIdFormat,
-                Width,
-                Height,
-                arraySize: 1,
-                mipLevels: 1,
-                sampleCount: 1,
-                sampleQuality: 0,
-                flags: ResourceFlags.None);
-            var snapRes = device.CreateCommittedResource(
-                HeapType.Default,
-                snapDesc,
-                ResourceStates.CopyDest);
-            snapRes.Name = "Fensalir.PortalVerseIdSnapshot";
-            verseIdSnapshotTex = new D3D12TrackedResource(snapRes, ResourceStates.CopyDest, "Fensalir.PortalVerseIdSnapshot");
-            verseIdSnapshotSrv = bindless.AllocateSrv(snapRes, new ShaderResourceViewDescription
-            {
-                Format = VerseIdFormat,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
-            });
+            AllocateVerseIdTargets();
 
             var portalStride = (ulong)Unsafe.SizeOf<PortalQuadGpu>();
             var envStride = (ulong)Unsafe.SizeOf<VerseEnvironmentGpu>();
@@ -463,11 +423,67 @@ public sealed unsafe class PortalAperturePass : IDisposable
         }
     }
 
-    public uint Width { get; }
-    public uint Height { get; }
-    public D3D12TrackedResource VerseIdTex => verseIdTex!;
-    public BindlessSrv VerseIdSrv => verseIdSrv;
-    public BindlessUav VerseIdUav => verseIdUav;
+    public uint Width { get; private set; }
+    public uint Height { get; private set; }
+    public D3D12TrackedResource VerseIdTex => GetVerseIdTex(activeFrameSlot);
+    public BindlessSrv VerseIdSrv => GetVerseIdSrv(activeFrameSlot);
+    public BindlessUav VerseIdUav => GetVerseIdUav(activeFrameSlot);
+
+    public D3D12TrackedResource GetVerseIdTex(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        return verseIdTex[frameSlotIndex]!;
+    }
+
+    public BindlessSrv GetVerseIdSrv(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        return verseIdSrv[frameSlotIndex];
+    }
+
+    public BindlessUav GetVerseIdUav(int frameSlotIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        return verseIdUav[frameSlotIndex];
+    }
+
+    public void RestoreVerseIdToCommon(ID3D12GraphicsCommandList commandList, int frameSlotIndex)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(commandList);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        verseIdTex[frameSlotIndex]!.Transition(commandList, ResourceStates.Common);
+    }
+
+    /// <summary>
+    /// Recreates the per-frame <c>VerseId</c> and <c>VerseIdSnapshot</c> viewport targets using deferred
+    /// bindless retirement so in-flight frames remain hazard-free across viewport resizes.
+    /// </summary>
+    public void Resize(int width, int height)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(width, 0);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(height, 0);
+
+        var newW = (uint)width;
+        var newH = (uint)height;
+        if (newW == Width && newH == Height)
+        {
+            return;
+        }
+
+        RetireVerseIdTargets();
+
+        Width = newW;
+        Height = newH;
+        AllocateVerseIdTargets();
+        Array.Clear(hop1States);
+        activeFrameSlot = 0;
+    }
 
     public BindlessSrv GetPortalBufferSrv(int frameSlotIndex)
     {
@@ -590,6 +606,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
 
     public void UploadEnvironments(int frameSlotIndex, ReadOnlySpan<VerseEnvironmentGpu> environments)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
@@ -632,34 +649,13 @@ public sealed unsafe class PortalAperturePass : IDisposable
         ReadOnlySpan<PortalQuad> portals,
         ReadOnlySpan<VerseEnvironmentGpu> environments = default)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(currentVerse, MaxVerses);
-
-        hop1States[frameSlotIndex] = default;
-
-        if (!environments.IsEmpty)
-        {
-            UploadEnvironments(frameSlotIndex, environments);
-        }
-
-        // 1. Clear VerseIdTex to (currentVerse, 0) via Compute Shader.
-        verseIdTex!.Transition(commandList, ResourceStates.UnorderedAccess);
-        bindless.Bind(commandList);
-        commandList.SetComputeRootSignature(bindless.RootSignature);
-        commandList.SetPipelineState(clearPso!);
-
-        var clearRc = new PortalApertureRootConstants
-        {
-            VerseIdUav = verseIdUav.Index,
-            CurrentVerse = currentVerse,
-            Width = Width,
-            Height = Height,
-        };
-        commandList.SetComputeRoot32BitConstants(0, 26, &clearRc, 0);
-        commandList.Dispatch((Width + 7u) / 8u, (Height + 7u) / 8u, 1);
+        ValidateViewportDimensions(pbrPass);
 
         var cameraForward = ExtractCameraForward(viewProj, out var invViewProj);
 
@@ -674,6 +670,8 @@ public sealed unsafe class PortalAperturePass : IDisposable
             {
                 continue;
             }
+
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(targetVerse, MaxVerses);
 
             if (gpuPortals.Count >= MaxPortals)
             {
@@ -705,9 +703,37 @@ public sealed unsafe class PortalAperturePass : IDisposable
             }
         }
 
+        activeFrameSlot = frameSlotIndex;
+        hop1States[frameSlotIndex] = default;
+
+        if (!environments.IsEmpty)
+        {
+            UploadEnvironments(frameSlotIndex, environments);
+        }
+
+        var slotVerseIdTex = verseIdTex[frameSlotIndex]!;
+        var slotVerseIdSrv = verseIdSrv[frameSlotIndex];
+        var slotVerseIdUav = verseIdUav[frameSlotIndex];
+
+        // 1. Clear VerseIdTex to (currentVerse, 0) via Compute Shader.
+        slotVerseIdTex.Transition(commandList, ResourceStates.UnorderedAccess);
+        bindless.Bind(commandList);
+        commandList.SetComputeRootSignature(bindless.RootSignature);
+        commandList.SetPipelineState(clearPso!);
+
+        var clearRc = new PortalApertureRootConstants
+        {
+            VerseIdUav = slotVerseIdUav.Index,
+            CurrentVerse = currentVerse,
+            Width = Width,
+            Height = Height,
+        };
+        commandList.SetComputeRoot32BitConstants(0, 26, &clearRc, 0);
+        commandList.Dispatch((Width + 7u) / 8u, (Height + 7u) / 8u, 1);
+
         if (gpuPortals.Count == 0)
         {
-            verseIdTex.Transition(
+            slotVerseIdTex.Transition(
                 commandList,
                 ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
             hop1States[frameSlotIndex] = new Hop1FrameState
@@ -735,10 +761,10 @@ public sealed unsafe class PortalAperturePass : IDisposable
         }
 
         var portalSrv = portalSrvs[frameSlotIndex];
-        var verseRtv = rtvHeap!.GetCPUDescriptorHandleForHeapStart();
+        var verseRtv = GetVerseIdRtv(frameSlotIndex);
 
         // 2. Rasterize portal aperture quads against CurrentVerse Reverse-Z depth (read-only).
-        verseIdTex.Transition(commandList, ResourceStates.RenderTarget);
+        slotVerseIdTex.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthRead);
 
         commandList.OMSetRenderTargets([verseRtv], pbrPass.DepthReadOnlyDsv);
@@ -779,7 +805,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
         }
 
         // 4. Selective Reverse-Z depth reset to 0.0f ONLY where VerseId != currentVerse.
-        verseIdTex.Transition(
+        slotVerseIdTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthWrite);
@@ -789,7 +815,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
 
         var resetRc = new PortalApertureRootConstants
         {
-            VerseIdSrv = verseIdSrv.Index,
+            VerseIdSrv = slotVerseIdSrv.Index,
             CurrentVerse = currentVerse,
         };
         commandList.SetGraphicsRoot32BitConstants(0, 26, &resetRc, 0);
@@ -823,10 +849,12 @@ public sealed unsafe class PortalAperturePass : IDisposable
         Vector3 cameraPos,
         ReadOnlySpan<PortalQuad> portals)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ValidateViewportDimensions(pbrPass);
 
         var state = hop1States[frameSlotIndex];
         if (!state.Valid)
@@ -834,7 +862,6 @@ public sealed unsafe class PortalAperturePass : IDisposable
             throw new InvalidOperationException(
                 $"RecordNestedMaskAndResetDepth requires a prior RecordMaskAndResetDepth call for frame slot {frameSlotIndex}.");
         }
-        hop1States[frameSlotIndex] = default;
 
         var cameraForward = ExtractCameraForward(viewProj);
         var sourceVerses = state.VisibleVerses;
@@ -898,9 +925,17 @@ public sealed unsafe class PortalAperturePass : IDisposable
             }
         }
 
+        activeFrameSlot = frameSlotIndex;
+        hop1States[frameSlotIndex] = default;
+
+        var slotVerseIdTex = verseIdTex[frameSlotIndex]!;
+        var slotVerseIdSrv = verseIdSrv[frameSlotIndex];
+        var slotSnapTex = verseIdSnapshotTex[frameSlotIndex]!;
+        var slotSnapSrv = verseIdSnapshotSrv[frameSlotIndex];
+
         if (hop2Portals.Count == 0)
         {
-            verseIdTex!.Transition(
+            slotVerseIdTex.Transition(
                 commandList,
                 ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
             pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthWrite);
@@ -925,19 +960,19 @@ public sealed unsafe class PortalAperturePass : IDisposable
         }
 
         // Snapshot post-Hop-1 VerseIdTex for hazard-free reads during NestedAperturePs.
-        verseIdTex!.Transition(commandList, ResourceStates.CopySource);
-        verseIdSnapshotTex!.Transition(commandList, ResourceStates.CopyDest);
-        commandList.CopyResource(verseIdSnapshotTex.Resource, verseIdTex.Resource);
-        verseIdSnapshotTex.Transition(
+        slotVerseIdTex.Transition(commandList, ResourceStates.CopySource);
+        slotSnapTex.Transition(commandList, ResourceStates.CopyDest);
+        commandList.CopyResource(slotSnapTex.Resource, slotVerseIdTex.Resource);
+        slotSnapTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
 
         var portalSrv = portalSrvs[frameSlotIndex];
-        var verseRtv = rtvHeap!.GetCPUDescriptorHandleForHeapStart();
+        var verseRtv = GetVerseIdRtv(frameSlotIndex);
 
         // Rasterize Hop-2 portals per sourceVerse with DepthWriteMask=All and GreaterEqual so closer
         // sourceVerse geometry occludes them and overlapping Hop-2 portals resolve nearest-portal-wins.
-        verseIdTex.Transition(commandList, ResourceStates.RenderTarget);
+        slotVerseIdTex.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.DepthTarget.Transition(commandList, ResourceStates.DepthWrite);
 
         commandList.OMSetRenderTargets([verseRtv], pbrPass.DepthDsv);
@@ -956,7 +991,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
                 ViewProj = viewProj,
                 PortalBufferSrv = portalSrv.Index,
                 PortalOffset = state.PortalCount + groupOffset,
-                VerseIdSrv = verseIdSnapshotSrv.Index,
+                VerseIdSrv = slotSnapSrv.Index,
                 CurrentVerse = sourceVerse,
             };
             commandList.SetGraphicsRoot32BitConstants(0, 24, &drawRc, 0);
@@ -964,7 +999,7 @@ public sealed unsafe class PortalAperturePass : IDisposable
         }
 
         // Selectively reset Reverse-Z depth to 0.0f ONLY for newly written Hop-2 pixels (slot > hop1PortalCount && slot != 255).
-        verseIdTex.Transition(
+        slotVerseIdTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
 
@@ -974,10 +1009,12 @@ public sealed unsafe class PortalAperturePass : IDisposable
         var resetRc = new PortalApertureRootConstants
         {
             PortalCount = state.PortalCount,
-            VerseIdSrv = verseIdSrv.Index,
+            VerseIdSrv = slotVerseIdSrv.Index,
         };
         commandList.SetGraphicsRoot32BitConstants(0, 26, &resetRc, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
+
+        slotSnapTex.Transition(commandList, ResourceStates.Common);
 
         return hop2Verses;
     }
@@ -1003,7 +1040,8 @@ public sealed unsafe class PortalAperturePass : IDisposable
 
     /// <summary>
     /// Renders per-verse sky at Reverse-Z <c>z == 0.0f</c> reading <see cref="VerseIdSrv"/> and
-    /// <see cref="VerseEnvironmentGpu"/>[32]. Restores <see cref="AtmospherePass"/> LUTs to
+    /// <see cref="VerseEnvironmentGpu"/>[32]. Transitions <paramref name="atmospherePass"/> and any
+    /// <paramref name="overrideAtmospheres"/> LUTs into shader-resource state and restores them to
     /// <see cref="ResourceStates.Common"/> after drawing.
     /// </summary>
     public void RecordVerseSky(
@@ -1015,20 +1053,25 @@ public sealed unsafe class PortalAperturePass : IDisposable
         Vector3 directionToSun,
         float sunIntensity = 18.0f,
         float skyExposure = 1.45f,
-        Vector3? sunColor = null)
+        Vector3? sunColor = null,
+        IReadOnlyList<AtmospherePass?>? overrideAtmospheres = null)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentNullException.ThrowIfNull(atmospherePass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ValidateViewportDimensions(pbrPass);
+
+        activeFrameSlot = frameSlotIndex;
 
         var atmoParams = atmospherePass.GetParams(frameSlotIndex);
         var skyViewTex = atmospherePass.GetSkyViewTex(frameSlotIndex);
         var transmittanceTex = atmospherePass.GetTransmittanceTex(frameSlotIndex);
         var skyParams = new SkyFrameParamsGpu
         {
-            SunDir = Vector3.Normalize(directionToSun),
+            SunDir = AtmospherePass.SafeNormalizeDirection(directionToSun),
             SunIntensity = sunIntensity,
             SunColor = sunColor ?? new Vector3(1.0f, 0.98f, 0.94f),
             SkyExposure = skyExposure,
@@ -1053,15 +1096,39 @@ public sealed unsafe class PortalAperturePass : IDisposable
             sBuf.Unmap(0, null);
         }
 
-        skyViewTex.Transition(
-            commandList,
-            ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
-        transmittanceTex.Transition(
-            commandList,
-            ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
-        verseIdTex!.Transition(
-            commandList,
-            ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
+        // Validate overrideAtmospheres slot bounds BEFORE issuing any resource state transitions.
+        if (overrideAtmospheres is not null)
+        {
+            for (var i = 0; i < overrideAtmospheres.Count; i++)
+            {
+                var ov = overrideAtmospheres[i];
+                if (ov is null)
+                {
+                    continue;
+                }
+                _ = ov.GetSkyViewTex(frameSlotIndex);
+                _ = ov.GetTransmittanceTex(frameSlotIndex);
+            }
+        }
+
+        const ResourceStates lutReadState = ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource;
+        skyViewTex.Transition(commandList, lutReadState);
+        transmittanceTex.Transition(commandList, lutReadState);
+        if (overrideAtmospheres is not null)
+        {
+            for (var i = 0; i < overrideAtmospheres.Count; i++)
+            {
+                var ov = overrideAtmospheres[i];
+                if (ov is null)
+                {
+                    continue;
+                }
+                ov.GetSkyViewTex(frameSlotIndex).Transition(commandList, lutReadState);
+                ov.GetTransmittanceTex(frameSlotIndex).Transition(commandList, lutReadState);
+            }
+        }
+
+        verseIdTex[frameSlotIndex]!.Transition(commandList, lutReadState);
 
         pbrPass.HdrColor.Transition(commandList, ResourceStates.RenderTarget);
         pbrPass.VelocityTarget.Transition(commandList, ResourceStates.RenderTarget);
@@ -1084,14 +1151,136 @@ public sealed unsafe class PortalAperturePass : IDisposable
         {
             InvViewProj = invViewProj,
             BaseParamsSrv = skyParamsSrvs[frameSlotIndex].Index,
-            VerseIdSrv = verseIdSrv.Index,
+            VerseIdSrv = verseIdSrv[frameSlotIndex].Index,
             VerseEnvSrv = verseEnvSrvs[frameSlotIndex].Index,
         };
         commandList.SetGraphicsRoot32BitConstants(0, 19, &rc, 0);
         commandList.DrawInstanced(3, 1, 0, 0);
 
+        if (overrideAtmospheres is not null)
+        {
+            for (var i = 0; i < overrideAtmospheres.Count; i++)
+            {
+                var ov = overrideAtmospheres[i];
+                if (ov is null)
+                {
+                    continue;
+                }
+                ov.GetSkyViewTex(frameSlotIndex).Transition(commandList, ResourceStates.Common);
+                ov.GetTransmittanceTex(frameSlotIndex).Transition(commandList, ResourceStates.Common);
+            }
+        }
         skyViewTex.Transition(commandList, ResourceStates.Common);
         transmittanceTex.Transition(commandList, ResourceStates.Common);
+    }
+
+    private void ValidateViewportDimensions(PbrMeshPass pbrPass)
+    {
+        if (Width != pbrPass.Width || Height != pbrPass.Height)
+        {
+            throw new InvalidOperationException(
+                $"PortalAperturePass dimensions ({Width}x{Height}) do not match PbrMeshPass dimensions ({pbrPass.Width}x{pbrPass.Height}). Call Resize(pbrPass.Width, pbrPass.Height) before recording.");
+        }
+    }
+
+    private CpuDescriptorHandle GetVerseIdRtv(int frameSlotIndex) =>
+        rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)(frameSlotIndex * rtvIncrementSize);
+
+    private void AllocateVerseIdTargets()
+    {
+        var texDesc = ResourceDescription.Texture2D(
+            VerseIdFormat,
+            Width,
+            Height,
+            arraySize: 1,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.AllowRenderTarget | ResourceFlags.AllowUnorderedAccess);
+
+        var snapDesc = ResourceDescription.Texture2D(
+            VerseIdFormat,
+            Width,
+            Height,
+            arraySize: 1,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.None);
+
+        for (var i = 0; i < frameCount; i++)
+        {
+            var texRes = device.CreateCommittedResource(
+                HeapType.Default,
+                texDesc,
+                ResourceStates.Common);
+            var texName = $"Fensalir.PortalVerseId[{i}]";
+            texRes.Name = texName;
+            verseIdTex[i] = new D3D12TrackedResource(texRes, ResourceStates.Common, texName);
+
+            device.CreateRenderTargetView(texRes, null, GetVerseIdRtv(i));
+            verseIdSrv[i] = bindless.AllocateSrv(texRes, new ShaderResourceViewDescription
+            {
+                Format = VerseIdFormat,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+            });
+            verseIdUav[i] = bindless.AllocateUav(texRes, null, new UnorderedAccessViewDescription
+            {
+                Format = VerseIdFormat,
+                ViewDimension = UnorderedAccessViewDimension.Texture2D,
+                Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
+            });
+
+            var snapRes = device.CreateCommittedResource(
+                HeapType.Default,
+                snapDesc,
+                ResourceStates.Common);
+            var snapName = $"Fensalir.PortalVerseIdSnapshot[{i}]";
+            snapRes.Name = snapName;
+            verseIdSnapshotTex[i] = new D3D12TrackedResource(snapRes, ResourceStates.Common, snapName);
+            verseIdSnapshotSrv[i] = bindless.AllocateSrv(snapRes, new ShaderResourceViewDescription
+            {
+                Format = VerseIdFormat,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+            });
+        }
+    }
+
+    private void RetireVerseIdTargets()
+    {
+        for (var i = 0; i < frameCount; i++)
+        {
+            if (verseIdSnapshotSrv[i].IsValid)
+            {
+                bindless.Retire(verseIdSnapshotSrv[i]);
+                verseIdSnapshotSrv[i] = BindlessSrv.Invalid;
+            }
+            if (verseIdSnapshotTex[i] is not null)
+            {
+                bindless.RetireResource(verseIdSnapshotTex[i]);
+                verseIdSnapshotTex[i] = null;
+            }
+
+            if (verseIdUav[i].IsValid)
+            {
+                bindless.Retire(verseIdUav[i]);
+                verseIdUav[i] = BindlessUav.Invalid;
+            }
+            if (verseIdSrv[i].IsValid)
+            {
+                bindless.Retire(verseIdSrv[i]);
+                verseIdSrv[i] = BindlessSrv.Invalid;
+            }
+            if (verseIdTex[i] is not null)
+            {
+                bindless.RetireResource(verseIdTex[i]);
+                verseIdTex[i] = null;
+            }
+        }
     }
 
     public void Dispose()
@@ -1106,58 +1295,53 @@ public sealed unsafe class PortalAperturePass : IDisposable
         {
             if (skyParamsSrvs[i].IsValid)
             {
-                bindless.Free(skyParamsSrvs[i]);
+                bindless.Retire(skyParamsSrvs[i]);
                 skyParamsSrvs[i] = BindlessSrv.Invalid;
             }
-            skyParamsBuffers[i]?.Dispose();
-            skyParamsBuffers[i] = null;
+            if (skyParamsBuffers[i] is not null)
+            {
+                bindless.RetireResource(skyParamsBuffers[i]);
+                skyParamsBuffers[i] = null;
+            }
 
             if (verseEnvSrvs[i].IsValid)
             {
-                bindless.Free(verseEnvSrvs[i]);
+                bindless.Retire(verseEnvSrvs[i]);
                 verseEnvSrvs[i] = BindlessSrv.Invalid;
             }
-            verseEnvBuffers[i]?.Dispose();
-            verseEnvBuffers[i] = null;
+            if (verseEnvBuffers[i] is not null)
+            {
+                bindless.RetireResource(verseEnvBuffers[i]);
+                verseEnvBuffers[i] = null;
+            }
 
             if (portalSrvs[i].IsValid)
             {
-                bindless.Free(portalSrvs[i]);
+                bindless.Retire(portalSrvs[i]);
                 portalSrvs[i] = BindlessSrv.Invalid;
             }
-            portalBuffers[i]?.Dispose();
-            portalBuffers[i] = null;
+            if (portalBuffers[i] is not null)
+            {
+                bindless.RetireResource(portalBuffers[i]);
+                portalBuffers[i] = null;
+            }
         }
 
-        if (verseIdSnapshotSrv.IsValid)
-        {
-            bindless.Free(verseIdSnapshotSrv);
-            verseIdSnapshotSrv = BindlessSrv.Invalid;
-        }
-        verseIdSnapshotTex?.Dispose();
-        verseIdSnapshotTex = null;
+        RetireVerseIdTargets();
 
-        if (verseIdUav.IsValid)
+        if (rtvHeap is not null)
         {
-            bindless.Free(verseIdUav);
-            verseIdUav = BindlessUav.Invalid;
+            bindless.RetireResource(rtvHeap);
+            rtvHeap = null;
         }
-        if (verseIdSrv.IsValid)
-        {
-            bindless.Free(verseIdSrv);
-            verseIdSrv = BindlessSrv.Invalid;
-        }
-        verseIdTex?.Dispose();
-        verseIdTex = null;
-        rtvHeap?.Dispose();
 
-        verseSkyPso?.Dispose();
-        depthResetNestedPso?.Dispose();
-        depthResetPso?.Dispose();
-        nearCapPso?.Dispose();
-        portalNestedAperturePso?.Dispose();
-        portalAperturePso?.Dispose();
-        clearPso?.Dispose();
+        if (verseSkyPso is not null) { bindless.RetireResource(verseSkyPso); verseSkyPso = null; }
+        if (depthResetNestedPso is not null) { bindless.RetireResource(depthResetNestedPso); depthResetNestedPso = null; }
+        if (depthResetPso is not null) { bindless.RetireResource(depthResetPso); depthResetPso = null; }
+        if (nearCapPso is not null) { bindless.RetireResource(nearCapPso); nearCapPso = null; }
+        if (portalNestedAperturePso is not null) { bindless.RetireResource(portalNestedAperturePso); portalNestedAperturePso = null; }
+        if (portalAperturePso is not null) { bindless.RetireResource(portalAperturePso); portalAperturePso = null; }
+        if (clearPso is not null) { bindless.RetireResource(clearPso); clearPso = null; }
     }
 
     private struct Hop1FrameState

@@ -134,7 +134,7 @@ PsOut main(PsIn input)
     }
 
     PsOut o;
-    o.Color = float4(max(sky * (bp.SkyExposure * env.SkyExposureScale), 0.0f), 1.0f);
+    o.Color = float4(SanitizeFp16Rgb(sky * (bp.SkyExposure * env.SkyExposureScale)), 1.0f);
     o.Velocity = float2(0.0f, 0.0f);
     o.NormalRoughness = float4(0.0f, 0.0f, 0.0f, 0.0f);
     o.AlbedoMetallic = float4(0.0f, 0.0f, 0.0f, 0.0f);

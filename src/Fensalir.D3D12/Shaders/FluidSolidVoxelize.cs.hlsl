@@ -24,7 +24,7 @@ float4 SafeNormalizeQuat(float4 q)
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
     float lenSq = dot(q, q);
-    if (lenSq <= 1e-8f)
+    if (!isfinite(lenSq) || lenSq <= 1e-8f)
     {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }

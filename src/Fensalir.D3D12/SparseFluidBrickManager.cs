@@ -107,6 +107,7 @@ public sealed class SparseFluidBrickManager
     private uint stepStamp;
 
     private readonly FluidInt3[] winMin = new FluidInt3[SparseFluidConstants.LodCount];
+    private Vector3 lastValidCameraPos;
     private uint frameCounter;
 
     // Dense GPU upload buffers (pre-allocated)
@@ -253,6 +254,7 @@ public sealed class SparseFluidBrickManager
         HasActiveFluid = false;
         FluidAabbMin = Vector3.Zero;
         FluidAabbMax = Vector3.Zero;
+        lastValidCameraPos = Vector3.Zero;
         ResetEpoch++;
 
         for (var l = 0; l < SparseFluidConstants.LodCount; l++)
@@ -276,14 +278,45 @@ public sealed class SparseFluidBrickManager
         minLod = Math.Clamp(minLod, 0, SparseFluidConstants.LodCount - 1);
         maxLod = Math.Clamp(maxLod, minLod, SparseFluidConstants.LodCount - 1);
 
+        if (!IsFiniteVec3(worldPos) || !IsFiniteVec3(camPos))
+        {
+            return maxLod;
+        }
+
         var distToCamera = Vector3.Distance(worldPos, camPos);
+        if (!float.IsFinite(distToCamera))
+        {
+            return maxLod;
+        }
+
         var safeRadius = MathF.Max(0.05f, float.IsFinite(featureRadius) ? featureRadius : 1f);
         var safePixelAngle = MathF.Max(1e-6f, float.IsFinite(pixelAngle) ? pixelAngle : 0.001f);
         var desiredDx = MathF.Max(safeRadius / 10.0f, distToCamera * safePixelAngle * 2.2f);
+        if (!float.IsFinite(desiredDx))
+        {
+            return maxLod;
+        }
+
         var ratio = desiredDx / SparseFluidConstants.VoxelSizes[0];
-        var lod = ratio <= 1.0f ? 0 : (int)MathF.Ceiling(MathF.Log2(ratio));
-        return Math.Clamp(lod, minLod, maxLod);
+        if (!float.IsFinite(ratio))
+        {
+            return maxLod;
+        }
+        if (ratio <= 1.0f)
+        {
+            return minLod;
+        }
+
+        var log2Ratio = MathF.Ceiling(MathF.Log2(ratio));
+        if (!float.IsFinite(log2Ratio) || log2Ratio >= maxLod)
+        {
+            return maxLod;
+        }
+        return Math.Clamp((int)log2Ratio, minLod, maxLod);
     }
+
+    private static bool IsFiniteVec3(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
     /// <summary>
     /// Advances sparse brick residency by one frame with zero managed heap allocations:
@@ -334,6 +367,11 @@ public sealed class SparseFluidBrickManager
         frameCounter++;
 
         // 1. Update toroidal winMin[0..2] snapped to brickSize[L]; LOD 3 remains static (0,0,0)
+        var safeCameraPos = IsFiniteVec3(cameraPos) ? cameraPos : lastValidCameraPos;
+        if (IsFiniteVec3(cameraPos))
+        {
+            lastValidCameraPos = cameraPos;
+        }
         UpdateToroidalWindowsAndRetire(cameraPos);
 
         // Advance per-brick elapsed sim-time age (EmptySimSec ONLY accumulates on fresh empty GPU readbacks)
@@ -441,7 +479,8 @@ public sealed class SparseFluidBrickManager
 
         // 3. Allocate bricks overlapping active injectors' AABBs (+ velocity lookahead)
         var lookaheadSec = Math.Clamp(simDt * 2.0f, 0.02f, 0.15f);
-        for (var i = 0; i < injectors.Length; i++)
+        var injectorCount = Math.Min(injectors.Length, SparseFluidPass.MaxInjectors);
+        for (var i = 0; i < injectorCount; i++)
         {
             ref readonly var inj = ref injectors[i];
             if (!float.IsFinite(inj.Radius) || inj.Radius <= 0f)
@@ -471,7 +510,7 @@ public sealed class SparseFluidBrickManager
             var safeRadius = MathF.Min(inj.Radius, 256.0f);
             var safeConeParam = float.IsFinite(inj.ConeParam) ? Math.Clamp(inj.ConeParam, 1.0f, 256.0f) : 1.0f;
 
-            var lod = SelectLod(center, safeRadius, cameraPos, pixelAngle, inj.MinLod, inj.MaxLod);
+            var lod = SelectLod(center, safeRadius, safeCameraPos, pixelAngle, inj.MinLod, inj.MaxLod);
             var brickSize = SparseFluidConstants.BrickSizes[lod];
             var dx = SparseFluidConstants.VoxelSizes[lod];
             var padRadius = inj.Mode == SparseFluidInjectorMode.ShockShell
@@ -540,7 +579,10 @@ public sealed class SparseFluidBrickManager
             var safeDust = float.IsFinite(inj.Dust) ? MathF.Max(0f, inj.Dust) : 0f;
             var safeTemp = float.IsFinite(inj.Temp) ? MathF.Max(0f, inj.Temp) : 0f;
             var hasDust = safeDust > 1e-4f;
-            var tint = inj.Tint;
+            var tint = new Vector3(
+                float.IsFinite(inj.Tint.X) ? Math.Clamp(inj.Tint.X, 0f, 1f) : 0f,
+                float.IsFinite(inj.Tint.Y) ? Math.Clamp(inj.Tint.Y, 0f, 1f) : 0f,
+                float.IsFinite(inj.Tint.Z) ? Math.Clamp(inj.Tint.Z, 0f, 1f) : 0f);
             var prio = inj.Priority;
             var isHotExplosion = prio >= 200 && safeTemp > 1.0f;
 
@@ -554,7 +596,7 @@ public sealed class SparseFluidBrickManager
                         EnsureBrickAllocated(
                             (byte)lod, bx, by, bz,
                             prio, tint, hasDust, safeDust,
-                            cameraPos, isInjector: true,
+                            safeCameraPos, isInjector: true,
                             initialTemp: isHotExplosion ? safeTemp : 0f);
                     }
                 }
@@ -583,8 +625,8 @@ public sealed class SparseFluidBrickManager
                             }
                             EnsureBrickAllocated(
                                 (byte)lod, bx, by, bz,
-                                haloPrio, tint, hasDust, inj.Dust * 0.5f,
-                                cameraPos, isInjector: true,
+                                haloPrio, tint, hasDust, safeDust * 0.5f,
+                                safeCameraPos, isInjector: true,
                                 initialTemp: 0f);
                         }
                     }
@@ -599,7 +641,7 @@ public sealed class SparseFluidBrickManager
             EnsureBrickAllocated(
                 req.Lod, req.Bx, req.By, req.Bz,
                 req.Priority, req.DustTint, req.HasDustTint, 0f,
-                cameraPos, isInjector: false);
+                safeCameraPos, isInjector: false);
         }
 
         // 5. Rebuild dense active list, resolve bidirectional NeighborSlot[0..5],
@@ -671,19 +713,40 @@ public sealed class SparseFluidBrickManager
 
     private void UpdateToroidalWindowsAndRetire(Vector3 cameraPos)
     {
+        if (!IsFiniteVec3(cameraPos))
+        {
+            return;
+        }
+
+        static int ClampFloorWindow(float coord, float origin, float brickSize, int dimSize, int worldBrickDim)
+        {
+            var maxMin = worldBrickDim - dimSize;
+            var scaled = MathF.Floor((coord - origin) / brickSize);
+            if (!float.IsFinite(scaled))
+            {
+                return coord < origin ? 0 : maxMin;
+            }
+            var half = dimSize >> 1;
+            if (scaled <= half)
+            {
+                return 0;
+            }
+            if (scaled - half >= maxMin)
+            {
+                return maxMin;
+            }
+            return Math.Clamp((int)scaled - half, 0, maxMin);
+        }
+
         for (var lod = 0; lod < 3; lod++)
         {
             var brickSize = SparseFluidConstants.BrickSizes[lod];
             var dim = SparseFluidConstants.IndirDims[lod];
             var worldBricks = SparseFluidConstants.WorldBrickDims[lod];
 
-            var camBx = (int)MathF.Floor((cameraPos.X - SparseFluidConstants.WorldOrigin.X) / brickSize);
-            var camBy = (int)MathF.Floor((cameraPos.Y - SparseFluidConstants.WorldOrigin.Y) / brickSize);
-            var camBz = (int)MathF.Floor((cameraPos.Z - SparseFluidConstants.WorldOrigin.Z) / brickSize);
-
-            var minX = Math.Clamp(camBx - (dim.X >> 1), 0, worldBricks.X - dim.X);
-            var minY = Math.Clamp(camBy - (dim.Y >> 1), 0, worldBricks.Y - dim.Y);
-            var minZ = Math.Clamp(camBz - (dim.Z >> 1), 0, worldBricks.Z - dim.Z);
+            var minX = ClampFloorWindow(cameraPos.X, SparseFluidConstants.WorldOrigin.X, brickSize, dim.X, worldBricks.X);
+            var minY = ClampFloorWindow(cameraPos.Y, SparseFluidConstants.WorldOrigin.Y, brickSize, dim.Y, worldBricks.Y);
+            var minZ = ClampFloorWindow(cameraPos.Z, SparseFluidConstants.WorldOrigin.Z, brickSize, dim.Z, worldBricks.Z);
             winMin[lod] = new FluidInt3(minX, minY, minZ);
         }
         winMin[3] = FluidInt3.Zero;

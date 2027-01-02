@@ -35,12 +35,30 @@ void UnpackBrickEntry(uint packed, out uint cascadeIdx, out uint3 brickCoord)
 float ClosestPointOnSegmentT(float3 p, float3 a, float3 b)
 {
     float3 ab = b - a;
-    float lenSq = dot(ab, ab);
-    if (lenSq <= 1e-6f)
+    float3 ap = p - a;
+    float maxComp = max(max(abs(ab.x), abs(ab.y)), abs(ab.z));
+    if (!isfinite(maxComp) || maxComp <= 1e-6f)
     {
         return 0.0f;
     }
-    return saturate(dot(p - a, ab) / lenSq);
+    if (maxComp > 1e18f)
+    {
+        ab *= 1e-18f;
+        ap *= 1e-18f;
+        maxComp *= 1e-18f;
+        if (maxComp > 1e18f)
+        {
+            ab *= 1e-18f;
+            ap *= 1e-18f;
+        }
+    }
+    float lenSq = dot(ab, ab);
+    if (!isfinite(lenSq) || lenSq <= 1e-12f)
+    {
+        return 0.0f;
+    }
+    float t = dot(ap, ab) / lenSq;
+    return isfinite(t) ? saturate(t) : 0.0f;
 }
 
 float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)
@@ -51,6 +69,15 @@ float DistanceToAabb(float3 p, float3 boxMin, float3 boxMax)
 
 bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax, float voxelSize)
 {
+    if (!all(isfinite(e.PosA)) || !all(isfinite(e.PosB)) ||
+        !isfinite(e.RadiusA) || !isfinite(e.RadiusB) ||
+        !isfinite(e.Density) || e.Density <= 1e-5f)
+    {
+        return false;
+    }
+
+    float safeRadiusA = clamp(e.RadiusA, 0.0f, 1e5f);
+    float safeRadiusB = clamp(e.RadiusB, 0.0f, 1e5f);
     float radiusMul = (e.TypeAndFlags == 6u) ? 1.65f : 1.5f;
     float radiusPad = (e.TypeAndFlags == 6u) ? 0.34f : 0.20f;
     float minR = (e.TypeAndFlags == 6u)
@@ -59,7 +86,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax, floa
     float3 center = (boxMin + boxMax) * 0.5f;
     float tCenter = ClosestPointOnSegmentT(center, e.PosA, e.PosB);
     float3 p0 = lerp(e.PosA, e.PosB, tCenter);
-    float r0 = max(lerp(e.RadiusA, e.RadiusB, tCenter), minR);
+    float r0 = max(lerp(safeRadiusA, safeRadiusB, tCenter), minR);
     if (DistanceToAabb(p0, boxMin, boxMax) <= r0 * radiusMul + radiusPad)
     {
         return true;
@@ -69,7 +96,7 @@ bool CapsuleOverlapsAabb(VolumetricEmitter e, float3 boxMin, float3 boxMax, floa
     float3 boxPt = clamp(p0, boxMin, boxMax);
     float tBox = ClosestPointOnSegmentT(boxPt, e.PosA, e.PosB);
     float3 p1 = lerp(e.PosA, e.PosB, tBox);
-    float r1 = max(lerp(e.RadiusA, e.RadiusB, tBox), minR);
+    float r1 = max(lerp(safeRadiusA, safeRadiusB, tBox), minR);
     return DistanceToAabb(p1, boxMin, boxMax) <= r1 * radiusMul + radiusPad;
 }
 
@@ -107,15 +134,28 @@ void EvaluateSmoothEmitterAt(
     for (uint i = 0u; i < emitterCount; i++)
     {
         VolumetricEmitter e = emitters[i];
+        if (!isfinite(e.Density) || e.Density <= 1e-5f ||
+            !all(isfinite(e.PosA)) || !all(isfinite(e.PosB)) ||
+            !isfinite(e.RadiusA) || !isfinite(e.RadiusB))
+        {
+            continue;
+        }
+
+        float safeRadiusA = clamp(e.RadiusA, 0.0f, 1e5f);
+        float safeRadiusB = clamp(e.RadiusB, 0.0f, 1e5f);
+        float safeTempK = isfinite(e.TempK) ? clamp(e.TempK, 0.0f, 65504.0f) : 0.0f;
+        float safeBoost = isfinite(e.EmissiveBoost) ? clamp(e.EmissiveBoost, 0.0f, 65504.0f) : 0.0f;
+        float3 safeTint = select(isfinite(e.Tint), saturate(e.Tint), float3(0.0f, 0.0f, 0.0f));
+
         float t = ClosestPointOnSegmentT(worldPos, e.PosA, e.PosB);
         float3 segPt = lerp(e.PosA, e.PosB, t);
-        float radius = max(lerp(e.RadiusA, e.RadiusB, t), 0.05f);
+        float radius = max(lerp(safeRadiusA, safeRadiusB, t), 0.05f);
         // Nyquist voxel-support floor for wood flames so distant L1/L2 capsules never vanish between voxels.
         float effRadius = (e.TypeAndFlags == 6u) ? max(radius, minSupportR) : radius;
         float dist = length(worldPos - segPt);
         float distNorm = dist / effRadius;
 
-        float coreDensity = max(e.Density, 0.0f);
+        float coreDensity = clamp(e.Density, 0.0f, 65504.0f);
         if (e.TypeAndFlags == 2u) // RetroPlume taper along capsule
         {
             coreDensity *= (1.0f - 0.25f * t);
@@ -133,10 +173,10 @@ void EvaluateSmoothEmitterAt(
         {
             nearestDistNorm = distNorm;
             nearestDensity = coreDensity;
-            nearestTempK = e.TempK;
+            nearestTempK = safeTempK;
             nearestRadius = effRadius;
-            nearestAlbedo = saturate(e.Tint);
-            nearestBoost = e.EmissiveBoost;
+            nearestAlbedo = safeTint;
+            nearestBoost = safeBoost;
             nearestSegT = heightT;
             nearestType = e.TypeAndFlags;
         }
@@ -150,47 +190,55 @@ void EvaluateSmoothEmitterAt(
 
         float prox = saturate(1.5f - distNorm);
         float w = coreDensity * prox * prox;
-        if (w <= 1e-5f)
+        if (!isfinite(w) || w <= 1e-5f)
         {
             continue;
         }
 
         wSum += w;
         weightedDensity += coreDensity * w;
-        weightedTemp += e.TempK * w;
+        weightedTemp += safeTempK * w;
         weightedRadius += effRadius * w;
-        weightedBoost += e.EmissiveBoost * w;
+        weightedBoost += safeBoost * w;
         weightedFlame += (e.TypeAndFlags == 6u ? w : 0.0f);
         weightedSegT += heightT * w;
-        weightedColor += e.Tint * w;
+        weightedColor += safeTint * w;
     }
 
-    if (wSum > 1e-5f)
+    if (wSum > 1e-5f && isfinite(wSum))
     {
         float invW = 1.0f / wSum;
-        float normBoost = saturate((weightedBoost * invW) / 12.0f);
-        bool isFlame = (weightedFlame * invW) >= 0.5f;
-        dOut = float4(
-            weightedDensity * invW,
-            weightedTemp * invW,
-            weightedRadius * invW,
-            min(1.5f, minDistNorm));
+        float outDensity = weightedDensity * invW;
+        float outTemp = weightedTemp * invW;
+        float outRadius = weightedRadius * invW;
+        float outBoost = weightedBoost * invW;
+        float outFlame = weightedFlame * invW;
+        float outSegT = weightedSegT * invW;
+        float3 outColor = weightedColor * invW;
+
+        outDensity = isfinite(outDensity) ? clamp(outDensity, 0.0f, 65504.0f) : 0.0f;
+        outTemp = isfinite(outTemp) ? clamp(outTemp, 0.0f, 65504.0f) : 0.0f;
+        outRadius = isfinite(outRadius) ? clamp(outRadius, 0.0f, 65504.0f) : 1.0f;
+        float normBoost = isfinite(outBoost) ? saturate(outBoost / 12.0f) : 0.0f;
+        bool isFlame = isfinite(outFlame) && (outFlame >= 0.5f);
+        float safeDist = isfinite(minDistNorm) ? clamp(minDistNorm, 0.0f, 1.5f) : 1.5f;
+        dOut = float4(outDensity, outTemp, outRadius, safeDist);
         cOut = isFlame
-            ? float4(saturate(weightedSegT * invW), normBoost, 0.0f, 1.0f)
-            : float4(saturate(weightedColor * invW), normBoost * 0.45f);
+            ? float4(isfinite(outSegT) ? saturate(outSegT) : 0.0f, normBoost, 0.0f, 1.0f)
+            : float4(select(isfinite(outColor), saturate(outColor), float3(0.0f, 0.0f, 0.0f)), normBoost * 0.45f);
     }
     else
     {
-        float normBoost = saturate(nearestBoost / 12.0f);
+        float outDensity = isfinite(nearestDensity) ? clamp(nearestDensity, 0.0f, 65504.0f) : 0.0f;
+        float outTemp = isfinite(nearestTempK) ? clamp(nearestTempK, 0.0f, 65504.0f) : 0.0f;
+        float outRadius = isfinite(nearestRadius) ? clamp(nearestRadius, 0.0f, 65504.0f) : 1.0f;
+        float safeDist = isfinite(nearestDistNorm) ? clamp(nearestDistNorm, 0.0f, 2.0f) : 2.0f;
+        float normBoost = isfinite(nearestBoost) ? saturate(nearestBoost / 12.0f) : 0.0f;
         bool isFlame = nearestType == 6u;
-        dOut = float4(
-            nearestDensity,
-            nearestTempK,
-            nearestRadius,
-            min(2.0f, nearestDistNorm));
+        dOut = float4(outDensity, outTemp, outRadius, safeDist);
         cOut = isFlame
-            ? float4(saturate(nearestSegT), normBoost, 0.0f, 1.0f)
-            : float4(nearestAlbedo, normBoost * 0.45f);
+            ? float4(isfinite(nearestSegT) ? saturate(nearestSegT) : 0.0f, normBoost, 0.0f, 1.0f)
+            : float4(select(isfinite(nearestAlbedo), saturate(nearestAlbedo), float3(0.0f, 0.0f, 0.0f)), normBoost * 0.45f);
     }
 }
 
@@ -253,7 +301,12 @@ void AllocateBricks(uint3 dtid : SV_DispatchThreadID)
     bool hasOverlap = false;
     for (uint i = 0u; i < gRoot.EmitterCount; i++)
     {
-        if (CapsuleOverlapsAabb(emitters[i], boxMin, boxMax, apronWorld))
+        VolumetricEmitter e = emitters[i];
+        if (!isfinite(e.Density) || e.Density <= 1e-5f)
+        {
+            continue;
+        }
+        if (CapsuleOverlapsAabb(e, boxMin, boxMax, apronWorld))
         {
             hasOverlap = true;
             break;

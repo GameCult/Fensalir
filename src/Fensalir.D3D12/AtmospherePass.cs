@@ -152,7 +152,7 @@ public sealed unsafe class AtmospherePass : IDisposable
         }
 
         preset = initialPreset is { } p
-            ? p with { SunDir = SafeNormalizeDirection(p.SunDir) }
+            ? SanitizePreset(p)
             : AtmospherePreset.ClearSion(new Vector3(0.35f, 0.82f, -0.45f));
 
         try
@@ -315,6 +315,39 @@ public sealed unsafe class AtmospherePass : IDisposable
         return Vector3.Normalize(dir);
     }
 
+    internal static AtmospherePreset SanitizePreset(AtmospherePreset p)
+    {
+        var safePlanetR = float.IsFinite(p.PlanetRadiusM) ? MathF.Max(1000f, p.PlanetRadiusM) : 6_360_000f;
+        var safeAtmoR = float.IsFinite(p.AtmosphereRadiusM)
+            ? MathF.Max(p.AtmosphereRadiusM, safePlanetR + 100f)
+            : safePlanetR + 100_000f;
+
+        return new AtmospherePreset(
+            SunDir: SafeNormalizeDirection(p.SunDir),
+            SunIlluminance: SanitizeNonNegativeVec3(p.SunIlluminance),
+            PlanetRadiusM: safePlanetR,
+            AtmosphereRadiusM: safeAtmoR,
+            ObserverAltM: SanitizeNonNegative(p.ObserverAltM),
+            RayleighScattering: SanitizeNonNegativeVec3(p.RayleighScattering),
+            RayleighScaleHeightM: SanitizeNonNegative(p.RayleighScaleHeightM),
+            MieScattering: SanitizeNonNegativeVec3(p.MieScattering),
+            MieScaleHeightM: SanitizeNonNegative(p.MieScaleHeightM),
+            MieAbsorption: SanitizeNonNegativeVec3(p.MieAbsorption),
+            MieG: float.IsFinite(p.MieG) ? Math.Clamp(p.MieG, -0.999f, 0.999f) : 0f,
+            OzoneAbsorption: SanitizeNonNegativeVec3(p.OzoneAbsorption),
+            GroundAlbedo: new Vector3(
+                float.IsFinite(p.GroundAlbedo.X) ? Math.Clamp(p.GroundAlbedo.X, 0f, 1f) : 0f,
+                float.IsFinite(p.GroundAlbedo.Y) ? Math.Clamp(p.GroundAlbedo.Y, 0f, 1f) : 0f,
+                float.IsFinite(p.GroundAlbedo.Z) ? Math.Clamp(p.GroundAlbedo.Z, 0f, 1f) : 0f));
+    }
+
+    private static float SanitizeNonNegative(float v) => float.IsFinite(v) ? MathF.Max(0f, v) : 0f;
+
+    private static Vector3 SanitizeNonNegativeVec3(Vector3 v) => new(
+        SanitizeNonNegative(v.X),
+        SanitizeNonNegative(v.Y),
+        SanitizeNonNegative(v.Z));
+
     public AtmosphereParamsGpu Params => GetParams(0);
 
     public AtmosphereParamsGpu GetParams(int frameSlotIndex = 0)
@@ -345,13 +378,13 @@ public sealed unsafe class AtmospherePass : IDisposable
 
     public void SetPreset(AtmospherePreset newPreset)
     {
-        var normalized = newPreset with { SunDir = SafeNormalizeDirection(newPreset.SunDir) };
-        if (normalized == preset)
+        var sanitized = SanitizePreset(newPreset);
+        if (sanitized == preset)
         {
             return;
         }
 
-        preset = normalized;
+        preset = sanitized;
         MarkDirty();
     }
 
@@ -505,66 +538,78 @@ public sealed unsafe class AtmospherePass : IDisposable
         {
             if (paramsSrvs[i].IsValid)
             {
-                bindless.Free(paramsSrvs[i]);
+                bindless.Retire(paramsSrvs[i]);
                 paramsSrvs[i] = BindlessSrv.Invalid;
             }
-            paramsBuffers[i]?.Dispose();
-            paramsBuffers[i] = null;
+            if (paramsBuffers[i] is not null)
+            {
+                bindless.RetireResource(paramsBuffers[i]);
+                paramsBuffers[i] = null;
+            }
 
             if (skyViewUav[i].IsValid)
             {
-                bindless.Free(skyViewUav[i]);
+                bindless.Retire(skyViewUav[i]);
                 skyViewUav[i] = BindlessUav.Invalid;
             }
             if (skyViewSrv[i].IsValid)
             {
-                bindless.Free(skyViewSrv[i]);
+                bindless.Retire(skyViewSrv[i]);
                 skyViewSrv[i] = BindlessSrv.Invalid;
             }
-            skyViewTex[i]?.Dispose();
-            skyViewTex[i] = null;
+            if (skyViewTex[i] is not null)
+            {
+                bindless.RetireResource(skyViewTex[i]);
+                skyViewTex[i] = null;
+            }
 
             if (multiScatteringUav[i].IsValid)
             {
-                bindless.Free(multiScatteringUav[i]);
+                bindless.Retire(multiScatteringUav[i]);
                 multiScatteringUav[i] = BindlessUav.Invalid;
             }
             if (multiScatteringSrv[i].IsValid)
             {
-                bindless.Free(multiScatteringSrv[i]);
+                bindless.Retire(multiScatteringSrv[i]);
                 multiScatteringSrv[i] = BindlessSrv.Invalid;
             }
-            multiScatteringTex[i]?.Dispose();
-            multiScatteringTex[i] = null;
+            if (multiScatteringTex[i] is not null)
+            {
+                bindless.RetireResource(multiScatteringTex[i]);
+                multiScatteringTex[i] = null;
+            }
 
             if (transmittanceUav[i].IsValid)
             {
-                bindless.Free(transmittanceUav[i]);
+                bindless.Retire(transmittanceUav[i]);
                 transmittanceUav[i] = BindlessUav.Invalid;
             }
             if (transmittanceSrv[i].IsValid)
             {
-                bindless.Free(transmittanceSrv[i]);
+                bindless.Retire(transmittanceSrv[i]);
                 transmittanceSrv[i] = BindlessSrv.Invalid;
             }
-            transmittanceTex[i]?.Dispose();
-            transmittanceTex[i] = null;
+            if (transmittanceTex[i] is not null)
+            {
+                bindless.RetireResource(transmittanceTex[i]);
+                transmittanceTex[i] = null;
+            }
         }
 
         if (skyViewSampler.IsValid)
         {
-            bindless.Free(skyViewSampler);
+            bindless.Retire(skyViewSampler);
             skyViewSampler = BindlessSampler.Invalid;
         }
         if (clampSampler.IsValid)
         {
-            bindless.Free(clampSampler);
+            bindless.Retire(clampSampler);
             clampSampler = BindlessSampler.Invalid;
         }
 
-        skyViewPso?.Dispose();
-        multiScatteringPso?.Dispose();
-        transmittancePso?.Dispose();
+        bindless.RetireResource(skyViewPso);
+        bindless.RetireResource(multiScatteringPso);
+        bindless.RetireResource(transmittancePso);
     }
 
     [StructLayout(LayoutKind.Sequential)]

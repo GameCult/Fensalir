@@ -170,23 +170,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 6. Coarse-LOD ambient wind entrainment
-    float entrainRate = p.AmbientWindAndDrag.w * (0.40f + 0.35f * float(lod));
+    float entrainRate = isfinite(p.AmbientWindAndDrag.w)
+        ? max(0.0f, p.AmbientWindAndDrag.w) * (0.40f + 0.35f * float(lod))
+        : 0.0f;
     vel = lerp(vel, ambientWind, 1.0f - exp(-entrainRate * dt));
 
     if (any(isnan(sc)) || any(isinf(sc)))
     {
         sc = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
-    if (any(isnan(vel)) || any(isinf(vel)))
-    {
-        vel = float3(0.0f, 0.0f, 0.0f);
-    }
-
-    float vLen = length(vel);
-    if (vLen > 120.0f)
-    {
-        vel *= 120.0f / vLen;
-    }
+    vel = FluidSanitizeVelocity(vel);
 
     scalarOut[texel] = clamp(sc, float4(0.0f, 0.0f, 0.0f, 0.0f), float4(16.0f, 16.0f, 6.0f, 8.0f));
     velOut[texel] = float4(vel, 0.0f);

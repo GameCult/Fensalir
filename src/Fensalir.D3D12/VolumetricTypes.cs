@@ -558,10 +558,18 @@ public readonly record struct VolumetricBrickmapConfig(
         if (SnapToCamera && cameraPos.HasValue)
         {
             var c = cameraPos.Value;
+            if (!float.IsFinite(c.X) || !float.IsFinite(c.Y) || !float.IsFinite(c.Z))
+            {
+                c = Vector3.Zero;
+            }
             center = new Vector3(
                 MathF.Floor(c.X / brickSize + 0.5f) * brickSize,
                 MathF.Floor(c.Y / brickSize + 0.5f) * brickSize,
                 MathF.Floor(c.Z / brickSize + 0.5f) * brickSize);
+            if (!float.IsFinite(center.X) || !float.IsFinite(center.Y) || !float.IsFinite(center.Z))
+            {
+                center = Vector3.Zero;
+            }
         }
         else
         {

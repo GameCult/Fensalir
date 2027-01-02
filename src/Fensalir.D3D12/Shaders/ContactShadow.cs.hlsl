@@ -57,6 +57,12 @@ float3 ReconstructViewPos(float2 uv, float depth, row_major float4x4 invProj)
 }
 
 // Fast linear view depth (positive distance along camera -Z) from Reverse-Z depth.
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
 // For perspective projections, view Z depends only on NDC Z.
 float LinearizeViewZ(float depth, row_major float4x4 invProj)
 {
@@ -81,7 +87,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<unorm float> outMask = ResourceDescriptorHeap[p.OutputUav];
 
     float centerDepth = depthTex.Load(int3(px, 0));
-    if (centerDepth <= 1e-6f)
+    if (!isfinite(centerDepth) || centerDepth <= 1e-6f)
     {
         outMask[px] = 1.0f;
         return;
@@ -93,7 +99,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 originView = ReconstructViewPos(originUv, centerDepth, p.InvProj);
     float linearZ = max(-originView.z, 0.02f);
 
-    float3 sunDir = normalize(p.SunDirView);
+    float3 sunDir = SafeNormalize(p.SunDirView, float3(0.0f, 1.0f, 0.0f));
     // Keep ray endpoint safely in front of the camera plane (view space faces -Z).
     float maxT = 1.0f;
     if (sunDir.z > 1e-5f)

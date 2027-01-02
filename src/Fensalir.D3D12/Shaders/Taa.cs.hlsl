@@ -42,11 +42,7 @@ struct PbrFrameCameraGpu
 
 float3 SanitizeHdr(float3 c)
 {
-    if (any(isnan(c)) || any(isinf(c)))
-    {
-        return float3(0.0f, 0.0f, 0.0f);
-    }
-    return max(c, 0.0f);
+    return all(isfinite(c)) ? clamp(c, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
 }
 
 float Luma(float3 rgb)
@@ -194,7 +190,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float4 farH = mul(float4(currNdc, 0.05f, 1.0f), cam.InvViewProjUnjittered);
         float3 nearP = nearH.xyz / max(abs(nearH.w), 1e-6f) * (nearH.w < 0.0f ? -1.0f : 1.0f);
         float3 farP = farH.xyz / max(abs(farH.w), 1e-6f) * (farH.w < 0.0f ? -1.0f : 1.0f);
-        float3 rayDir = normalize(farP - nearP);
+        float3 rayDelta = farP - nearP;
+        float rayLen2 = dot(rayDelta, rayDelta);
+        float3 rayDir = (rayLen2 > 1e-12f && isfinite(rayLen2)) ? (rayDelta * rsqrt(rayLen2)) : float3(0.0f, 0.0f, 1.0f);
         // Transform pure direction (w = 0) so sky reprojection has zero camera translation parallax.
         float4 prevClip = mul(float4(rayDir, 0.0f), cam.PrevViewProjUnjittered);
         if (!(prevClip.w > 1e-6f))

@@ -37,7 +37,9 @@ public sealed unsafe class ShadowPass : IDisposable
 
     private readonly BindlessHeap bindless;
     private readonly ID3D12PipelineState? opaquePso;
+    private readonly ID3D12PipelineState? opaqueCwPso;
     private readonly ID3D12PipelineState? doubleSidedMaskPso;
+    private readonly ID3D12PipelineState? doubleSidedMaskCwPso;
     private readonly ID3D12DescriptorHeap? dsvHeap;
     private readonly uint dsvIncrementSize;
     private readonly D3D12TrackedResource? shadowArray;
@@ -83,12 +85,20 @@ public sealed unsafe class ShadowPass : IDisposable
             var ps = compiler.LoadOrCompile(Path.Combine(shaderDir, "ShadowDepth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile);
 
             opaquePso = device.CreateGraphicsPipelineState(
-                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), null, CullMode.Back));
+                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), null, CullMode.Back, frontCounterClockwise: true));
             opaquePso.Name = "Fensalir.ShadowOpaquePso";
 
+            opaqueCwPso = device.CreateGraphicsPipelineState(
+                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), null, CullMode.Back, frontCounterClockwise: false));
+            opaqueCwPso.Name = "Fensalir.ShadowOpaqueCwPso";
+
             doubleSidedMaskPso = device.CreateGraphicsPipelineState(
-                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray(), CullMode.None));
+                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray(), CullMode.None, frontCounterClockwise: true));
             doubleSidedMaskPso.Name = "Fensalir.ShadowMaskPso";
+
+            doubleSidedMaskCwPso = device.CreateGraphicsPipelineState(
+                CreateShadowPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray(), CullMode.None, frontCounterClockwise: false));
+            doubleSidedMaskCwPso.Name = "Fensalir.ShadowMaskCwPso";
 
             var shadowTexDesc = ResourceDescription.Texture2D(
                 Format.R32_Typeless,
@@ -207,7 +217,8 @@ public sealed unsafe class ShadowPass : IDisposable
         ID3D12RootSignature rootSignature,
         byte[] vsBytecode,
         byte[]? psBytecode,
-        CullMode cullMode) => new()
+        CullMode cullMode,
+        bool frontCounterClockwise = true) => new()
     {
         RootSignature = rootSignature,
         VertexShader = vsBytecode,
@@ -218,7 +229,7 @@ public sealed unsafe class ShadowPass : IDisposable
         {
             FillMode = FillMode.Solid,
             CullMode = cullMode,
-            FrontCounterClockwise = true,
+            FrontCounterClockwise = frontCounterClockwise,
             DepthClipEnable = true,
             DepthBias = 250,
             SlopeScaledDepthBias = 1.5f,
@@ -305,10 +316,12 @@ public sealed unsafe class ShadowPass : IDisposable
             sdBuf.Unmap(0, null);
         }
 
-        // Collect instances (split into opaque back-face culled, double-sided/alpha-mask, and custom shadow PSOs).
+        // Collect instances (split into opaque back-face culled CCW/CW, double-sided/alpha-mask CCW/CW, and custom shadow PSOs).
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst, uint CustomDataSrv, uint CustomDataIndex)>(drawItems.Count * 4);
+        var opaqueCwCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst, uint CustomDataSrv, uint CustomDataIndex)>(drawItems.Count);
         var maskCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst, uint CustomDataSrv, uint CustomDataIndex)>(drawItems.Count * 2);
+        var maskCwCmds = new List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst, uint CustomDataSrv, uint CustomDataIndex)>(drawItems.Count);
         var customCmdGroups = new Dictionary<nint, (ID3D12PipelineState Pso, List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst, uint CustomDataSrv, uint CustomDataIndex)> Cmds)>();
 
         foreach (var item in drawItems)
@@ -351,6 +364,7 @@ public sealed unsafe class ShadowPass : IDisposable
                 }
 
                 var world = sub.LocalTransform * item.WorldTransform;
+                var isNegativeScale = world.GetDeterminant() < 0f;
                 var normalMat = Matrix4x4.Invert(world, out var inv)
                     ? Matrix4x4.Transpose(inv)
                     : Matrix4x4.Identity;
@@ -368,10 +382,10 @@ public sealed unsafe class ShadowPass : IDisposable
                     switch (customShadowMode.Value)
                     {
                         case CustomShaderShadowMode.StandardOpaque:
-                            opaqueCmds.Add((item.Mesh, sub, baseInst, customDataSrv, customDataIndex));
+                            (isNegativeScale ? opaqueCwCmds : opaqueCmds).Add((item.Mesh, sub, baseInst, customDataSrv, customDataIndex));
                             break;
                         case CustomShaderShadowMode.StandardMask:
-                            maskCmds.Add((item.Mesh, sub, baseInst, customDataSrv, customDataIndex));
+                            (isNegativeScale ? maskCwCmds : maskCmds).Add((item.Mesh, sub, baseInst, customDataSrv, customDataIndex));
                             break;
                         case CustomShaderShadowMode.Custom:
                             if (customShadowPso is null)
@@ -390,11 +404,11 @@ public sealed unsafe class ShadowPass : IDisposable
                 }
                 else if (sub.DoubleSided || sub.AlphaMode == 1u)
                 {
-                    maskCmds.Add((item.Mesh, sub, baseInst, uint.MaxValue, 0u));
+                    (isNegativeScale ? maskCwCmds : maskCmds).Add((item.Mesh, sub, baseInst, uint.MaxValue, 0u));
                 }
                 else
                 {
-                    opaqueCmds.Add((item.Mesh, sub, baseInst, uint.MaxValue, 0u));
+                    (isNegativeScale ? opaqueCwCmds : opaqueCmds).Add((item.Mesh, sub, baseInst, uint.MaxValue, 0u));
                 }
             }
         }
@@ -435,81 +449,54 @@ public sealed unsafe class ShadowPass : IDisposable
             commandList.OMSetRenderTargets([], dsv);
             commandList.ClearDepthStencilView(dsv, ClearFlags.Depth, 1.0f, 0);
 
-            if (opaqueCmds.Count > 0)
-            {
-                commandList.SetPipelineState(opaquePso!);
-                foreach (var (mesh, sub, baseInst, customDataSrv, customDataIndex) in opaqueCmds)
-                {
-                    var rc = new ShadowRootConstants
-                    {
-                        LightViewProj = lightViewProjs[c],
-                        VertexSrv = mesh.VertexSrv.Index,
-                        IndexSrv = mesh.IndexSrv.Index,
-                        MaterialSrv = mesh.MaterialSrv.Index,
-                        InstanceSrv = instSrv.Index,
-                        SamplerIdx = anisoWrapSampler.Index,
-                        FirstIndex = sub.FirstIndex,
-                        BaseInstance = baseInst,
-                        ActiveVerse = activeVerse,
-                        CustomDataSrv = customDataSrv,
-                        CustomDataIndex = customDataIndex,
-                    };
-                    commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
-                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-                }
-            }
-
-            if (maskCmds.Count > 0)
-            {
-                commandList.SetPipelineState(doubleSidedMaskPso!);
-                foreach (var (mesh, sub, baseInst, customDataSrv, customDataIndex) in maskCmds)
-                {
-                    var rc = new ShadowRootConstants
-                    {
-                        LightViewProj = lightViewProjs[c],
-                        VertexSrv = mesh.VertexSrv.Index,
-                        IndexSrv = mesh.IndexSrv.Index,
-                        MaterialSrv = mesh.MaterialSrv.Index,
-                        InstanceSrv = instSrv.Index,
-                        SamplerIdx = anisoWrapSampler.Index,
-                        FirstIndex = sub.FirstIndex,
-                        BaseInstance = baseInst,
-                        ActiveVerse = activeVerse,
-                        CustomDataSrv = customDataSrv,
-                        CustomDataIndex = customDataIndex,
-                    };
-                    commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
-                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-                }
-            }
+            RecordShadowBatch(commandList, opaquePso!, opaqueCmds, lightViewProjs[c], instSrv.Index, activeVerse);
+            RecordShadowBatch(commandList, opaqueCwPso!, opaqueCwCmds, lightViewProjs[c], instSrv.Index, activeVerse);
+            RecordShadowBatch(commandList, doubleSidedMaskPso!, maskCmds, lightViewProjs[c], instSrv.Index, activeVerse);
+            RecordShadowBatch(commandList, doubleSidedMaskCwPso!, maskCwCmds, lightViewProjs[c], instSrv.Index, activeVerse);
 
             foreach (var (_, (customPso, cmds)) in customCmdGroups)
             {
-                commandList.SetPipelineState(customPso);
-                foreach (var (mesh, sub, baseInst, customDataSrv, customDataIndex) in cmds)
-                {
-                    var rc = new ShadowRootConstants
-                    {
-                        LightViewProj = lightViewProjs[c],
-                        VertexSrv = mesh.VertexSrv.Index,
-                        IndexSrv = mesh.IndexSrv.Index,
-                        MaterialSrv = mesh.MaterialSrv.Index,
-                        InstanceSrv = instSrv.Index,
-                        SamplerIdx = anisoWrapSampler.Index,
-                        FirstIndex = sub.FirstIndex,
-                        BaseInstance = baseInst,
-                        ActiveVerse = activeVerse,
-                        CustomDataSrv = customDataSrv,
-                        CustomDataIndex = customDataIndex,
-                    };
-                    commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
-                    commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-                }
+                RecordShadowBatch(commandList, customPso, cmds, lightViewProjs[c], instSrv.Index, activeVerse);
             }
         }
 
         shadowArray.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
         return shadowDataSrvs[frameSlotIndex];
+    }
+
+    private void RecordShadowBatch(
+        ID3D12GraphicsCommandList commandList,
+        ID3D12PipelineState pso,
+        List<(GltfGpuMesh Mesh, PbrSubMesh Sub, uint BaseInst, uint CustomDataSrv, uint CustomDataIndex)> cmds,
+        Matrix4x4 lightViewProj,
+        uint instSrvIdx,
+        uint activeVerse)
+    {
+        if (cmds.Count == 0)
+        {
+            return;
+        }
+
+        commandList.SetPipelineState(pso);
+        foreach (var (mesh, sub, baseInst, customDataSrv, customDataIndex) in cmds)
+        {
+            var rc = new ShadowRootConstants
+            {
+                LightViewProj = lightViewProj,
+                VertexSrv = mesh.VertexSrv.Index,
+                IndexSrv = mesh.IndexSrv.Index,
+                MaterialSrv = mesh.MaterialSrv.Index,
+                InstanceSrv = instSrvIdx,
+                SamplerIdx = anisoWrapSampler.Index,
+                FirstIndex = sub.FirstIndex,
+                BaseInstance = baseInst,
+                ActiveVerse = activeVerse,
+                CustomDataSrv = customDataSrv,
+                CustomDataIndex = customDataIndex,
+            };
+            commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
+            commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+        }
     }
 
     internal static (Matrix4x4[] LightViewProjs, float[] Splits, Vector3 SunDir) ComputeCascades(
@@ -678,29 +665,31 @@ public sealed unsafe class ShadowPass : IDisposable
         {
             if (shadowDataSrvs[i].IsValid)
             {
-                bindless.Free(shadowDataSrvs[i]);
+                bindless.Retire(shadowDataSrvs[i]);
                 shadowDataSrvs[i] = BindlessSrv.Invalid;
             }
             if (instanceSrvs[i].IsValid)
             {
-                bindless.Free(instanceSrvs[i]);
+                bindless.Retire(instanceSrvs[i]);
                 instanceSrvs[i] = BindlessSrv.Invalid;
             }
-            shadowDataBuffers[i]?.Dispose();
-            instanceBuffers[i]?.Dispose();
+            bindless.RetireResource(shadowDataBuffers[i]);
+            bindless.RetireResource(instanceBuffers[i]);
             shadowDataBuffers[i] = null;
             instanceBuffers[i] = null;
         }
 
-        bindless.Free(anisoWrapSampler);
+        bindless.Retire(anisoWrapSampler);
         if (shadowArraySrv.IsValid)
         {
-            bindless.Free(shadowArraySrv);
+            bindless.Retire(shadowArraySrv);
         }
-        shadowArray?.Dispose();
-        dsvHeap?.Dispose();
-        doubleSidedMaskPso?.Dispose();
-        opaquePso?.Dispose();
+        bindless.RetireResource(shadowArray);
+        bindless.RetireResource(dsvHeap);
+        bindless.RetireResource(doubleSidedMaskCwPso);
+        bindless.RetireResource(doubleSidedMaskPso);
+        bindless.RetireResource(opaqueCwPso);
+        bindless.RetireResource(opaquePso);
     }
 
     [StructLayout(LayoutKind.Sequential)]

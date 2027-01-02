@@ -19,13 +19,21 @@ ConstantBuffer<BloomConstants> gBloom : register(b0);
 
 static const float kWeights[5] = { 0.227027f, 0.1945946f, 0.1216216f, 0.054054f, 0.016216f };
 
+float3 SanitizeHdr(float3 c)
+{
+    return all(isfinite(c)) ? clamp(c, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+}
+
 float3 SoftThreshold(float3 color, float threshold, float knee)
 {
+    color = SanitizeHdr(color);
+    float safeThreshold = (isfinite(threshold) && threshold >= 0.0f) ? threshold : 0.0f;
+    float safeKnee = (isfinite(knee) && knee >= 0.0f) ? knee : 0.0f;
     float brightness = max(color.r, max(color.g, color.b));
-    float soft = clamp(brightness - threshold + knee, 0.0f, 2.0f * knee);
-    soft = (soft * soft) / max(4.0f * knee, 1e-5f);
-    float contrib = max(soft, brightness - threshold) / max(brightness, 1e-5f);
-    return color * max(contrib, 0.0f);
+    float soft = clamp(brightness - safeThreshold + safeKnee, 0.0f, 2.0f * safeKnee);
+    soft = (soft * soft) / max(4.0f * safeKnee, 1e-5f);
+    float contrib = max(soft, brightness - safeThreshold) / max(brightness, 1e-5f);
+    return SanitizeHdr(color * max(contrib, 0.0f));
 }
 
 [numthreads(8, 8, 1)]
@@ -48,34 +56,34 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         float2 texel = invSize * 0.5f;
         float3 s = 0.0f;
-        s += src.SampleLevel(smp, uv + float2(-texel.x, -texel.y), 0.0f).rgb;
-        s += src.SampleLevel(smp, uv + float2( texel.x, -texel.y), 0.0f).rgb;
-        s += src.SampleLevel(smp, uv + float2(-texel.x,  texel.y), 0.0f).rgb;
-        s += src.SampleLevel(smp, uv + float2( texel.x,  texel.y), 0.0f).rgb;
+        s += SanitizeHdr(src.SampleLevel(smp, uv + float2(-texel.x, -texel.y), 0.0f).rgb);
+        s += SanitizeHdr(src.SampleLevel(smp, uv + float2( texel.x, -texel.y), 0.0f).rgb);
+        s += SanitizeHdr(src.SampleLevel(smp, uv + float2(-texel.x,  texel.y), 0.0f).rgb);
+        s += SanitizeHdr(src.SampleLevel(smp, uv + float2( texel.x,  texel.y), 0.0f).rgb);
         result = SoftThreshold(s * 0.25f, gBloom.Threshold, gBloom.Knee);
     }
     else if (gBloom.Mode == 1u)
     {
-        result = src.SampleLevel(smp, uv, 0.0f).rgb * kWeights[0];
+        result = SanitizeHdr(src.SampleLevel(smp, uv, 0.0f).rgb) * kWeights[0];
         [unroll]
         for (int i = 1; i < 5; i++)
         {
             float2 off = float2(invSize.x * (float)i * 1.5f, 0.0f);
-            result += src.SampleLevel(smp, uv + off, 0.0f).rgb * kWeights[i];
-            result += src.SampleLevel(smp, uv - off, 0.0f).rgb * kWeights[i];
+            result += SanitizeHdr(src.SampleLevel(smp, uv + off, 0.0f).rgb) * kWeights[i];
+            result += SanitizeHdr(src.SampleLevel(smp, uv - off, 0.0f).rgb) * kWeights[i];
         }
     }
     else
     {
-        result = src.SampleLevel(smp, uv, 0.0f).rgb * kWeights[0];
+        result = SanitizeHdr(src.SampleLevel(smp, uv, 0.0f).rgb) * kWeights[0];
         [unroll]
         for (int i = 1; i < 5; i++)
         {
             float2 off = float2(0.0f, invSize.y * (float)i * 1.5f);
-            result += src.SampleLevel(smp, uv + off, 0.0f).rgb * kWeights[i];
-            result += src.SampleLevel(smp, uv - off, 0.0f).rgb * kWeights[i];
+            result += SanitizeHdr(src.SampleLevel(smp, uv + off, 0.0f).rgb) * kWeights[i];
+            result += SanitizeHdr(src.SampleLevel(smp, uv - off, 0.0f).rgb) * kWeights[i];
         }
     }
 
-    dst[dtid.xy] = float4(result, 1.0f);
+    dst[dtid.xy] = float4(SanitizeHdr(result), 1.0f);
 }

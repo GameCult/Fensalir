@@ -173,6 +173,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly BindlessSrv[] prepassInstanceSrvs;
     private readonly ID3D12Resource?[] frameCameraBuffers;
     private readonly BindlessSrv[] frameCameraSrvs;
+    private readonly (float ZNear, float ZFar)[] frameCameraPlanes;
     private readonly ID3D12Resource?[] frameLightingBuffers;
     private readonly BindlessSrv[] frameLightingSrvs;
     private readonly int[] instanceWriteOffsets;
@@ -227,6 +228,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         prepassInstanceSrvs = new BindlessSrv[frameCount];
         frameCameraBuffers = new ID3D12Resource?[frameCount];
         frameCameraSrvs = new BindlessSrv[frameCount * MaxPassSlicesPerFrame];
+        frameCameraPlanes = new (float ZNear, float ZFar)[frameCount * MaxPassSlicesPerFrame];
+        Array.Fill(frameCameraPlanes, (0.25f, 500.0f));
         frameLightingBuffers = new ID3D12Resource?[frameCount];
         frameLightingSrvs = new BindlessSrv[frameCount * MaxPassSlicesPerFrame];
         instanceWriteOffsets = new int[frameCount];
@@ -586,8 +589,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
     }
 
     /// <summary>
-    /// Unregisters a custom material shader and disposes its PSOs.
-    /// Caller must ensure the GPU is idle / no in-flight command lists reference this handle.
+    /// Unregisters a custom material shader and fence-retires its PSOs via <see cref="BindlessHeap.RetireResource"/>.
     /// </summary>
     public bool UnregisterCustomShader(CustomMaterialHandle handle)
     {
@@ -609,10 +611,10 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 return false;
             }
 
-            slot.ShadowPso?.Dispose();
-            slot.DepthPrepassPso?.Dispose();
-            slot.PrepassShadedPso?.Dispose();
-            slot.MainPso?.Dispose();
+            bindless.RetireResource(slot.ShadowPso);
+            bindless.RetireResource(slot.DepthPrepassPso);
+            bindless.RetireResource(slot.PrepassShadedPso);
+            bindless.RetireResource(slot.MainPso);
             slot.ShadowPso = null;
             slot.DepthPrepassPso = null;
             slot.PrepassShadedPso = null;
@@ -837,6 +839,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ? inv
             : Matrix4x4.Identity;
 
+        frameCameraPlanes[frameSlotIndex * MaxPassSlicesPerFrame + sliceIndex] =
+            ExtractReverseZPlanesFromInvViewProj(invViewProjUnjittered, cameraPos);
+
         var cam = new PbrFrameCameraGpu
         {
             ViewProjJittered = viewProjJittered,
@@ -860,6 +865,45 @@ public sealed unsafe class PbrMeshPass : IDisposable
         }
 
         return frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame + sliceIndex];
+    }
+
+    internal static (float ZNear, float ZFar) ExtractReverseZPlanesFromInvViewProj(
+        Matrix4x4 invViewProj,
+        Vector3 cameraPos)
+    {
+        var pNear = Vector4.Transform(new Vector4(0f, 0f, 1f, 1f), invViewProj);
+        var pFar = Vector4.Transform(new Vector4(0f, 0f, 0f, 1f), invViewProj);
+        if (MathF.Abs(pNear.W) > 1e-7f && MathF.Abs(pFar.W) > 1e-7f)
+        {
+            var worldNear = new Vector3(pNear.X, pNear.Y, pNear.Z) / pNear.W;
+            var worldFar = new Vector3(pFar.X, pFar.Y, pFar.Z) / pFar.W;
+            var zNear = Vector3.Distance(worldNear, cameraPos);
+            var zFar = Vector3.Distance(worldFar, cameraPos);
+            if (float.IsFinite(zNear) && float.IsFinite(zFar) && zNear > 1e-5f && zFar > zNear)
+            {
+                return (zNear, zFar);
+            }
+        }
+        return (0.25f, 500.0f);
+    }
+
+    internal (float ZNear, float ZFar) GetFrameCameraPlanes(int frameSlotIndex, BindlessSrv? cameraSrv = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var baseIdx = frameSlotIndex * MaxPassSlicesPerFrame;
+        if (cameraSrv is { IsValid: true } srv)
+        {
+            for (var s = 0; s < MaxPassSlicesPerFrame; s++)
+            {
+                if (frameCameraSrvs[baseIdx + s] == srv)
+                {
+                    return frameCameraPlanes[baseIdx + s];
+                }
+            }
+        }
+        return frameCameraPlanes[baseIdx];
     }
 
     private BindlessSrv UploadFrameLighting(
@@ -1158,7 +1202,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         bool clearDepth = true,
         bool transitionForComputeRead = true,
         BindlessSrv? frameCameraSrv = null,
-        int passSlice = 0)
+        int passSlice = 0,
+        uint activeVerse = uint.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(indirectPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -1198,7 +1243,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
             FirstIndex = 0u,
             BaseInstance = 0u,
             IndirectMode = 1u,
-            ActiveVerse = uint.MaxValue,
+            ActiveVerse = activeVerse,
             VerseIdSrv = uint.MaxValue,
             PortalBufferSrv = uint.MaxValue,
             CustomDataSrv = uint.MaxValue,
@@ -1489,7 +1534,15 @@ public sealed unsafe class PbrMeshPass : IDisposable
         uint lightCount = 0u,
         bool clearTargets = true,
         ZoneLightmapParams? zoneLightmap = null,
-        BindlessSrv? frameCameraSrv = null)
+        BindlessSrv? frameCameraSrv = null,
+        BindlessSrv? skyVisSrv = null,
+        BindlessSrv? heightOccSrv = null,
+        Vector2 skyVisWorldMinXZ = default,
+        Vector2 skyVisWorldSizeXZ = default,
+        Vector3? iblTint = null,
+        uint activeVerse = uint.MaxValue,
+        BindlessSrv? verseIdSrv = null,
+        BindlessSrv? portalBufferSrv = null)
     {
         ArgumentNullException.ThrowIfNull(indirectPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -1519,6 +1572,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
             tileLightIndicesSrv,
             tileCountX,
             lightCount,
+            skyVisSrv,
+            heightOccSrv,
+            skyVisWorldMinXZ,
+            skyVisWorldSizeXZ,
+            iblTint,
             zoneLightmap: zoneLightmap);
 
         hdrColor!.Transition(commandList, ResourceStates.RenderTarget);
@@ -1566,6 +1624,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
             ? fcs
             : frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame + passSlice];
 
+        var resolvedVerseIdSrv = verseIdSrv is { IsValid: true } vs ? vs.Index : uint.MaxValue;
+        var resolvedPortalSrv = portalBufferSrv is { IsValid: true } ps ? ps.Index : uint.MaxValue;
+
         var rc = new PbrRootConstants
         {
             FrameCameraSrv = resolvedCamSrv.Index,
@@ -1579,9 +1640,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
             FirstIndex = 0u,
             BaseInstance = 0u,
             IndirectMode = 1u,
-            ActiveVerse = uint.MaxValue,
-            VerseIdSrv = uint.MaxValue,
-            PortalBufferSrv = uint.MaxValue,
+            ActiveVerse = activeVerse,
+            VerseIdSrv = resolvedVerseIdSrv,
+            PortalBufferSrv = resolvedPortalSrv,
             CustomDataSrv = uint.MaxValue,
             CustomDataIndex = 0u,
         };
@@ -1777,105 +1838,105 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 var idx = i * MaxPassSlicesPerFrame + s;
                 if (frameLightingSrvs[idx].IsValid)
                 {
-                    bindless.Free(frameLightingSrvs[idx]);
+                    bindless.Retire(frameLightingSrvs[idx]);
                     frameLightingSrvs[idx] = BindlessSrv.Invalid;
                 }
                 if (frameCameraSrvs[idx].IsValid)
                 {
-                    bindless.Free(frameCameraSrvs[idx]);
+                    bindless.Retire(frameCameraSrvs[idx]);
                     frameCameraSrvs[idx] = BindlessSrv.Invalid;
                 }
             }
-            frameLightingBuffers[i]?.Dispose();
+            bindless.RetireResource(frameLightingBuffers[i]);
             frameLightingBuffers[i] = null;
-            frameCameraBuffers[i]?.Dispose();
+            bindless.RetireResource(frameCameraBuffers[i]);
             frameCameraBuffers[i] = null;
 
             if (prepassInstanceSrvs[i].IsValid)
             {
-                bindless.Free(prepassInstanceSrvs[i]);
+                bindless.Retire(prepassInstanceSrvs[i]);
                 prepassInstanceSrvs[i] = BindlessSrv.Invalid;
             }
-            prepassInstanceBuffers[i]?.Dispose();
+            bindless.RetireResource(prepassInstanceBuffers[i]);
             prepassInstanceBuffers[i] = null;
 
             if (instanceSrvs[i].IsValid)
             {
-                bindless.Free(instanceSrvs[i]);
+                bindless.Retire(instanceSrvs[i]);
                 instanceSrvs[i] = BindlessSrv.Invalid;
             }
-            instanceBuffers[i]?.Dispose();
+            bindless.RetireResource(instanceBuffers[i]);
             instanceBuffers[i] = null;
         }
 
         if (depthSrv.IsValid)
         {
-            bindless.Free(depthSrv);
+            bindless.Retire(depthSrv);
             depthSrv = BindlessSrv.Invalid;
         }
         if (albedoMetallicSrv.IsValid)
         {
-            bindless.Free(albedoMetallicSrv);
+            bindless.Retire(albedoMetallicSrv);
             albedoMetallicSrv = BindlessSrv.Invalid;
         }
         if (normalRoughnessSrv.IsValid)
         {
-            bindless.Free(normalRoughnessSrv);
+            bindless.Retire(normalRoughnessSrv);
             normalRoughnessSrv = BindlessSrv.Invalid;
         }
         if (velocitySrv.IsValid)
         {
-            bindless.Free(velocitySrv);
+            bindless.Retire(velocitySrv);
             velocitySrv = BindlessSrv.Invalid;
         }
         if (hdrColorUav.IsValid)
         {
-            bindless.Free(hdrColorUav);
+            bindless.Retire(hdrColorUav);
             hdrColorUav = BindlessUav.Invalid;
         }
         if (hdrColorSrv.IsValid)
         {
-            bindless.Free(hdrColorSrv);
+            bindless.Retire(hdrColorSrv);
             hdrColorSrv = BindlessSrv.Invalid;
         }
-        hdrColor?.Dispose();
-        velocityTarget?.Dispose();
-        normalRoughnessTarget?.Dispose();
-        albedoMetallicTarget?.Dispose();
-        depthTarget?.Dispose();
+        bindless.RetireResource(hdrColor);
+        bindless.RetireResource(velocityTarget);
+        bindless.RetireResource(normalRoughnessTarget);
+        bindless.RetireResource(albedoMetallicTarget);
+        bindless.RetireResource(depthTarget);
         if (linearClampSampler.IsValid)
         {
-            bindless.Free(linearClampSampler);
+            bindless.Retire(linearClampSampler);
             linearClampSampler = BindlessSampler.Invalid;
         }
         if (anisoWrapSampler.IsValid)
         {
-            bindless.Free(anisoWrapSampler);
+            bindless.Retire(anisoWrapSampler);
             anisoWrapSampler = BindlessSampler.Invalid;
         }
-        dsvHeap?.Dispose();
-        rtvHeap?.Dispose();
-        indirectDepthPrepassOpaquePso?.Dispose();
-        depthPrepassMaskPso?.Dispose();
-        depthPrepassOpaqueCwPso?.Dispose();
-        depthPrepassOpaquePso?.Dispose();
-        doubleSidedPrepassShadedCwPso?.Dispose();
-        doubleSidedPrepassShadedPso?.Dispose();
-        opaquePrepassShadedCwPso?.Dispose();
-        opaquePrepassShadedPso?.Dispose();
-        doubleSidedCwPso?.Dispose();
-        doubleSidedPso?.Dispose();
-        opaqueCwPso?.Dispose();
-        opaquePso?.Dispose();
+        bindless.RetireResource(dsvHeap);
+        bindless.RetireResource(rtvHeap);
+        bindless.RetireResource(indirectDepthPrepassOpaquePso);
+        bindless.RetireResource(depthPrepassMaskPso);
+        bindless.RetireResource(depthPrepassOpaqueCwPso);
+        bindless.RetireResource(depthPrepassOpaquePso);
+        bindless.RetireResource(doubleSidedPrepassShadedCwPso);
+        bindless.RetireResource(doubleSidedPrepassShadedPso);
+        bindless.RetireResource(opaquePrepassShadedCwPso);
+        bindless.RetireResource(opaquePrepassShadedPso);
+        bindless.RetireResource(doubleSidedCwPso);
+        bindless.RetireResource(doubleSidedPso);
+        bindless.RetireResource(opaqueCwPso);
+        bindless.RetireResource(opaquePso);
 
         lock (customMaterialSync)
         {
             foreach (var slot in customMaterialSlots)
             {
-                slot.ShadowPso?.Dispose();
-                slot.DepthPrepassPso?.Dispose();
-                slot.PrepassShadedPso?.Dispose();
-                slot.MainPso?.Dispose();
+                bindless.RetireResource(slot.ShadowPso);
+                bindless.RetireResource(slot.DepthPrepassPso);
+                bindless.RetireResource(slot.PrepassShadedPso);
+                bindless.RetireResource(slot.MainPso);
                 slot.ShadowPso = null;
                 slot.DepthPrepassPso = null;
                 slot.PrepassShadedPso = null;

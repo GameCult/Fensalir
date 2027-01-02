@@ -17,11 +17,7 @@ ConstantBuffer<RcasRootConstants> gRoot : register(b0);
 
 float3 SanitizeHdr(float3 c)
 {
-    if (any(isnan(c)) || any(isinf(c)))
-    {
-        return float3(0.0f, 0.0f, 0.0f);
-    }
-    return max(c, 0.0f);
+    return all(isfinite(c)) ? clamp(c, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
 }
 
 [numthreads(8, 8, 1)]

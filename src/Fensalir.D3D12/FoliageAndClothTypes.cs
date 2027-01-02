@@ -202,9 +202,9 @@ public sealed class FoliageMeshHandle : IDisposable
             return;
         }
         disposed = true;
-        if (VertexSrv.IsValid) bindless.Free(VertexSrv);
-        if (IndexSrv.IsValid) bindless.Free(IndexSrv);
-        VertexBuffer.Dispose();
-        IndexBuffer.Dispose();
+        if (VertexSrv.IsValid) bindless.Retire(VertexSrv);
+        if (IndexSrv.IsValid) bindless.Retire(IndexSrv);
+        bindless.RetireResource(VertexBuffer);
+        bindless.RetireResource(IndexBuffer);
     }
 }

@@ -27,6 +27,8 @@ public sealed unsafe class TerrainPass : IDisposable
     public const uint DefaultPatchQuads = 64;
     public const uint MaxBrushes = 256;
     public const int DefaultMaxSurfaceSlicesPerFrame = 128;
+    public const int DefaultMaxBakeSlicesPerFrame = 32;
+    private const int BrushCapacityPerFrame = (int)MaxBrushes * 4;
 
     public const Format DeltaHeightFormat = Format.R16G16B16A16_Float;
     public const Format DeltaAlbedoFormat = Format.R8G8B8A8_UNorm;
@@ -66,16 +68,20 @@ public sealed unsafe class TerrainPass : IDisposable
 
     private readonly ID3D12Resource?[] tileBakeParamsBuffers;
     private readonly BindlessSrv[] tileBakeParamsSrvs;
+    private readonly int[] tileBakeSliceCursors;
     private readonly ID3D12Resource?[] brushBuffers;
     private readonly BindlessSrv[] brushSrvs;
+    private readonly int[] brushCursors;
     private readonly ID3D12Resource?[] leadrParamsBuffers;
     private readonly BindlessSrv[] leadrParamsSrvs;
+    private readonly int[] leadrBakeSliceCursors;
     private readonly ID3D12Resource?[] surfaceParamsBuffers;
     private readonly BindlessSrv[] surfaceParamsSrvs;
     private readonly int[] surfaceSliceCursors;
 
     private readonly int frameCount;
     private readonly int maxSurfaceSlicesPerFrame;
+    private readonly int maxBakeSlicesPerFrame;
     private bool disposed;
 
     public uint DeltaTexSize { get; }
@@ -99,7 +105,8 @@ public sealed unsafe class TerrainPass : IDisposable
         uint leadrSize = DefaultLeadrSize,
         uint patchQuads = DefaultPatchQuads,
         int frameCount = FrameRing.DefaultFrameCount,
-        int maxSurfaceSlicesPerFrame = DefaultMaxSurfaceSlicesPerFrame)
+        int maxSurfaceSlicesPerFrame = DefaultMaxSurfaceSlicesPerFrame,
+        int maxBakeSlicesPerFrame = DefaultMaxBakeSlicesPerFrame)
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
@@ -111,6 +118,10 @@ public sealed unsafe class TerrainPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(maxSurfaceSlicesPerFrame), maxSurfaceSlicesPerFrame, "maxSurfaceSlicesPerFrame must be >= 1.");
         }
+        if (maxBakeSlicesPerFrame < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxBakeSlicesPerFrame), maxBakeSlicesPerFrame, "maxBakeSlicesPerFrame must be >= 1.");
+        }
 
         DeltaTexSize = Math.Max(16u, deltaTexSize);
         LeadrSize = Math.Max(16u, leadrSize);
@@ -118,6 +129,7 @@ public sealed unsafe class TerrainPass : IDisposable
         this.patchQuads = Math.Max(4u, patchQuads);
         this.frameCount = frameCount;
         this.maxSurfaceSlicesPerFrame = maxSurfaceSlicesPerFrame;
+        this.maxBakeSlicesPerFrame = maxBakeSlicesPerFrame;
 
         leadrM1MipUavs = new BindlessUav[LeadrMipCount];
         leadrM2MipUavs = new BindlessUav[LeadrMipCount];
@@ -125,11 +137,14 @@ public sealed unsafe class TerrainPass : IDisposable
         Array.Fill(leadrM2MipUavs, BindlessUav.Invalid);
 
         tileBakeParamsBuffers = new ID3D12Resource?[frameCount];
-        tileBakeParamsSrvs = new BindlessSrv[frameCount];
+        tileBakeParamsSrvs = new BindlessSrv[frameCount * maxBakeSlicesPerFrame];
+        tileBakeSliceCursors = new int[frameCount];
         brushBuffers = new ID3D12Resource?[frameCount];
         brushSrvs = new BindlessSrv[frameCount];
+        brushCursors = new int[frameCount];
         leadrParamsBuffers = new ID3D12Resource?[frameCount * LeadrMipCount];
-        leadrParamsSrvs = new BindlessSrv[frameCount * LeadrMipCount];
+        leadrParamsSrvs = new BindlessSrv[frameCount * (int)LeadrMipCount * maxBakeSlicesPerFrame];
+        leadrBakeSliceCursors = new int[frameCount];
         surfaceParamsBuffers = new ID3D12Resource?[frameCount];
         surfaceParamsSrvs = new BindlessSrv[frameCount * maxSurfaceSlicesPerFrame];
         surfaceSliceCursors = new int[frameCount];
@@ -326,12 +341,34 @@ public sealed unsafe class TerrainPass : IDisposable
 
             // Per-frame upload parameter buffers
             var surfaceStride = (ulong)Unsafe.SizeOf<TerrainSurfaceParamsGpu>();
+            var tileBakeStride = (ulong)Unsafe.SizeOf<TerrainTileBakeParamsGpu>();
+            var leadrStride = (ulong)Unsafe.SizeOf<TerrainLeadrBakeParamsGpu>();
             for (var i = 0; i < frameCount; i++)
             {
-                (tileBakeParamsBuffers[i], tileBakeParamsSrvs[i]) = CreateUploadStructBuffer<TerrainTileBakeParamsGpu>(
-                    device, 1, $"Fensalir.TerrainTileBakeParams[{i}]");
+                var tbBuf = device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(tileBakeStride * (ulong)maxBakeSlicesPerFrame),
+                    ResourceStates.GenericRead);
+                tbBuf.Name = $"Fensalir.TerrainTileBakeParams[{i}]";
+                tileBakeParamsBuffers[i] = tbBuf;
+                for (var s = 0; s < maxBakeSlicesPerFrame; s++)
+                {
+                    tileBakeParamsSrvs[i * maxBakeSlicesPerFrame + s] = bindless.AllocateSrv(tbBuf, new ShaderResourceViewDescription
+                    {
+                        Format = Format.Unknown,
+                        ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                        Shader4ComponentMapping = ShaderComponentMapping.Default,
+                        Buffer = new BufferShaderResourceView
+                        {
+                            FirstElement = (uint)s,
+                            NumElements = 1,
+                            StructureByteStride = (uint)tileBakeStride,
+                        },
+                    });
+                }
+
                 (brushBuffers[i], brushSrvs[i]) = CreateUploadStructBuffer<TerrainBrushGpu>(
-                    device, MaxBrushes, $"Fensalir.TerrainBrushes[{i}]");
+                    device, (uint)BrushCapacityPerFrame, $"Fensalir.TerrainBrushes[{i}]");
 
                 var surfaceBuf = device.CreateCommittedResource(
                     HeapType.Upload,
@@ -358,8 +395,27 @@ public sealed unsafe class TerrainPass : IDisposable
                 for (uint mip = 0; mip < LeadrMipCount; mip++)
                 {
                     var idx = i * (int)LeadrMipCount + (int)mip;
-                    (leadrParamsBuffers[idx], leadrParamsSrvs[idx]) = CreateUploadStructBuffer<TerrainLeadrBakeParamsGpu>(
-                        device, 1, $"Fensalir.TerrainLeadrParams[{i},{mip}]");
+                    var lbBuf = device.CreateCommittedResource(
+                        HeapType.Upload,
+                        ResourceDescription.Buffer(leadrStride * (ulong)maxBakeSlicesPerFrame),
+                        ResourceStates.GenericRead);
+                    lbBuf.Name = $"Fensalir.TerrainLeadrParams[{i},{mip}]";
+                    leadrParamsBuffers[idx] = lbBuf;
+                    for (var s = 0; s < maxBakeSlicesPerFrame; s++)
+                    {
+                        leadrParamsSrvs[idx * maxBakeSlicesPerFrame + s] = bindless.AllocateSrv(lbBuf, new ShaderResourceViewDescription
+                        {
+                            Format = Format.Unknown,
+                            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Buffer,
+                            Shader4ComponentMapping = ShaderComponentMapping.Default,
+                            Buffer = new BufferShaderResourceView
+                            {
+                                FirstElement = (uint)s,
+                                NumElements = 1,
+                                StructureByteStride = (uint)leadrStride,
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -391,20 +447,41 @@ public sealed unsafe class TerrainPass : IDisposable
             throw new ArgumentOutOfRangeException(nameof(brushes), brushes.Length, $"MaxBrushes is {MaxBrushes}.");
         }
 
+        var bakeSlice = tileBakeSliceCursors[frameSlotIndex];
+        if (bakeSlice >= maxBakeSlicesPerFrame)
+        {
+            throw new InvalidOperationException(
+                $"TerrainPass tile-bake slice capacity exceeded on frame slot {frameSlotIndex}: " +
+                $"cursor={bakeSlice}, maxBakeSlicesPerFrame={maxBakeSlicesPerFrame}. " +
+                $"Call BeginFrame(frameSlotIndex) once per frame slot or construct TerrainPass with a larger maxBakeSlicesPerFrame.");
+        }
+
+        var brushStart = brushCursors[frameSlotIndex];
+        if (brushes.Length > BrushCapacityPerFrame - brushStart)
+        {
+            throw new InvalidOperationException(
+                $"TerrainPass brush buffer capacity exceeded on frame slot {frameSlotIndex}: " +
+                $"requested {brushes.Length} at cursor {brushStart}, capacity={BrushCapacityPerFrame}. " +
+                $"Call BeginFrame(frameSlotIndex) once per frame slot.");
+        }
+
+        tileBakeSliceCursors[frameSlotIndex] = bakeSlice + 1;
+        brushCursors[frameSlotIndex] = brushStart + brushes.Length;
+
         var paramsData = new TerrainTileBakeParamsGpu
         {
             TileOriginAndSpan = new Vector4(tileOriginXz.X, tileOriginXz.Y, tileSize, innerSpan),
             BaseColorAndGutter = new Vector4(clearAlbedoLinear.X, clearAlbedoLinear.Y, clearAlbedoLinear.Z, gutterStart),
             DemInfo = demInfo ?? new Vector4(0f, 0f, tileSize, 0f),
-            BrushStart = 0u,
+            BrushStart = (uint)brushStart,
             BrushCount = (uint)brushes.Length,
             TexSize = DeltaTexSize,
             IsSion = isSion ? 1u : 0u,
         };
-        WriteUpload(tileBakeParamsBuffers[frameSlotIndex]!, paramsData);
+        WriteUploadAt(tileBakeParamsBuffers[frameSlotIndex]!, bakeSlice, paramsData);
         if (brushes.Length > 0)
         {
-            WriteUploadSpan(brushBuffers[frameSlotIndex]!, brushes);
+            WriteUploadSpanAt(brushBuffers[frameSlotIndex]!, brushStart, brushes);
         }
 
         deltaHeightTex!.Transition(commandList, ResourceStates.UnorderedAccess);
@@ -416,7 +493,7 @@ public sealed unsafe class TerrainPass : IDisposable
 
         var rc = new TileBakeRootConstants
         {
-            ParamsSrv = tileBakeParamsSrvs[frameSlotIndex].Index,
+            ParamsSrv = tileBakeParamsSrvs[frameSlotIndex * maxBakeSlicesPerFrame + bakeSlice].Index,
             BrushBufferSrv = brushSrvs[frameSlotIndex].Index,
             BaseDemSrv = (baseDemSrv ?? BindlessSrv.Invalid).Index,
             DeltaHeightUav = deltaHeightUav.Index,
@@ -447,6 +524,16 @@ public sealed unsafe class TerrainPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
+        var leadrBakeSlice = leadrBakeSliceCursors[frameSlotIndex];
+        if (leadrBakeSlice >= maxBakeSlicesPerFrame)
+        {
+            throw new InvalidOperationException(
+                $"TerrainPass LEADR-bake slice capacity exceeded on frame slot {frameSlotIndex}: " +
+                $"cursor={leadrBakeSlice}, maxBakeSlicesPerFrame={maxBakeSlicesPerFrame}. " +
+                $"Call BeginFrame(frameSlotIndex) once per frame slot or construct TerrainPass with a larger maxBakeSlicesPerFrame.");
+        }
+        leadrBakeSliceCursors[frameSlotIndex] = leadrBakeSlice + 1;
+
         leadrM1Tex!.Transition(commandList, ResourceStates.UnorderedAccess);
         leadrM2Tex!.Transition(commandList, ResourceStates.UnorderedAccess);
 
@@ -472,11 +559,11 @@ public sealed unsafe class TerrainPass : IDisposable
                 SubSamples = Math.Max(1u, subSamples),
                 IsOuterAlps = isOuterAlps ? 1u : 0u,
             };
-            WriteUpload(leadrParamsBuffers[bufIdx]!, p);
+            WriteUploadAt(leadrParamsBuffers[bufIdx]!, leadrBakeSlice, p);
 
             var rc = new LeadrBakeRootConstants
             {
-                ParamsSrv = leadrParamsSrvs[bufIdx].Index,
+                ParamsSrv = leadrParamsSrvs[bufIdx * maxBakeSlicesPerFrame + leadrBakeSlice].Index,
                 SrcDemSrv = baseDemSrv.Index,
                 SrcMaskSrv = (srcMaskSrv ?? BindlessSrv.Invalid).Index,
                 SrcM1Uav = mip == 0 ? BindlessSrv.Invalid.Index : leadrM1MipUavs[mip - 1].Index,
@@ -508,6 +595,9 @@ public sealed unsafe class TerrainPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
         surfaceSliceCursors[frameSlotIndex] = 0;
+        tileBakeSliceCursors[frameSlotIndex] = 0;
+        brushCursors[frameSlotIndex] = 0;
+        leadrBakeSliceCursors[frameSlotIndex] = 0;
     }
 
     public void RecordDepthPrepass(
@@ -516,17 +606,16 @@ public sealed unsafe class TerrainPass : IDisposable
         PbrMeshPass pbrPass,
         in TerrainSurfaceParamsGpu surfaceParams,
         bool clearDepth = false,
-        int tileSlice = 0)
+        int? tileSlice = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
-        ArgumentOutOfRangeException.ThrowIfNegative(tileSlice);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(tileSlice, maxSurfaceSlicesPerFrame);
 
-        WriteUploadAt(surfaceParamsBuffers[frameSlotIndex]!, tileSlice, surfaceParams);
-        EmitDepthPrepassDraws(commandList, frameSlotIndex, pbrPass, clearDepth, tileSlice, 1);
+        var resolvedSlice = ResolveSingleSurfaceSlice(frameSlotIndex, tileSlice);
+        WriteUploadAt(surfaceParamsBuffers[frameSlotIndex]!, resolvedSlice, surfaceParams);
+        EmitDepthPrepassDraws(commandList, frameSlotIndex, pbrPass, clearDepth, resolvedSlice, 1);
     }
 
     /// <summary>
@@ -567,17 +656,16 @@ public sealed unsafe class TerrainPass : IDisposable
         in TerrainSurfaceParamsGpu surfaceParams,
         bool useDepthPrepassReadOnly = false,
         bool clearRenderTargets = false,
-        int tileSlice = 0)
+        int? tileSlice = null)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
-        ArgumentOutOfRangeException.ThrowIfNegative(tileSlice);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(tileSlice, maxSurfaceSlicesPerFrame);
 
-        WriteUploadAt(surfaceParamsBuffers[frameSlotIndex]!, tileSlice, surfaceParams);
-        EmitSurfaceDraws(commandList, frameSlotIndex, pbrPass, useDepthPrepassReadOnly, clearRenderTargets, tileSlice, 1);
+        var resolvedSlice = ResolveSingleSurfaceSlice(frameSlotIndex, tileSlice);
+        WriteUploadAt(surfaceParamsBuffers[frameSlotIndex]!, resolvedSlice, surfaceParams);
+        EmitSurfaceDraws(commandList, frameSlotIndex, pbrPass, useDepthPrepassReadOnly, clearRenderTargets, resolvedSlice, 1);
     }
 
     /// <summary>
@@ -610,6 +698,21 @@ public sealed unsafe class TerrainPass : IDisposable
         var baseSlice = ReserveSurfaceSlices(frameSlotIndex, tiles.Length);
         WriteUploadSpanAt(surfaceParamsBuffers[frameSlotIndex]!, baseSlice, tiles);
         EmitSurfaceDraws(commandList, frameSlotIndex, pbrPass, useDepthPrepassReadOnly, clearRenderTargets, baseSlice, tiles.Length);
+    }
+
+    private int ResolveSingleSurfaceSlice(int frameSlotIndex, int? explicitSlice)
+    {
+        if (explicitSlice is { } slice)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(slice);
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(slice, maxSurfaceSlicesPerFrame);
+            if (slice + 1 > surfaceSliceCursors[frameSlotIndex])
+            {
+                surfaceSliceCursors[frameSlotIndex] = slice + 1;
+            }
+            return slice;
+        }
+        return ReserveSurfaceSlices(frameSlotIndex, 1);
     }
 
     private int ReserveSurfaceSlices(int frameSlotIndex, int count)
@@ -903,25 +1006,31 @@ public sealed unsafe class TerrainPass : IDisposable
         linearClampSampler = BindlessSampler.Invalid;
         anisoWrapSampler = BindlessSampler.Invalid;
 
-        for (var i = 0; i < tileBakeParamsBuffers.Length; i++)
+        for (var i = 0; i < tileBakeParamsSrvs.Length; i++)
         {
             ReleaseSrv(tileBakeParamsSrvs[i]);
             tileBakeParamsSrvs[i] = BindlessSrv.Invalid;
-            tileBakeParamsBuffers[i]?.Dispose();
+        }
+        for (var i = 0; i < tileBakeParamsBuffers.Length; i++)
+        {
+            bindless.RetireResource(tileBakeParamsBuffers[i]);
             tileBakeParamsBuffers[i] = null;
         }
         for (var i = 0; i < brushBuffers.Length; i++)
         {
             ReleaseSrv(brushSrvs[i]);
             brushSrvs[i] = BindlessSrv.Invalid;
-            brushBuffers[i]?.Dispose();
+            bindless.RetireResource(brushBuffers[i]);
             brushBuffers[i] = null;
         }
-        for (var i = 0; i < leadrParamsBuffers.Length; i++)
+        for (var i = 0; i < leadrParamsSrvs.Length; i++)
         {
             ReleaseSrv(leadrParamsSrvs[i]);
             leadrParamsSrvs[i] = BindlessSrv.Invalid;
-            leadrParamsBuffers[i]?.Dispose();
+        }
+        for (var i = 0; i < leadrParamsBuffers.Length; i++)
+        {
+            bindless.RetireResource(leadrParamsBuffers[i]);
             leadrParamsBuffers[i] = null;
         }
         for (var i = 0; i < surfaceParamsSrvs.Length; i++)
@@ -931,27 +1040,27 @@ public sealed unsafe class TerrainPass : IDisposable
         }
         for (var i = 0; i < surfaceParamsBuffers.Length; i++)
         {
-            surfaceParamsBuffers[i]?.Dispose();
+            bindless.RetireResource(surfaceParamsBuffers[i]);
             surfaceParamsBuffers[i] = null;
         }
 
-        patchVertexBuffer?.Dispose();
-        patchIndexBuffer?.Dispose();
-        deltaHeightTex?.Dispose();
-        deltaAlbedoTex?.Dispose();
-        leadrM1Tex?.Dispose();
-        leadrM2Tex?.Dispose();
+        bindless.RetireResource(patchVertexBuffer);
+        bindless.RetireResource(patchIndexBuffer);
+        bindless.RetireResource(deltaHeightTex);
+        bindless.RetireResource(deltaAlbedoTex);
+        bindless.RetireResource(leadrM1Tex);
+        bindless.RetireResource(leadrM2Tex);
 
-        tileBakePso?.Dispose();
-        leadrBakePso?.Dispose();
-        depthPrepassPso?.Dispose();
-        surfacePso?.Dispose();
-        surfacePrepassShadedPso?.Dispose();
+        bindless.RetireResource(tileBakePso);
+        bindless.RetireResource(leadrBakePso);
+        bindless.RetireResource(depthPrepassPso);
+        bindless.RetireResource(surfacePso);
+        bindless.RetireResource(surfacePrepassShadedPso);
     }
 
-    private void ReleaseSrv(BindlessSrv srv) { if (srv.IsValid) bindless.Free(srv); }
-    private void ReleaseUav(BindlessUav uav) { if (uav.IsValid) bindless.Free(uav); }
-    private void ReleaseSampler(BindlessSampler s) { if (s.IsValid) bindless.Free(s); }
+    private void ReleaseSrv(BindlessSrv srv) { if (srv.IsValid) bindless.Retire(srv); }
+    private void ReleaseUav(BindlessUav uav) { if (uav.IsValid) bindless.Retire(uav); }
+    private void ReleaseSampler(BindlessSampler s) { if (s.IsValid) bindless.Retire(s); }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct TileBakeRootConstants

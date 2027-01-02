@@ -119,6 +119,8 @@ public sealed unsafe class PostPass : IDisposable
         // Convert bloom threshold/knee into pre-exposure HDR space so bloom stays exposure-invariant.
         var safeExposure = SanitizeExposure(exposure);
         var invExp = 1.0f / safeExposure;
+        var safeThreshold = Math.Max(SanitizeFinite(bloomThreshold), 0f);
+        var safeKnee = Math.Max(SanitizeFinite(bloomKnee), 0f);
         bloomA!.Transition(commandList, ResourceStates.UnorderedAccess);
         var c0 = new BloomConstants
         {
@@ -128,8 +130,8 @@ public sealed unsafe class PostPass : IDisposable
             OutWidth = bloomWidth,
             OutHeight = bloomHeight,
             Mode = 0,
-            Threshold = bloomThreshold * invExp,
-            Knee = bloomKnee * invExp,
+            Threshold = safeThreshold * invExp,
+            Knee = safeKnee * invExp,
         };
         commandList.SetComputeRoot32BitConstants(0, 8, &c0, 0);
         commandList.Dispatch(groupsX, groupsY, 1);

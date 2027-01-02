@@ -838,19 +838,24 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         if (wroteContrib)
         {
             float4 prev = hdrUav[fullPx];
-            hdrUav[fullPx] = float4(prev.rgb + outContrib, prev.a);
+            float3 sumRgb = prev.rgb + outContrib;
+            float3 safeRgb = all(isfinite(sumRgb)) ? clamp(sumRgb, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+            hdrUav[fullPx] = float4(safeRgb, prev.a);
         }
     }
     else if (p.OutputMode == 1u)
     {
-        hdrUav[px] = wroteContrib ? float4(outContrib, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float3 safeContrib = all(isfinite(outContrib)) ? clamp(outContrib, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+        hdrUav[px] = wroteContrib ? float4(safeContrib, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     else
     {
         if (wroteContrib)
         {
             float3 demodFactor = max(lerp(albedo, float3(1.0f, 1.0f, 1.0f), metallic), float3(0.05f, 0.05f, 0.05f));
-            hdrUav[px] = float4(outContrib / demodFactor, 1.0f);
+            float3 demod = outContrib / demodFactor;
+            float3 safeDemod = all(isfinite(demod)) ? clamp(demod, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+            hdrUav[px] = float4(safeDemod, 1.0f);
         }
         else
         {

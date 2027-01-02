@@ -21,6 +21,7 @@ public sealed unsafe class DecalPass : IDisposable
 
     private readonly BindlessHeap bindless;
     private readonly ID3D12PipelineState? drawPso;
+    private readonly ID3D12PipelineState? drawCwPso;
     private readonly BindlessSampler linearClampSampler = BindlessSampler.Invalid;
     private readonly ID3D12Resource?[] instanceBuffers;
     private readonly BindlessSrv[] instanceSrvs;
@@ -70,8 +71,11 @@ public sealed unsafe class DecalPass : IDisposable
                 "main",
                 DxcShaderCompiler.DefaultPixelProfile);
 
-            drawPso = device.CreateGraphicsPipelineState(CreateDrawPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray()));
+            drawPso = device.CreateGraphicsPipelineState(CreateDrawPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray(), frontCounterClockwise: true));
             drawPso.Name = "Fensalir.DecalPomPso";
+
+            drawCwPso = device.CreateGraphicsPipelineState(CreateDrawPsoDesc(bindless.RootSignature, vs.ToArray(), ps.ToArray(), frontCounterClockwise: false));
+            drawCwPso.Name = "Fensalir.DecalPomCwPso";
 
             linearClampSampler = bindless.AllocateSampler(SamplerDescription.LinearClamp);
 
@@ -109,7 +113,8 @@ public sealed unsafe class DecalPass : IDisposable
     private static GraphicsPipelineStateDescription CreateDrawPsoDesc(
         ID3D12RootSignature rootSignature,
         byte[] vsBytecode,
-        byte[] psBytecode)
+        byte[] psBytecode,
+        bool frontCounterClockwise = true)
     {
         var blend = BlendDescription.Opaque;
         blend.RenderTarget[0] = new RenderTargetBlendDescription
@@ -141,7 +146,7 @@ public sealed unsafe class DecalPass : IDisposable
             {
                 FillMode = FillMode.Solid,
                 CullMode = CullMode.Back,
-                FrontCounterClockwise = true,
+                FrontCounterClockwise = frontCounterClockwise,
                 DepthClipEnable = true,
             },
             DepthStencilState = depth,
@@ -196,13 +201,46 @@ public sealed unsafe class DecalPass : IDisposable
         }
 
         var stride = Unsafe.SizeOf<DecalInstanceGpu>();
+        var ccwCount = 0u;
+        var cwCount = 0u;
+        for (var i = 0; i < (int)count; i++)
+        {
+            if (instances[i].World.GetDeterminant() < 0f)
+            {
+                cwCount++;
+            }
+            else
+            {
+                ccwCount++;
+            }
+        }
+
         var buf = instanceBuffers[frameSlotIndex]!;
         var mapped = buf.Map<byte>(0, (int)maxDecals * stride);
         try
         {
             var dst = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, DecalInstanceGpu>(
                 mapped.Slice((int)baseInstance * stride, (int)count * stride));
-            instances[..(int)count].CopyTo(dst);
+            if (ccwCount == 0u || cwCount == 0u)
+            {
+                instances[..(int)count].CopyTo(dst);
+            }
+            else
+            {
+                var ccwCursor = 0;
+                var cwCursor = (int)ccwCount;
+                for (var i = 0; i < (int)count; i++)
+                {
+                    if (instances[i].World.GetDeterminant() < 0f)
+                    {
+                        dst[cwCursor++] = instances[i];
+                    }
+                    else
+                    {
+                        dst[ccwCursor++] = instances[i];
+                    }
+                }
+            }
         }
         finally
         {
@@ -219,7 +257,6 @@ public sealed unsafe class DecalPass : IDisposable
 
         commandList.SetDescriptorHeaps(2, [bindless.ResourceHeap, bindless.SamplerHeap]);
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
-        commandList.SetPipelineState(drawPso!);
         commandList.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
         commandList.SetGraphicsRoot32BitConstant(0, frameCameraSrv.Index, 0);
@@ -233,9 +270,20 @@ public sealed unsafe class DecalPass : IDisposable
         commandList.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(normalDepth), 8);
         commandList.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(defaultDepthScale), 9);
         commandList.SetGraphicsRoot32BitConstant(0, BitConverter.SingleToUInt32Bits(heatEmissionEnergy), 10);
-        commandList.SetGraphicsRoot32BitConstant(0, baseInstance, 11);
 
-        commandList.DrawInstanced(6, count, 0, 0);
+        if (ccwCount > 0u)
+        {
+            commandList.SetPipelineState(drawPso!);
+            commandList.SetGraphicsRoot32BitConstant(0, baseInstance, 11);
+            commandList.DrawInstanced(6, ccwCount, 0, 0);
+        }
+
+        if (cwCount > 0u)
+        {
+            commandList.SetPipelineState(drawCwPso!);
+            commandList.SetGraphicsRoot32BitConstant(0, baseInstance + ccwCount, 11);
+            commandList.DrawInstanced(6, cwCount, 0, 0);
+        }
     }
 
     public void Dispose()
@@ -246,13 +294,21 @@ public sealed unsafe class DecalPass : IDisposable
         }
         disposed = true;
 
-        if (linearClampSampler.IsValid) bindless.Free(linearClampSampler);
+        if (linearClampSampler.IsValid)
+        {
+            bindless.Retire(linearClampSampler);
+        }
         for (var i = 0; i < instanceSrvs.Length; i++)
         {
-            if (instanceSrvs[i].IsValid) bindless.Free(instanceSrvs[i]);
-            instanceBuffers[i]?.Dispose();
+            if (instanceSrvs[i].IsValid)
+            {
+                bindless.Retire(instanceSrvs[i]);
+                instanceSrvs[i] = BindlessSrv.Invalid;
+            }
+            bindless.RetireResource(instanceBuffers[i]);
             instanceBuffers[i] = null;
         }
-        drawPso?.Dispose();
+        bindless.RetireResource(drawCwPso);
+        bindless.RetireResource(drawPso);
     }
 }

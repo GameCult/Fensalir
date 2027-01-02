@@ -301,7 +301,7 @@ PsOut main(PsIn input)
 
     // Procedural biplanar rock / turf / sand / snow splat matching RtD palette
     float slopeSteep = saturate(1.0f - worldNormal.y);
-    float sideW = smoothstep(0.78f, 0.48f, worldNormal.y);
+    float sideW = 1.0f - smoothstep(0.48f, 0.78f, worldNormal.y);
     float macroN = fbm3(wp.xz * 0.045f);
     float detailN = fbm3(wp.xz * 0.55f);
     float microGrit = valueNoise(wp.xz * 3.8f);

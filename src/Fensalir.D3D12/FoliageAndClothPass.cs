@@ -29,8 +29,11 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
     private readonly int frameCount;
 
     private readonly ID3D12PipelineState? barkPso;
+    private readonly ID3D12PipelineState? barkCwPso;
     private readonly ID3D12PipelineState? barkPrepassShadedPso;
+    private readonly ID3D12PipelineState? barkPrepassShadedCwPso;
     private readonly ID3D12PipelineState? barkDepthPso;
+    private readonly ID3D12PipelineState? barkDepthCwPso;
 
     private readonly ID3D12PipelineState? leavesPso;
     private readonly ID3D12PipelineState? leavesPrepassShadedPso;
@@ -67,6 +70,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
     private readonly int[] paramCursors;
     private readonly int[] instanceCursors;
     private readonly FoliageBatchSlice[] lastSlices;
+    private readonly bool[] barkInstanceMirrored;
 
     private readonly List<FoliageMeshHandle> ownedMeshes = [];
     private bool disposed;
@@ -99,6 +103,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         paramCursors = new int[frameCount * CategoryCount];
         instanceCursors = new int[frameCount * CategoryCount];
         lastSlices = new FoliageBatchSlice[frameCount * CategoryCount];
+        barkInstanceMirrored = new bool[frameCount * DefaultMaxInstancesPerCategory];
         Array.Fill(paramSrvs, BindlessSrv.Invalid);
         Array.Fill(instanceSrvs, BindlessSrv.Invalid);
 
@@ -122,9 +127,12 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
             var flagPs = compiler.LoadOrCompile(Path.Combine(shaderDir, "FlagCloth.ps.hlsl"), "main", DxcShaderCompiler.DefaultPixelProfile).ToArray();
 
             // Fresh GraphicsPipelineStateDescription per PSO (never alias!)
-            barkPso = CreateMrtPso(barkVs, barkPs, CullMode.Back, writeDepth: true, "Fensalir.TreeBarkPso");
-            barkPrepassShadedPso = CreateMrtPso(barkVs, barkPs, CullMode.Back, writeDepth: false, "Fensalir.TreeBarkPrepassShadedPso");
-            barkDepthPso = CreateDepthPso(barkVs, null, CullMode.Back, "Fensalir.TreeBarkDepthPso");
+            barkPso = CreateMrtPso(barkVs, barkPs, CullMode.Back, writeDepth: true, "Fensalir.TreeBarkPso", frontCounterClockwise: true);
+            barkCwPso = CreateMrtPso(barkVs, barkPs, CullMode.Back, writeDepth: true, "Fensalir.TreeBarkCwPso", frontCounterClockwise: false);
+            barkPrepassShadedPso = CreateMrtPso(barkVs, barkPs, CullMode.Back, writeDepth: false, "Fensalir.TreeBarkPrepassShadedPso", frontCounterClockwise: true);
+            barkPrepassShadedCwPso = CreateMrtPso(barkVs, barkPs, CullMode.Back, writeDepth: false, "Fensalir.TreeBarkPrepassShadedCwPso", frontCounterClockwise: false);
+            barkDepthPso = CreateDepthPso(barkVs, null, CullMode.Back, "Fensalir.TreeBarkDepthPso", frontCounterClockwise: true);
+            barkDepthCwPso = CreateDepthPso(barkVs, null, CullMode.Back, "Fensalir.TreeBarkDepthCwPso", frontCounterClockwise: false);
 
             leavesPso = CreateMrtPso(leavesVs, leavesPs, CullMode.None, writeDepth: true, "Fensalir.TreeLeavesPso");
             leavesPrepassShadedPso = CreateMrtPso(leavesVs, leavesPs, CullMode.None, writeDepth: false, "Fensalir.TreeLeavesPrepassShadedPso");
@@ -267,7 +275,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         cmd.SetGraphicsRootSignature(bindless.RootSignature);
 
         if (barkMesh is not null && barkCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, BarkSlot, barkDepthPso!, barkMesh, ResolveSlice(frameSlotIndex, BarkSlot, barkCount), barkAlbedoSrv, barkNormalSrv);
+            DrawBarkCategory(cmd, frameSlotIndex, pbrPass, barkDepthPso!, barkDepthCwPso!, barkMesh, ResolveSlice(frameSlotIndex, BarkSlot, barkCount));
         if (leafMesh is not null && leafCount > 0)
             DrawCategory(cmd, frameSlotIndex, pbrPass, LeavesSlot, leavesDepthMaskPso!, leafMesh, ResolveSlice(frameSlotIndex, LeavesSlot, leafCount), leafAlbedoSrv, BindlessSrv.Invalid);
         if (impostorMesh is not null && impostorCount > 0)
@@ -305,7 +313,14 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         cmd.SetGraphicsRootSignature(bindless.RootSignature);
 
         if (barkMesh is not null && barkCount > 0)
-            DrawCategory(cmd, frameSlotIndex, pbrPass, BarkSlot, useDepthPrepassReadOnly ? barkPrepassShadedPso! : barkPso!, barkMesh, ResolveSlice(frameSlotIndex, BarkSlot, barkCount), barkAlbedoSrv, barkNormalSrv);
+            DrawBarkCategory(
+                cmd,
+                frameSlotIndex,
+                pbrPass,
+                useDepthPrepassReadOnly ? barkPrepassShadedPso! : barkPso!,
+                useDepthPrepassReadOnly ? barkPrepassShadedCwPso! : barkCwPso!,
+                barkMesh,
+                ResolveSlice(frameSlotIndex, BarkSlot, barkCount));
         if (leafMesh is not null && leafCount > 0)
             DrawCategory(cmd, frameSlotIndex, pbrPass, LeavesSlot, useDepthPrepassReadOnly ? leavesPrepassShadedPso! : leavesPso!, leafMesh, ResolveSlice(frameSlotIndex, LeavesSlot, leafCount), leafAlbedoSrv, BindlessSrv.Invalid);
         if (impostorMesh is not null && impostorCount > 0)
@@ -326,6 +341,21 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentNullException.ThrowIfNull(flagMesh);
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var idx = frameSlotIndex * CategoryCount + FlagSlot;
+        var uploadedParams = (uint)paramCursors[idx];
+        var uploadedInstances = (uint)instanceCursors[idx];
+        if (slice.ParamsIndex >= uploadedParams ||
+            (ulong)slice.BaseInstance + slice.InstanceCount > uploadedInstances ||
+            (ulong)slice.BaseInstance + slice.InstanceCount > DefaultMaxInstancesPerCategory)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(slice),
+                slice,
+                $"Flag batch slice ({slice.ParamsIndex}, base={slice.BaseInstance}, count={slice.InstanceCount}) is out of bounds for uploaded frame {frameSlotIndex} (params={uploadedParams}, instances={uploadedInstances}, capacity={DefaultMaxInstancesPerCategory}).");
+        }
         if (slice.InstanceCount == 0)
         {
             return;
@@ -357,10 +387,72 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         DrawCategory(cmd, frameSlotIndex, pbrPass, FlagSlot, pso, flagMesh, slice, BindlessSrv.Invalid, BindlessSrv.Invalid);
     }
 
-    private FoliageBatchSlice ResolveSlice(int frameSlotIndex, int categorySlot, uint overrideCount)
+    internal FoliageBatchSlice ResolveSlice(int frameSlotIndex, int categorySlot, uint overrideCount)
     {
-        var last = lastSlices[frameSlotIndex * CategoryCount + categorySlot];
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(categorySlot);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(categorySlot, CategoryCount);
+
+        var idx = frameSlotIndex * CategoryCount + categorySlot;
+        if (paramCursors[idx] <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(overrideCount),
+                overrideCount,
+                $"FoliageAndClothPass category {categorySlot} has not been updated in frame slot {frameSlotIndex}; call Update* before Record*.");
+        }
+
+        var last = lastSlices[idx];
+        if (overrideCount > last.InstanceCount ||
+            (ulong)last.BaseInstance + overrideCount > DefaultMaxInstancesPerCategory)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(overrideCount),
+                overrideCount,
+                $"Requested instance count {overrideCount} at base {last.BaseInstance} exceeds uploaded slice count {last.InstanceCount} / capacity {DefaultMaxInstancesPerCategory}.");
+        }
+
         return new FoliageBatchSlice(last.ParamsIndex, last.BaseInstance, overrideCount);
+    }
+
+    private void DrawBarkCategory(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlotIndex,
+        PbrMeshPass pbrPass,
+        ID3D12PipelineState ccwPso,
+        ID3D12PipelineState cwPso,
+        FoliageMeshHandle mesh,
+        FoliageBatchSlice slice)
+    {
+        var mirrorBase = frameSlotIndex * DefaultMaxInstancesPerCategory;
+        var runStart = 0u;
+        while (runStart < slice.InstanceCount)
+        {
+            var isMirrored = barkInstanceMirrored[mirrorBase + (int)(slice.BaseInstance + runStart)];
+            var runEnd = runStart + 1u;
+            while (runEnd < slice.InstanceCount &&
+                   barkInstanceMirrored[mirrorBase + (int)(slice.BaseInstance + runEnd)] == isMirrored)
+            {
+                runEnd++;
+            }
+
+            var runSlice = new FoliageBatchSlice(
+                slice.ParamsIndex,
+                slice.BaseInstance + runStart,
+                runEnd - runStart);
+            DrawCategory(
+                cmd,
+                frameSlotIndex,
+                pbrPass,
+                BarkSlot,
+                isMirrored ? cwPso : ccwPso,
+                mesh,
+                runSlice,
+                barkAlbedoSrv,
+                barkNormalSrv);
+            runStart = runEnd;
+        }
     }
 
     private void DrawCategory(
@@ -425,6 +517,15 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
             var iMap = iBuf.Map<FoliageInstanceGpu>(0, DefaultMaxInstancesPerCategory);
             instances.CopyTo(iMap.Slice(baseInstance, instances.Length));
             iBuf.Unmap(0, null);
+
+            if (categorySlot == BarkSlot)
+            {
+                var mirrorBase = frameSlotIndex * DefaultMaxInstancesPerCategory + baseInstance;
+                for (var i = 0; i < instances.Length; i++)
+                {
+                    barkInstanceMirrored[mirrorBase + i] = instances[i].Model.GetDeterminant() < 0f;
+                }
+            }
         }
 
         paramCursors[idx] = paramOffset + 1;
@@ -434,7 +535,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         return slice;
     }
 
-    private ID3D12PipelineState CreateMrtPso(byte[] vs, byte[] ps, CullMode cullMode, bool writeDepth, string name)
+    private ID3D12PipelineState CreateMrtPso(byte[] vs, byte[] ps, CullMode cullMode, bool writeDepth, string name, bool frontCounterClockwise = true)
     {
         var depthState = DepthStencilDescription.Default;
         depthState.DepthFunc = ComparisonFunction.GreaterEqual;
@@ -451,7 +552,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
             {
                 FillMode = FillMode.Solid,
                 CullMode = cullMode,
-                FrontCounterClockwise = true,
+                FrontCounterClockwise = frontCounterClockwise,
                 DepthClipEnable = true,
             },
             DepthStencilState = depthState,
@@ -472,7 +573,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
         return pso;
     }
 
-    private ID3D12PipelineState CreateDepthPso(byte[] vs, byte[]? ps, CullMode cullMode, string name)
+    private ID3D12PipelineState CreateDepthPso(byte[] vs, byte[]? ps, CullMode cullMode, string name, bool frontCounterClockwise = true)
     {
         var depthState = DepthStencilDescription.Default;
         depthState.DepthFunc = ComparisonFunction.GreaterEqual;
@@ -489,7 +590,7 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
             {
                 FillMode = FillMode.Solid,
                 CullMode = cullMode,
-                FrontCounterClockwise = true,
+                FrontCounterClockwise = frontCounterClockwise,
                 DepthClipEnable = true,
             },
             DepthStencilState = depthState,
@@ -1015,43 +1116,46 @@ public sealed unsafe class FoliageAndClothPass : IDisposable
 
         for (var i = 0; i < paramBuffers.Length; i++)
         {
-            if (paramSrvs[i].IsValid) { bindless.Free(paramSrvs[i]); paramSrvs[i] = BindlessSrv.Invalid; }
-            paramBuffers[i]?.Dispose();
+            if (paramSrvs[i].IsValid) { bindless.Retire(paramSrvs[i]); paramSrvs[i] = BindlessSrv.Invalid; }
+            bindless.RetireResource(paramBuffers[i]);
             paramBuffers[i] = null;
         }
         for (var i = 0; i < instanceBuffers.Length; i++)
         {
-            if (instanceSrvs[i].IsValid) { bindless.Free(instanceSrvs[i]); instanceSrvs[i] = BindlessSrv.Invalid; }
-            instanceBuffers[i]?.Dispose();
+            if (instanceSrvs[i].IsValid) { bindless.Retire(instanceSrvs[i]); instanceSrvs[i] = BindlessSrv.Invalid; }
+            bindless.RetireResource(instanceBuffers[i]);
             instanceBuffers[i] = null;
         }
 
-        if (barkAlbedoSrv.IsValid) { bindless.Free(barkAlbedoSrv); barkAlbedoSrv = BindlessSrv.Invalid; }
-        if (barkNormalSrv.IsValid) { bindless.Free(barkNormalSrv); barkNormalSrv = BindlessSrv.Invalid; }
-        if (leafAlbedoSrv.IsValid) { bindless.Free(leafAlbedoSrv); leafAlbedoSrv = BindlessSrv.Invalid; }
-        if (impostorAlbedoSrv.IsValid) { bindless.Free(impostorAlbedoSrv); impostorAlbedoSrv = BindlessSrv.Invalid; }
-        if (impostorNormalSrv.IsValid) { bindless.Free(impostorNormalSrv); impostorNormalSrv = BindlessSrv.Invalid; }
+        if (barkAlbedoSrv.IsValid) { bindless.Retire(barkAlbedoSrv); barkAlbedoSrv = BindlessSrv.Invalid; }
+        if (barkNormalSrv.IsValid) { bindless.Retire(barkNormalSrv); barkNormalSrv = BindlessSrv.Invalid; }
+        if (leafAlbedoSrv.IsValid) { bindless.Retire(leafAlbedoSrv); leafAlbedoSrv = BindlessSrv.Invalid; }
+        if (impostorAlbedoSrv.IsValid) { bindless.Retire(impostorAlbedoSrv); impostorAlbedoSrv = BindlessSrv.Invalid; }
+        if (impostorNormalSrv.IsValid) { bindless.Retire(impostorNormalSrv); impostorNormalSrv = BindlessSrv.Invalid; }
 
-        barkAlbedoTex?.Dispose();
-        barkNormalTex?.Dispose();
-        leafAlbedoTex?.Dispose();
-        impostorAlbedoTex?.Dispose();
-        impostorNormalTex?.Dispose();
+        bindless.RetireResource(barkAlbedoTex);
+        bindless.RetireResource(barkNormalTex);
+        bindless.RetireResource(leafAlbedoTex);
+        bindless.RetireResource(impostorAlbedoTex);
+        bindless.RetireResource(impostorNormalTex);
 
-        if (linearClampSampler.IsValid) { bindless.Free(linearClampSampler); linearClampSampler = BindlessSampler.Invalid; }
-        if (linearWrapSampler.IsValid) { bindless.Free(linearWrapSampler); linearWrapSampler = BindlessSampler.Invalid; }
+        if (linearClampSampler.IsValid) { bindless.Retire(linearClampSampler); linearClampSampler = BindlessSampler.Invalid; }
+        if (linearWrapSampler.IsValid) { bindless.Retire(linearWrapSampler); linearWrapSampler = BindlessSampler.Invalid; }
 
-        barkPso?.Dispose();
-        barkPrepassShadedPso?.Dispose();
-        barkDepthPso?.Dispose();
-        leavesPso?.Dispose();
-        leavesPrepassShadedPso?.Dispose();
-        leavesDepthMaskPso?.Dispose();
-        impostorPso?.Dispose();
-        impostorPrepassShadedPso?.Dispose();
-        impostorDepthMaskPso?.Dispose();
-        flagPso?.Dispose();
-        flagPrepassShadedPso?.Dispose();
-        flagDepthPso?.Dispose();
+        bindless.RetireResource(barkCwPso);
+        bindless.RetireResource(barkPso);
+        bindless.RetireResource(barkPrepassShadedCwPso);
+        bindless.RetireResource(barkPrepassShadedPso);
+        bindless.RetireResource(barkDepthCwPso);
+        bindless.RetireResource(barkDepthPso);
+        bindless.RetireResource(leavesPso);
+        bindless.RetireResource(leavesPrepassShadedPso);
+        bindless.RetireResource(leavesDepthMaskPso);
+        bindless.RetireResource(impostorPso);
+        bindless.RetireResource(impostorPrepassShadedPso);
+        bindless.RetireResource(impostorDepthMaskPso);
+        bindless.RetireResource(flagPso);
+        bindless.RetireResource(flagPrepassShadedPso);
+        bindless.RetireResource(flagDepthPso);
     }
 }

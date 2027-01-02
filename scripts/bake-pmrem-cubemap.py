@@ -230,7 +230,7 @@ def write_dds(path: Path, mip_faces: list[list[np.ndarray]]) -> None:
     payload = bytearray(dds_header(base_size, base_size, len(mip_faces)))
     for face in range(6):
         for mip in mip_faces:
-            rgb = np.maximum(mip[face], 0.0).astype(np.float16)
+            rgb = np.clip(np.nan_to_num(mip[face], nan=0.0, posinf=65504.0, neginf=0.0), 0.0, 65504.0).astype(np.float16)
             alpha = np.ones(rgb.shape[:2] + (1,), dtype=np.float16)
             payload.extend(np.concatenate([rgb, alpha], axis=-1).tobytes())
     path.parent.mkdir(parents=True, exist_ok=True)

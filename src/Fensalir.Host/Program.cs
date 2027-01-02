@@ -161,7 +161,7 @@ public static class FensalirHost
             enableDebugLayer: false,
             enableGpuBasedValidation: enableGbv);
         using var bindless = new BindlessHeap(device.Device);
-        using var frameRing = new FrameRing(device.Device);
+        using var frameRing = new FrameRing(device.Device, bindless: bindless);
         using var asyncCompute = new AsyncComputeQueue(
             device.Device,
             device.ComputeQueue,
@@ -245,7 +245,7 @@ public static class FensalirHost
             enableDebugLayer: true,
             enableGpuBasedValidation: enableGbv);
         using var bindless = new BindlessHeap(device.Device);
-        using var frameRing = new FrameRing(device.Device);
+        using var frameRing = new FrameRing(device.Device, bindless: bindless);
         using var asyncCompute = new AsyncComputeQueue(
             device.Device,
             device.ComputeQueue,

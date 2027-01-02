@@ -12,17 +12,34 @@ public sealed class FrameRing : IDisposable
     public const int DefaultFrameCount = 3;
     public const int DefaultUploadBytesPerFrame = 4 * 1024 * 1024;
 
+    private readonly ID3D12Device device;
+    private readonly BindlessHeap? bindless;
+    private readonly TimeSpan fenceWaitTimeout;
     private readonly FrameSlot[] slots;
     private readonly ID3D12Fence frameFence;
     private readonly AutoResetEvent frameEvent = new(false);
     private ulong nextFenceValue = 1;
     private ulong totalFramesBegun;
+    private bool disposed;
 
     public FrameRing(
         ID3D12Device device,
         int frameCount = DefaultFrameCount,
-        int uploadBytesPerFrame = DefaultUploadBytesPerFrame)
+        int uploadBytesPerFrame = DefaultUploadBytesPerFrame,
+        BindlessHeap? bindless = null,
+        TimeSpan? fenceWaitTimeout = null)
     {
+        this.device = device ?? throw new ArgumentNullException(nameof(device));
+        this.bindless = bindless;
+        this.fenceWaitTimeout = fenceWaitTimeout ?? FensalirDevice.DefaultFenceWaitTimeout;
+        if (this.fenceWaitTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(fenceWaitTimeout),
+                fenceWaitTimeout,
+                "Fence wait timeout must be positive.");
+        }
+
         if (frameCount < 2)
         {
             throw new ArgumentOutOfRangeException(nameof(frameCount), "FrameRing requires at least 2 slots.");
@@ -33,16 +50,32 @@ public sealed class FrameRing : IDisposable
         frameFence = device.CreateFence(0, FenceFlags.None);
         frameFence.Name = "Fensalir.FrameRingFence";
 
-        for (var i = 0; i < frameCount; i++)
+        try
         {
-            var directAllocator = device.CreateCommandAllocator(CommandListType.Direct);
-            directAllocator.Name = $"Fensalir.DirectAllocator[{i}]";
+            for (var i = 0; i < frameCount; i++)
+            {
+                var directAllocator = device.CreateCommandAllocator(CommandListType.Direct);
+                directAllocator.Name = $"Fensalir.DirectAllocator[{i}]";
 
-            var computeAllocator = device.CreateCommandAllocator(CommandListType.Compute);
-            computeAllocator.Name = $"Fensalir.ComputeAllocator[{i}]";
+                var computeAllocator = device.CreateCommandAllocator(CommandListType.Compute);
+                computeAllocator.Name = $"Fensalir.ComputeAllocator[{i}]";
 
-            var upload = new D3D12UploadRing(device, uploadBytesPerFrame, $"Fensalir.UploadRing[{i}]");
-            slots[i] = new FrameSlot(i, directAllocator, computeAllocator, upload);
+                var upload = new D3D12UploadRing(device, uploadBytesPerFrame, $"Fensalir.UploadRing[{i}]");
+                slots[i] = new FrameSlot(i, directAllocator, computeAllocator, upload);
+            }
+
+            bindless?.AttachRetirementOwner();
+        }
+        catch
+        {
+            foreach (var slot in slots)
+            {
+                slot?.Dispose();
+            }
+
+            frameFence.Dispose();
+            frameEvent.Dispose();
+            throw;
         }
     }
 
@@ -56,26 +89,41 @@ public sealed class FrameRing : IDisposable
 
     /// <summary>
     /// Advances to the next ring slot, waiting ONLY for that specific slot's prior GPU submission
-    /// if it is still in flight, then resets its allocators and upload ring.
+    /// if it is still in flight, then drains completed retirements and resets its allocators and upload ring.
     /// </summary>
     public FrameSlot BeginFrame()
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
+
         CurrentSlotIndex = (int)(totalFramesBegun % (ulong)FrameCount);
         var slot = slots[CurrentSlotIndex];
 
-        if (slot.FenceValue != 0 && frameFence.CompletedValue < slot.FenceValue)
+        if (slot.FenceValue != 0)
         {
-            frameFence.SetEventOnCompletion(slot.FenceValue, frameEvent);
-            frameEvent.WaitOne();
+            FensalirDevice.WaitForFenceBounded(
+                device,
+                frameFence,
+                slot.FenceValue,
+                frameEvent,
+                fenceWaitTimeout,
+                $"FrameRing.BeginFrame(slot={CurrentSlotIndex}, direct)");
         }
 
-        if (slot.ComputeFence is not null &&
-            slot.ComputeFenceValue != 0 &&
-            slot.ComputeFence.CompletedValue < slot.ComputeFenceValue)
+        if (slot.ComputeFence is not null && slot.ComputeFenceValue != 0)
         {
-            slot.ComputeFence.SetEventOnCompletion(slot.ComputeFenceValue, frameEvent);
-            frameEvent.WaitOne();
+            FensalirDevice.WaitForFenceBounded(
+                device,
+                slot.ComputeFence,
+                slot.ComputeFenceValue,
+                frameEvent,
+                fenceWaitTimeout,
+                $"FrameRing.BeginFrame(slot={CurrentSlotIndex}, compute)");
         }
+
+        slot.ComputeFence = null;
+        slot.ComputeFenceValue = 0;
+
+        bindless?.DrainCompletedRetirements(frameFence.CompletedValue);
 
         slot.DirectAllocator.Reset();
         slot.ComputeAllocator.Reset();
@@ -89,25 +137,44 @@ public sealed class FrameRing : IDisposable
     /// </summary>
     public ulong EndFrame(ID3D12CommandQueue directQueue)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(directQueue);
+
         var value = nextFenceValue++;
         directQueue.Signal(frameFence, value);
-        slots[CurrentSlotIndex].FenceValue = value;
+        var slot = slots[CurrentSlotIndex];
+        slot.FenceValue = value;
+        bindless?.SealPendingRetirements(value, slot.ComputeFence, slot.ComputeFenceValue);
         return value;
     }
 
     public void WaitForFenceValue(ulong fenceValue)
     {
-        if (fenceValue == 0 || frameFence.CompletedValue >= fenceValue)
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (fenceValue == 0)
         {
             return;
         }
 
-        frameFence.SetEventOnCompletion(fenceValue, frameEvent);
-        frameEvent.WaitOne();
+        FensalirDevice.WaitForFenceBounded(
+            device,
+            frameFence,
+            fenceValue,
+            frameEvent,
+            fenceWaitTimeout,
+            $"FrameRing.WaitForFenceValue({fenceValue})");
     }
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        bindless?.DetachRetirementOwner();
+
         foreach (var slot in slots)
         {
             slot.Dispose();

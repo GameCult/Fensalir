@@ -74,6 +74,18 @@ float3 SanitizeObbVelocity(float3 v)
     }
     if (maxComp > 120.0f)
     {
+        // Pre-scale extreme values (> 1e18) before dividing by maxComp so DXC's rcp(maxComp)
+        // never underflows into float32 denormals (< 1.175e-38) and flushes to zero under D3D12 FTZ.
+        if (maxComp > 1e18f)
+        {
+            v *= 1e-18f;
+            maxComp *= 1e-18f;
+        }
+        if (maxComp > 1e18f)
+        {
+            v *= 1e-18f;
+            maxComp *= 1e-18f;
+        }
         float3 scaled = v / maxComp;
         float len = length(scaled);
         v = (len > 1e-6f) ? (scaled * (120.0f / len)) : float3(0.0f, 0.0f, 0.0f);

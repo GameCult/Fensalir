@@ -444,27 +444,62 @@ public sealed class SparseFluidBrickManager
         for (var i = 0; i < injectors.Length; i++)
         {
             ref readonly var inj = ref injectors[i];
-            if (inj.Radius <= 0f)
+            if (!float.IsFinite(inj.Radius) || inj.Radius <= 0f)
             {
                 continue;
             }
 
             var posA = inj.PosA;
-            var posB = (inj.Mode == SparseFluidInjectorMode.Capsule || inj.Mode == SparseFluidInjectorMode.ConeJet)
+            if (!float.IsFinite(posA.X) || !float.IsFinite(posA.Y) || !float.IsFinite(posA.Z))
+            {
+                continue;
+            }
+
+            var rawPosB = (inj.Mode == SparseFluidInjectorMode.Capsule || inj.Mode == SparseFluidInjectorMode.ConeJet)
                 ? inj.PosB
                 : posA;
+            var posB = (float.IsFinite(rawPosB.X) && float.IsFinite(rawPosB.Y) && float.IsFinite(rawPosB.Z))
+                ? rawPosB
+                : posA;
             var center = 0.5f * (posA + posB);
+            if (!float.IsFinite(center.X) || !float.IsFinite(center.Y) || !float.IsFinite(center.Z))
+            {
+                center = posA;
+                posB = posA;
+            }
 
-            var lod = SelectLod(center, inj.Radius, cameraPos, pixelAngle, inj.MinLod, inj.MaxLod);
+            var safeRadius = MathF.Min(inj.Radius, 256.0f);
+            var safeConeParam = float.IsFinite(inj.ConeParam) ? Math.Clamp(inj.ConeParam, 1.0f, 256.0f) : 1.0f;
+
+            var lod = SelectLod(center, safeRadius, cameraPos, pixelAngle, inj.MinLod, inj.MaxLod);
             var brickSize = SparseFluidConstants.BrickSizes[lod];
             var dx = SparseFluidConstants.VoxelSizes[lod];
             var padRadius = inj.Mode == SparseFluidInjectorMode.ShockShell
-                ? inj.Radius + MathF.Max(1.0f, inj.ConeParam) + dx
-                : inj.Radius + dx;
+                ? safeRadius + safeConeParam + dx
+                : safeRadius + dx;
 
-            var lookahead = inj.VelDir * (inj.Speed * lookaheadSec);
+            var lookahead = Vector3.Zero;
+            if (float.IsFinite(inj.Speed) &&
+                float.IsFinite(inj.VelDir.X) && float.IsFinite(inj.VelDir.Y) && float.IsFinite(inj.VelDir.Z))
+            {
+                var velDirSq = inj.VelDir.LengthSquared();
+                if (float.IsFinite(velDirSq) && velDirSq > 1e-12f)
+                {
+                    var clampedSpeed = Math.Clamp(inj.Speed, -120.0f, 120.0f);
+                    lookahead = (inj.VelDir / MathF.Sqrt(velDirSq)) * (clampedSpeed * lookaheadSec);
+                }
+            }
+
             var aEnd = posA + lookahead;
             var bEnd = posB + lookahead;
+            if (!float.IsFinite(aEnd.X) || !float.IsFinite(aEnd.Y) || !float.IsFinite(aEnd.Z))
+            {
+                aEnd = posA;
+            }
+            if (!float.IsFinite(bEnd.X) || !float.IsFinite(bEnd.Y) || !float.IsFinite(bEnd.Z))
+            {
+                bEnd = posB;
+            }
 
             var minW = Vector3.Min(Vector3.Min(posA, posB), Vector3.Min(aEnd, bEnd)) - new Vector3(padRadius);
             var maxW = Vector3.Max(Vector3.Max(posA, posB), Vector3.Max(aEnd, bEnd)) + new Vector3(padRadius);
@@ -472,29 +507,42 @@ public sealed class SparseFluidBrickManager
             var wMin = winMin[lod];
             var dim = SparseFluidConstants.IndirDims[lod];
 
-            var bx0 = (int)MathF.Floor((minW.X - SparseFluidConstants.WorldOrigin.X) / brickSize);
-            var by0 = (int)MathF.Floor((minW.Y - SparseFluidConstants.WorldOrigin.Y) / brickSize);
-            var bz0 = (int)MathF.Floor((minW.Z - SparseFluidConstants.WorldOrigin.Z) / brickSize);
-            var bx1 = (int)MathF.Floor((maxW.X - SparseFluidConstants.WorldOrigin.X) / brickSize);
-            var by1 = (int)MathF.Floor((maxW.Y - SparseFluidConstants.WorldOrigin.Y) / brickSize);
-            var bz1 = (int)MathF.Floor((maxW.Z - SparseFluidConstants.WorldOrigin.Z) / brickSize);
+            static int ClampFloorBrick(float coord, float origin, float size, int minInclusive, int maxInclusive)
+            {
+                var scaled = MathF.Floor((coord - origin) / size);
+                if (!float.IsFinite(scaled))
+                {
+                    return coord < origin ? minInclusive : maxInclusive;
+                }
+                if (scaled < minInclusive)
+                {
+                    return minInclusive;
+                }
+                if (scaled > maxInclusive)
+                {
+                    return maxInclusive;
+                }
+                return (int)scaled;
+            }
 
-            bx0 = Math.Max(bx0, wMin.X);
-            by0 = Math.Max(by0, wMin.Y);
-            bz0 = Math.Max(bz0, wMin.Z);
-            bx1 = Math.Min(bx1, wMin.X + dim.X - 1);
-            by1 = Math.Min(by1, wMin.Y + dim.Y - 1);
-            bz1 = Math.Min(bz1, wMin.Z + dim.Z - 1);
+            var bx0 = ClampFloorBrick(minW.X, SparseFluidConstants.WorldOrigin.X, brickSize, wMin.X, wMin.X + dim.X);
+            var by0 = ClampFloorBrick(minW.Y, SparseFluidConstants.WorldOrigin.Y, brickSize, wMin.Y, wMin.Y + dim.Y);
+            var bz0 = ClampFloorBrick(minW.Z, SparseFluidConstants.WorldOrigin.Z, brickSize, wMin.Z, wMin.Z + dim.Z);
+            var bx1 = ClampFloorBrick(maxW.X, SparseFluidConstants.WorldOrigin.X, brickSize, wMin.X - 1, wMin.X + dim.X - 1);
+            var by1 = ClampFloorBrick(maxW.Y, SparseFluidConstants.WorldOrigin.Y, brickSize, wMin.Y - 1, wMin.Y + dim.Y - 1);
+            var bz1 = ClampFloorBrick(maxW.Z, SparseFluidConstants.WorldOrigin.Z, brickSize, wMin.Z - 1, wMin.Z + dim.Z - 1);
 
             if (bx0 > bx1 || by0 > by1 || bz0 > bz1)
             {
                 continue;
             }
 
-            var hasDust = inj.Dust > 1e-4f;
+            var safeDust = float.IsFinite(inj.Dust) ? MathF.Max(0f, inj.Dust) : 0f;
+            var safeTemp = float.IsFinite(inj.Temp) ? MathF.Max(0f, inj.Temp) : 0f;
+            var hasDust = safeDust > 1e-4f;
             var tint = inj.Tint;
             var prio = inj.Priority;
-            var isHotExplosion = prio >= 200 && inj.Temp > 1.0f;
+            var isHotExplosion = prio >= 200 && safeTemp > 1.0f;
 
             // Allocate core injector bricks first so cap saturation never starves the detonation core
             for (var bz = bz0; bz <= bz1; bz++)
@@ -505,9 +553,9 @@ public sealed class SparseFluidBrickManager
                     {
                         EnsureBrickAllocated(
                             (byte)lod, bx, by, bz,
-                            prio, tint, hasDust, inj.Dust,
+                            prio, tint, hasDust, safeDust,
                             cameraPos, isInjector: true,
-                            initialTemp: isHotExplosion ? inj.Temp : 0f);
+                            initialTemp: isHotExplosion ? safeTemp : 0f);
                     }
                 }
             }

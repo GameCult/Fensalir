@@ -69,7 +69,15 @@ public sealed class Cut2aVfxPrimitiveTests
         Assert.Equal((uint)VfxPrimitiveKind.RingDisc, ring.Kind);
 
         var defaultPassed = VfxPrimitiveInstanceGpu.CreateBillboardQuad(Vector3.Zero, 1.0f, color, textureSrv: default(BindlessSrv));
-        Assert.Equal(0u, defaultPassed.TextureSrv); // default(BindlessSrv).Index == 0 (valid slot 0!), proving null -> InvalidIndex guard works.
+        Assert.False(default(BindlessSrv).IsValid);
+        Assert.Equal(BindlessSrv.InvalidIndex, default(BindlessSrv).Index);
+        Assert.Equal(BindlessSrv.InvalidIndex, defaultPassed.TextureSrv);
+
+        var slotZeroSrv = new BindlessSrv(0u);
+        Assert.True(slotZeroSrv.IsValid);
+        Assert.Equal(0u, slotZeroSrv.Index);
+        var slotZeroPassed = VfxPrimitiveInstanceGpu.CreateBillboardQuad(Vector3.Zero, 1.0f, color, textureSrv: slotZeroSrv);
+        Assert.Equal(0u, slotZeroPassed.TextureSrv);
 
         var invalidPassed = VfxPrimitiveInstanceGpu.CreateBillboardQuad(Vector3.Zero, 1.0f, color, textureSrv: BindlessSrv.Invalid);
         Assert.Equal(BindlessSrv.InvalidIndex, invalidPassed.TextureSrv);

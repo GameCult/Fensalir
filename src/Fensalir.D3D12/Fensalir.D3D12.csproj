@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Fensalir.Tests" />
+    <InternalsVisibleTo Include="Fensalir.Host" />
   </ItemGroup>
 
   <ItemGroup>

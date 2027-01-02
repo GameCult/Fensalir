@@ -191,7 +191,7 @@ public sealed unsafe class HiZPyramidPass : IDisposable
 
         if (cachedDepthSrv.IsValid)
         {
-            bindless.Free(cachedDepthSrv);
+            bindless.Retire(cachedDepthSrv);
             cachedDepthSrv = BindlessSrv.Invalid;
         }
 
@@ -298,7 +298,7 @@ public sealed unsafe class HiZPyramidPass : IDisposable
             {
                 if (perMipUavs[t][m].IsValid)
                 {
-                    bindless.Free(perMipUavs[t][m]);
+                    bindless.Retire(perMipUavs[t][m]);
                 }
             }
             perMipUavs[t] = [];
@@ -307,7 +307,7 @@ public sealed unsafe class HiZPyramidPass : IDisposable
             {
                 if (perMipSrvs[t][m].IsValid)
                 {
-                    bindless.Free(perMipSrvs[t][m]);
+                    bindless.Retire(perMipSrvs[t][m]);
                 }
             }
             perMipSrvs[t] = [];
@@ -315,12 +315,15 @@ public sealed unsafe class HiZPyramidPass : IDisposable
 
             if (fullChainSrvs[t].IsValid)
             {
-                bindless.Free(fullChainSrvs[t]);
+                bindless.Retire(fullChainSrvs[t]);
                 fullChainSrvs[t] = BindlessSrv.Invalid;
             }
 
-            textures[t]?.Dispose();
-            textures[t] = null;
+            if (textures[t] is not null)
+            {
+                bindless.RetireResource(textures[t]);
+                textures[t] = null;
+            }
         }
     }
 
@@ -334,7 +337,7 @@ public sealed unsafe class HiZPyramidPass : IDisposable
 
         if (cachedDepthSrv.IsValid)
         {
-            bindless.Free(cachedDepthSrv);
+            bindless.Retire(cachedDepthSrv);
             cachedDepthSrv = BindlessSrv.Invalid;
         }
         cachedDepthResource = null;

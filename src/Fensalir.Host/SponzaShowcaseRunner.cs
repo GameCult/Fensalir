@@ -197,7 +197,7 @@ public static class SponzaShowcaseRunner
         {
             using var device = FensalirDevice.CreateHeadless(width, height, enableDebugLayer: enableGbv, enableGpuBasedValidation: enableGbv);
             using var bindless = new BindlessHeap(device.Device);
-            using var frameRing = new FrameRing(device.Device);
+            using var frameRing = new FrameRing(device.Device, bindless: bindless, onDeviceLost: device.DeviceLostCallback);
             using var splashPass = new FensalirSplashPass(device, bindless, width, height, fontPath, frameCount: frameRing.FrameCount);
 
             var slot = frameRing.BeginFrame();
@@ -316,7 +316,7 @@ public static class SponzaShowcaseRunner
                 : FensalirDevice.CreateWindowed(window!.Handle, width, height, enableDebugLayer: options.EnableGbv, enableGpuBasedValidation: options.EnableGbv);
 
             using var bindless = new BindlessHeap(device.Device);
-            using var frameRing = new FrameRing(device.Device);
+            using var frameRing = new FrameRing(device.Device, bindless: bindless, onDeviceLost: device.DeviceLostCallback);
             ThingOverlayPass? thingPass = null;
             FensalirSplashPass? splashPass = null;
             PbrMeshPass? pbrPass = null;
@@ -392,6 +392,7 @@ public static class SponzaShowcaseRunner
                         if (curW != splashPass.Width || curH != splashPass.Height)
                         {
                             device.WaitForIdle();
+                            bindless.FlushAllRetired();
                             splashPass.Dispose();
                             splashPass = null;
                             device.Resize(curW, curH);

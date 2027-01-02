@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Numerics;
+using Microsoft.Win32.SafeHandles;
 
 namespace Fensalir.D3D12;
 
@@ -9,7 +10,7 @@ namespace Fensalir.D3D12;
 /// Pure-C# reader, screen-error DAG cut selector, resident-fallback cut selector,
 /// zero-copy page slicer, and CPU vertex decoder for <c>.clod</c> v1/v2/v3 cluster-LOD assets.
 /// </summary>
-public sealed class ClodAsset
+public sealed class ClodAsset : IDisposable
 {
     private readonly ClodPageDesc[] pages;
     private readonly ClodPageBounds[] pageBounds;
@@ -21,6 +22,9 @@ public sealed class ClodAsset
     private readonly DagGroup[] groupsTopDown;
     private readonly uint[] clusterParentGroupIdx;
     private readonly uint[] clusterOwnGroupIdx;
+    private readonly object fileHandleSync = new();
+    private SafeFileHandle? fileHandle;
+    private bool disposed;
 
     internal readonly struct DagGroup
     {
@@ -108,6 +112,7 @@ public sealed class ClodAsset
 
     public byte[] ReadPage(ushort pageId)
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         if (pageId >= pages.Length)
         {
             throw new ArgumentOutOfRangeException(nameof(pageId));
@@ -118,15 +123,53 @@ public sealed class ClodAsset
         }
         if (retainedFileBytes is not null)
         {
-            using var ms = new MemoryStream(retainedFileBytes, writable: false);
-            return ClodAssetLoader.ReadAndVerifyPage(ms, in pages[pageId], pageId, "<memory>");
+            return ClodAssetLoader.ReadAndVerifyPage(retainedFileBytes.AsSpan(), in pages[pageId], pageId, "<memory>");
         }
         if (sourcePath is not null)
         {
-            using var fs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            return ClodAssetLoader.ReadAndVerifyPage(fs, in pages[pageId], pageId, sourcePath);
+            var handle = GetOrOpenFileHandle();
+            return ClodAssetLoader.ReadAndVerifyPage(handle, in pages[pageId], pageId, sourcePath);
         }
         throw new InvalidOperationException("Asset was opened from a non-retained stream; use ReadPage(Stream, ushort).");
+    }
+
+    private SafeFileHandle GetOrOpenFileHandle()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        var existing = Volatile.Read(ref fileHandle);
+        if (existing is not null && !existing.IsClosed)
+        {
+            return existing;
+        }
+
+        lock (fileHandleSync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (fileHandle is null || fileHandle.IsClosed)
+            {
+                fileHandle = File.OpenHandle(
+                    sourcePath!,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    FileOptions.RandomAccess);
+            }
+            return fileHandle;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (fileHandleSync)
+        {
+            if (disposed)
+            {
+                return;
+            }
+            disposed = true;
+            fileHandle?.Dispose();
+            fileHandle = null;
+        }
     }
 
     public byte[] ReadPage(Stream stream, ushort pageId, string sourceName = "<stream>")
@@ -916,6 +959,7 @@ public static class ClodAssetLoader
                 throw new InvalidDataException($"CLOD '{sourceName}' invalid RootClusterCount {rootClusterCountU}.");
             }
             if (!IsFiniteVec3(boundsMin) || !IsFiniteVec3(boundsMax) ||
+                !IsFiniteVec3(boundsMax - boundsMin) ||
                 boundsMin.X > boundsMax.X || boundsMin.Y > boundsMax.Y || boundsMin.Z > boundsMax.Z)
             {
                 throw new InvalidDataException($"CLOD '{sourceName}' invalid bounds {boundsMin}..{boundsMax}.");
@@ -1069,6 +1113,7 @@ public static class ClodAssetLoader
                     var tMin = ReadVec3(s.Slice(0, 12));
                     var tMax = ReadVec3(s.Slice(16, 12));
                     if (!IsFiniteVec3(tMin) || !IsFiniteVec3(tMax) ||
+                        !IsFiniteVec3(tMax - tMin) ||
                         tMin.X > tMax.X || tMin.Y > tMax.Y || tMin.Z > tMax.Z)
                     {
                         throw new InvalidDataException($"CLOD v3 '{sourceName}' invalid TileBounds[{i}] {tMin}..{tMax}.");
@@ -1254,46 +1299,114 @@ public static class ClodAssetLoader
     internal static byte[] ReadAndVerifyPage(Stream src, in ClodPageDesc page, int pageId, string sourceName)
     {
         src.Position = (long)page.FileOffset;
-        byte[] raw;
-
         if (page.IsCompressed)
         {
-            var comp = new byte[page.CompressedBytes];
-            ReadExact(src, comp, sourceName);
-            raw = new byte[page.UncompressedBytes];
+            var compLen = (int)page.CompressedBytes;
+            var comp = ArrayPool<byte>.Shared.Rent(compLen);
             try
             {
-                using var ms = new MemoryStream(comp, writable: false);
-                using var zs = new ZLibStream(ms, CompressionMode.Decompress);
-                ReadExact(zs, raw, sourceName);
-                if (zs.ReadByte() != -1)
-                {
-                    throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} has trailing ZLib bytes.");
-                }
+                ReadExact(src, comp.AsSpan(0, compLen), sourceName);
+                return DecompressAndVerifyPage(comp, compLen, in page, pageId, sourceName);
             }
-            catch (InvalidDataException)
+            finally
             {
-                throw;
+                ArrayPool<byte>.Shared.Return(comp);
             }
-            catch (Exception ex)
-            {
-                throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} ZLib decompress failed: {ex.Message}", ex);
-            }
-        }
-        else
-        {
-            raw = new byte[page.UncompressedBytes];
-            ReadExact(src, raw, sourceName);
         }
 
+        var raw = new byte[page.UncompressedBytes];
+        ReadExact(src, raw, sourceName);
+        VerifyPageCrc(raw, in page, pageId, sourceName);
+        return raw;
+    }
+
+    internal static byte[] ReadAndVerifyPage(ReadOnlySpan<byte> fileBytes, in ClodPageDesc page, int pageId, string sourceName)
+    {
+        var byteCount = checked((int)page.CompressedBytes);
+        var offset = checked((int)page.FileOffset);
+        if ((ulong)offset + (ulong)byteCount > (ulong)fileBytes.Length)
+        {
+            throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} payload out of memory bounds.");
+        }
+
+        var slice = fileBytes.Slice(offset, byteCount);
+        if (page.IsCompressed)
+        {
+            var comp = ArrayPool<byte>.Shared.Rent(byteCount);
+            try
+            {
+                slice.CopyTo(comp.AsSpan(0, byteCount));
+                return DecompressAndVerifyPage(comp, byteCount, in page, pageId, sourceName);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(comp);
+            }
+        }
+
+        var raw = slice.ToArray();
+        VerifyPageCrc(raw, in page, pageId, sourceName);
+        return raw;
+    }
+
+    internal static byte[] ReadAndVerifyPage(SafeFileHandle handle, in ClodPageDesc page, int pageId, string sourceName)
+    {
+        var offset = checked((long)page.FileOffset);
+        if (page.IsCompressed)
+        {
+            var compLen = (int)page.CompressedBytes;
+            var comp = ArrayPool<byte>.Shared.Rent(compLen);
+            try
+            {
+                ReadExact(handle, comp.AsSpan(0, compLen), offset, sourceName);
+                return DecompressAndVerifyPage(comp, compLen, in page, pageId, sourceName);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(comp);
+            }
+        }
+
+        var raw = new byte[page.UncompressedBytes];
+        ReadExact(handle, raw, offset, sourceName);
+        VerifyPageCrc(raw, in page, pageId, sourceName);
+        return raw;
+    }
+
+    private static byte[] DecompressAndVerifyPage(byte[] compBuffer, int compLen, in ClodPageDesc page, int pageId, string sourceName)
+    {
+        var raw = new byte[page.UncompressedBytes];
+        try
+        {
+            using var ms = new MemoryStream(compBuffer, 0, compLen, writable: false);
+            using var zs = new ZLibStream(ms, CompressionMode.Decompress);
+            ReadExact(zs, raw, sourceName);
+            if (zs.ReadByte() != -1)
+            {
+                throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} has trailing ZLib bytes.");
+            }
+        }
+        catch (InvalidDataException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} ZLib decompress failed: {ex.Message}", ex);
+        }
+
+        VerifyPageCrc(raw, in page, pageId, sourceName);
+        return raw;
+    }
+
+    private static void VerifyPageCrc(ReadOnlySpan<byte> raw, in ClodPageDesc page, int pageId, string sourceName)
+    {
         var actualCrc = ComputeCrc32(raw);
         if (actualCrc != page.UncompressedCrc32)
         {
             throw new InvalidDataException(
                 $"CLOD '{sourceName}' page {pageId} CRC-32 mismatch (expected 0x{page.UncompressedCrc32:X8}, got 0x{actualCrc:X8}).");
         }
-
-        return raw;
     }
 
     private static Vector3 ReadVec3(ReadOnlySpan<byte> s) =>
@@ -1304,6 +1417,20 @@ public static class ClodAssetLoader
 
     private static bool IsFiniteVec3(Vector3 v) =>
         float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private static void ReadExact(SafeFileHandle handle, Span<byte> dst, long fileOffset, string sourceName)
+    {
+        var total = 0;
+        while (total < dst.Length)
+        {
+            var n = RandomAccess.Read(handle, dst.Slice(total), fileOffset + total);
+            if (n <= 0)
+            {
+                throw new InvalidDataException($"CLOD '{sourceName}' unexpected EOF at {total}/{dst.Length}.");
+            }
+            total += n;
+        }
+    }
 
     private static void ReadExact(Stream s, Span<byte> dst, string sourceName)
     {

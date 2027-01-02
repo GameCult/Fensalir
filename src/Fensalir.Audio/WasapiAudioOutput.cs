@@ -11,7 +11,7 @@ public sealed class WasapiAudioOutput : IDisposable
 {
     internal const int AudclntEDeviceInvalidated = unchecked((int)0x88890004);
     internal const int AudclntEResourcesInvalidated = unchecked((int)0x88890026);
-    internal const int AudclntEServiceNotRunning = unchecked((int)0x8889000E);
+    internal const int AudclntEServiceNotRunning = unchecked((int)0x88890010);
     internal const int AudclntEEndpointCreateFailed = unchecked((int)0x8889000F);
     internal const uint AudclntBufferFlagsSilent = 0x2u;
 
@@ -23,6 +23,7 @@ public sealed class WasapiAudioOutput : IDisposable
     private int outputSampleRate;
     private volatile bool running;
     private volatile bool loopActive;
+    private int disposed;
 
     public WasapiAudioOutput(AudioMixer mixer)
     {
@@ -71,6 +72,11 @@ public sealed class WasapiAudioOutput : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        {
+            return;
+        }
+
         running = false;
         stopEvent?.Set();
         var joined = thread is null || thread.Join(TimeSpan.FromSeconds(2.0));

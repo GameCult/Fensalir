@@ -551,16 +551,23 @@ public sealed class FensalirAudioTests
     {
         Assert.True(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x88890004))); // AUDCLNT_E_DEVICE_INVALIDATED
         Assert.True(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x88890026))); // AUDCLNT_E_RESOURCES_INVALIDATED
-        Assert.True(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x8889000E))); // AUDCLNT_E_SERVICE_NOT_RUNNING
+        Assert.True(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x88890010))); // AUDCLNT_E_SERVICE_NOT_RUNNING (AUDCLNT_ERR(0x010))
         Assert.True(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x8889000F))); // AUDCLNT_E_ENDPOINT_CREATE_FAILED
 
         Assert.False(WasapiAudioOutput.IsRecoverableAudioError(0));
+        Assert.False(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x8889000E))); // AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED (non-recoverable)
         Assert.False(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x80004005))); // E_FAIL
         Assert.False(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x80070057))); // E_INVALIDARG
         Assert.False(WasapiAudioOutput.IsRecoverableAudioError(unchecked((int)0x88890001))); // AUDCLNT_E_NOT_INITIALIZED
 
         Assert.Equal(0u, WasapiAudioOutput.ResolveReleaseFlags(filled: true));
         Assert.Equal(0x2u, WasapiAudioOutput.ResolveReleaseFlags(filled: false));
+
+        // Repeat Dispose() must be idempotent and never throw ObjectDisposedException.
+        var mixer = new AudioMixer();
+        var output = new WasapiAudioOutput(mixer);
+        output.Dispose();
+        output.Dispose();
     }
 
     private static int ReadSigned24(ReadOnlySpan<byte> b)

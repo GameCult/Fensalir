@@ -680,6 +680,7 @@ public sealed class Win32Window : IDisposable
         {
             if (createdWindow is not null)
             {
+                createdWindow.suppressQuitOnDestroy = true;
                 createdWindow.Dispose();
             }
             else
@@ -958,10 +959,12 @@ public sealed class Win32Window : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    private bool suppressQuitOnDestroy;
+
     private void OnDestroyed()
     {
         ReleasePointerLock();
-        if (EvaluateWindowDestroyQuit(ref liveWindowCount, ref destroyCounted))
+        if (EvaluateWindowDestroyQuit(ref liveWindowCount, ref destroyCounted) && !suppressQuitOnDestroy)
         {
             PostQuitMessage(0);
         }

@@ -2074,7 +2074,13 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 return;
             }
 
-            var nextCap = Math.Max(capacity * 2, (int)needed);
+            if (needed > (uint)int.MaxValue)
+            {
+                throw new OverflowException($"PerFrameBuffers.{label} requested capacity {needed} exceeds int.MaxValue.");
+            }
+
+            var doubled = (long)capacity * 2L;
+            var nextCap = (int)Math.Min((long)int.MaxValue, Math.Max(doubled, (long)needed));
             var (nextBuf, nextSrv) = CreateRawUpload<T>(device, bindless, nextCap, $"Fensalir.{label}[{slotIndex}]");
             bindless.Retire(srv);
             bindless.RetireResource(buffer);

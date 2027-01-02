@@ -197,7 +197,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float3 rayDir = normalize(farP - nearP);
         // Transform pure direction (w = 0) so sky reprojection has zero camera translation parallax.
         float4 prevClip = mul(float4(rayDir, 0.0f), cam.PrevViewProjUnjittered);
-        if (prevClip.w <= 1e-6f)
+        if (!(prevClip.w > 1e-6f))
         {
             outTex[px] = float4(currColor, 1.0f);
             return;

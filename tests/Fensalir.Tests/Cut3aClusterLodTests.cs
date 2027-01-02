@@ -609,7 +609,7 @@ public sealed class Cut3aClusterLodTests
 
     [Fact]
     [Trait("Category", "Gpu")]
-    public void CandidateOverflow_FallsThroughToPhase1_ZeroDroppedClusters()
+    public void CandidateOverflow_CapsPhase2Candidates_DoesNotSpillToPhase1()
     {
         const uint w = 128;
         const uint h = 128;
@@ -663,7 +663,7 @@ public sealed class Cut3aClusterLodTests
             ]);
 
         // Frame 1: Blocker removed -> Phase 1 tests all 4 targets against Frame 0 Hi-Z (all occluded);
-        // MaxCandidates = 1 keeps 1 candidate and spills 3 to Phase 1, then Phase 2 disoccludes the 1 candidate => total 4!
+        // MaxCandidates = 1 keeps 1 candidate for Phase 2 and drops the 3 overflowed occluded clusters without spilling to Phase 1.
         RenderClusterFrame(
             device, frameRing, pbrPass, clusterPass,
             slotIdx =>
@@ -685,6 +685,20 @@ public sealed class Cut3aClusterLodTests
                 CopyCounter(cmd, clusterPass.CandidateCounterBuffer, f2CandRb);
             });
 
+        // Pump FrameCount frames so CandidateCounter readback updates CandidateOverflowCount.
+        for (var i = 0; i < frameRing.FrameCount; i++)
+        {
+            RenderClusterFrame(
+                device, frameRing, pbrPass, clusterPass,
+                slotIdx =>
+                {
+                    pbrPass.UpdateFrameCamera(slotIdx, vp, vp, vp, camPos, Vector2.Zero, Vector2.Zero);
+                    pbrPass.UpdateFrameLighting(slotIdx, CreateEmptyLighting(w, h));
+                },
+                new ClusterFrameParams(camPos, 0.1f, pxPerM, MaxScreenErrorPx: 1f),
+                ReadOnlySpan<ClusterInstanceDesc>.Empty);
+        }
+
         device.WaitForIdle();
         AssertNoDebugErrors(device);
 
@@ -692,10 +706,10 @@ public sealed class Cut3aClusterLodTests
         var p1Count = ReadUInt(f2P1Rb);
         var p2Count = ReadUInt(f2P2Rb);
 
-        Assert.True(candCount >= 4u, $"Expected atomic CandidateCounter >= 4, got {candCount}");
-        Assert.Equal(3u, p1Count);
+        Assert.Equal(4u, candCount);
+        Assert.Equal(0u, p1Count);
         Assert.Equal(1u, p2Count);
-        Assert.Equal(4u, p1Count + p2Count);
+        Assert.Equal(3L, clusterPass.CandidateOverflowCount);
     }
 
     [Fact]

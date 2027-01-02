@@ -260,7 +260,11 @@ void SampleDemHeightAndNormal(float2 worldXz, RigidDebrisStepParams p, out float
     float hR = SampleDemWorldHeight(worldXz + float2(stepM, 0.0f), p);
     float hD = SampleDemWorldHeight(worldXz - float2(0.0f, stepM), p);
     float hU = SampleDemWorldHeight(worldXz + float2(0.0f, stepM), p);
-    n = normalize(float3(hL - hR, 2.0f * stepM, hD - hU));
+    float3 grad = float3(hL - hR, 2.0f * stepM, hD - hU);
+    float gradLenSq = dot(grad, grad);
+    n = (isfinite(gradLenSq) && gradLenSq > 1e-8f && all(isfinite(grad)))
+        ? grad * rsqrt(gradLenSq)
+        : float3(0.0f, 1.0f, 0.0f);
 }
 
 bool EvalObbOverlap(
@@ -464,13 +468,13 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
     }
 
     // Critical TAA invariant: snapshot previous pose before early return / sleep / integration.
-    st.PrevPosition = st.Position;
+    st.PrevPosition = SanitizeVec3(st.Position, float3(0.0f, 0.0f, 0.0f));
     st.PrevRotation = SafeNormalizeQuat(st.Rotation);
-    st.PrevAge = st.Age;
+    st.PrevAge = isfinite(st.Age) ? st.Age : 0.0f;
 
-    float dt = (isnan(p.DeltaTime) || isinf(p.DeltaTime)) ? 0.0f : max(0.0f, p.DeltaTime);
+    float dt = (isnan(p.DeltaTime) || isinf(p.DeltaTime)) ? 0.0f : clamp(p.DeltaTime, 0.0f, 0.1f);
     float maxLife = max(0.01f, st.MaxLife);
-    float age = st.Age + dt;
+    float age = st.PrevAge + dt;
     if (age >= maxLife)
     {
         st.Flags &= ~DEBRIS_FLAG_ACTIVE;
@@ -666,15 +670,20 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                 sleepFrames = 0u;
             }
 
-            st.Position = pos;
-            st.Velocity = vel;
-            st.Rotation = q;
-            st.AngularVelocity = angVel;
+            st.Position = SanitizeVec3(pos, st.PrevPosition);
+            st.Velocity = SanitizeVec3(vel, float3(0.0f, 0.0f, 0.0f));
+            st.Rotation = SafeNormalizeQuat(q);
+            st.AngularVelocity = SanitizeVec3(angVel, float3(0.0f, 0.0f, 0.0f));
         }
 
         float cooledHeat = st.HeatGlow - dt * 0.22f;
         st.HeatGlow = (isnan(cooledHeat) || isinf(cooledHeat)) ? 0.0f : max(0.0f, cooledHeat);
     }
+
+    st.Position = SanitizeVec3(st.Position, st.PrevPosition);
+    st.Velocity = SanitizeVec3(st.Velocity, float3(0.0f, 0.0f, 0.0f));
+    st.AngularVelocity = SanitizeVec3(st.AngularVelocity, float3(0.0f, 0.0f, 0.0f));
+    st.Rotation = SafeNormalizeQuat(st.Rotation);
 
     st.Flags = (st.Flags & ~(DEBRIS_FLAG_SLEEPING | DEBRIS_SLEEP_FRAMES_MASK))
              | (sleeping ? DEBRIS_FLAG_SLEEPING : 0u)

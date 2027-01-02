@@ -21,6 +21,7 @@ internal enum EnqueueResult
 internal sealed class ClusterPageStreamer : IDisposable
 {
     public const int DefaultIoChannelCapacity = 512;
+    public const int MaxRetries = 3;
 
     private readonly Channel<PageIoRequest> channel;
     private readonly CancellationTokenSource cts = new();
@@ -30,6 +31,7 @@ internal sealed class ClusterPageStreamer : IDisposable
     private readonly object sync = new();
     private readonly HashSet<(int AssetIndex, uint Generation, ushort PageId)> queued = [];
     private readonly HashSet<(int AssetIndex, uint Generation, ushort PageId)> permanentFailed = [];
+    private readonly Dictionary<(int AssetIndex, uint Generation, ushort PageId), int> retryCounts = [];
     private int pendingIoCount;
     private int failedIoCount;
     private string? lastIoError;
@@ -140,17 +142,22 @@ internal sealed class ClusterPageStreamer : IDisposable
                     if (!ct.IsCancellationRequested)
                     {
                         completed.Enqueue(new CompletedPage(req.AssetIndex, req.Generation, req.PageId, bytes));
+                        lock (sync)
+                        {
+                            retryCounts.Remove(key);
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     break;
                 }
-                catch (InvalidDataException ex)
+                catch (Exception ex) when (ex is InvalidDataException or ObjectDisposedException)
                 {
                     lock (sync)
                     {
                         permanentFailed.Add(key);
+                        retryCounts.Remove(key);
                         failedIoCount++;
                         lastIoError = ex.Message;
                     }
@@ -159,6 +166,16 @@ internal sealed class ClusterPageStreamer : IDisposable
                 {
                     lock (sync)
                     {
+                        var attempts = retryCounts.GetValueOrDefault(key) + 1;
+                        if (attempts >= MaxRetries)
+                        {
+                            permanentFailed.Add(key);
+                            retryCounts.Remove(key);
+                        }
+                        else
+                        {
+                            retryCounts[key] = attempts;
+                        }
                         failedIoCount++;
                         lastIoError = ex.Message;
                     }
@@ -194,13 +211,18 @@ internal sealed class ClusterPageStreamer : IDisposable
         }
 
         cts.Cancel();
+        var exited = false;
         try
         {
-            workerTask.Wait();
+            exited = workerTask.Wait(TimeSpan.FromSeconds(2));
         }
         catch (AggregateException ex) when (ex.InnerExceptions.All(e => e is OperationCanceledException))
         {
+            exited = true;
         }
-        cts.Dispose();
+        if (exited)
+        {
+            cts.Dispose();
+        }
     }
 }

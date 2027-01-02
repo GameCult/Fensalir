@@ -23,6 +23,17 @@ struct PsIn
     nointerpolation uint Subtype : TEXCOORD4;
 };
 
+float4 SanitizeFireworksOutput(float3 rgb, float alpha)
+{
+    if (!all(isfinite(rgb)) || !isfinite(alpha))
+    {
+        discard;
+    }
+    rgb = clamp(max(rgb, 0.0f), 0.0f, 65504.0f);
+    alpha = saturate(alpha);
+    return float4(rgb, alpha);
+}
+
 float4 main(PsIn input) : SV_Target0
 {
     float ageNorm = input.AgeTempStretchFade.x;
@@ -45,7 +56,7 @@ float4 main(PsIn input) : SV_Target0
         {
             discard;
         }
-        float flashDecay = pow(max(0.0f, 1.0f - ageNorm), 4.2f);
+        float flashDecay = pow(max(1e-6f, 1.0f - ageNorm), 4.2f);
         float tightCore = exp(-r * r * 14.0f);
         float midHalo = exp(-r * r * 3.8f) * (1.0f - smoothstep(0.55f, 1.0f, r));
         float strength = (tightCore + midHalo * 0.45f) * flashDecay * temp * camFade;
@@ -53,13 +64,13 @@ float4 main(PsIn input) : SV_Target0
         {
             discard;
         }
-        float3 vividSalt = pow(max(clamp(saltRgb, 0.0f, 1.5f), 0.0f), 1.28f);
+        float3 vividSalt = pow(max(clamp(saltRgb, 0.0f, 1.5f), 1e-6f), 1.28f);
         float3 popColor = lerp(
             vividSalt,
             float3(1.0f, 0.98f, 0.92f),
             clamp(tightCore * 0.72f + flashDecay * 0.25f, 0.0f, 0.85f));
         float3 albedo = popColor * lerp(22.0f, 115.0f, flashDecay * flashDecay);
-        return float4(albedo, clamp(strength, 0.0f, 1.0f));
+        return SanitizeFireworksOutput(albedo, strength);
     }
 
     // Elongated glowing pyrotechnic star kernel: white-hot pinpoint head + rich chromatic streak tail.
@@ -72,7 +83,7 @@ float4 main(PsIn input) : SV_Target0
 
     float alongTail = clamp((u + 1.0f) / max(0.05f, headShift + 1.0f), 0.0f, 1.0f);
     float tailRadial = abs(v) / lerp(0.20f, 0.82f, alongTail);
-    float tailMask = (1.0f - smoothstep(0.0f, 1.0f, tailRadial)) * pow(max(0.0f, alongTail), 1.45f) * step(u, headShift + 0.10f);
+    float tailMask = (1.0f - smoothstep(0.0f, 1.0f, tailRadial)) * pow(max(1e-6f, alongTail), 1.45f) * step(u, headShift + 0.10f);
 
     float headCore = exp(-rHead * rHead * 7.2f);
     float headHalo = exp(-rHead * rHead * 2.2f) * (1.0f - smoothstep(0.55f, 1.0f, length(input.UvCentered)));
@@ -119,7 +130,7 @@ float4 main(PsIn input) : SV_Target0
     {
         float lateFactor = smoothstep(0.35f, 0.65f, ageNorm);
         float crackWave = sin(simTime * ((4.2f + seed * 2.0f) * TWO_PI) + sizeRand * 37.0f);
-        float pop = pow(max(0.0f, crackWave), 3.0f);
+        float pop = pow(max(1e-6f, crackWave), 3.0f);
         modGain = lerp(0.75f, 0.24f + 1.75f * pop, lateFactor);
         hdrScale = lerp(5.4f, 10.5f, pop * lateFactor);
     }
@@ -135,11 +146,11 @@ float4 main(PsIn input) : SV_Target0
         hdrScale *= popSurge;
     }
 
-    float3 vividSalt = pow(max(clamp(saltRgb, 0.0f, 1.5f), 0.0f), 1.28f);
+    float3 vividSalt = pow(max(clamp(saltRgb, 0.0f, 1.5f), 1e-6f), 1.28f);
     float3 whiteHot = float3(1.0f, 0.97f, 0.90f);
     float3 deepEmber = lerp(vividSalt * 0.45f, float3(0.98f, 0.28f, 0.04f), 0.48f);
     float3 cooledSalt = lerp(deepEmber, vividSalt, smoothstep(0.08f, 0.36f, temp));
-    float hotCoreBlend = clamp(pow(max(0.0f, headCore), 3.2f) * 0.58f * smoothstep(0.35f, 0.95f, temp), 0.0f, 0.62f);
+    float hotCoreBlend = clamp(pow(max(1e-6f, headCore), 3.2f) * 0.58f * smoothstep(0.35f, 0.95f, temp), 0.0f, 0.62f);
     float3 finalColor = lerp(cooledSalt, whiteHot, hotCoreBlend);
 
     float birthFade = smoothstep(0.0f, 0.025f, ageNorm);
@@ -150,5 +161,5 @@ float4 main(PsIn input) : SV_Target0
     }
 
     // Additive HDR blend adds (rgb * alpha) into PbrMeshPass.HdrColor with alpha preserved at 1.0.
-    return float4(finalColor * hdrScale, clamp(energy, 0.0f, 1.0f));
+    return SanitizeFireworksOutput(finalColor * hdrScale, energy);
 }

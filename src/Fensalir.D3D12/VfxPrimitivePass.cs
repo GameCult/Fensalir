@@ -45,14 +45,7 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
-        if (frameCount < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
-        }
-        if (maxPrimitives < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxPrimitives), maxPrimitives, "maxPrimitives must be >= 1.");
-        }
+        ValidateConstructorArgs(frameCount, maxPrimitives);
 
         this.frameCount = frameCount;
         this.maxPrimitives = maxPrimitives;
@@ -122,6 +115,27 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         {
             Dispose();
             throw;
+        }
+    }
+
+    internal static void ValidateConstructorArgs(int frameCount, uint maxPrimitives)
+    {
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+        if (maxPrimitives < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxPrimitives), maxPrimitives, "maxPrimitives must be >= 1.");
+        }
+
+        var stride = (uint)Unsafe.SizeOf<VfxPrimitiveInstanceGpu>();
+        if (maxPrimitives > int.MaxValue / stride)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxPrimitives),
+                maxPrimitives,
+                $"maxPrimitives ({maxPrimitives}) * stride ({stride}) exceeds {int.MaxValue}.");
         }
     }
 
@@ -227,12 +241,15 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         }
 
         var stride = Unsafe.SizeOf<VfxPrimitiveInstanceGpu>();
+        var byteOffset = (nuint)baseOffset * (nuint)stride;
+        var byteLength = (nuint)instances.Length * (nuint)stride;
         var buf = instanceBuffers[frameSlotIndex]!;
-        var mapped = buf.Map<byte>(0, (int)maxPrimitives * stride);
+        void* mappedPtr = null;
+        buf.Map(0, new Vortice.Direct3D12.Range(0, 0), &mappedPtr);
+        var mapped = (byte*)mappedPtr;
         try
         {
-            var dst = MemoryMarshal.Cast<byte, VfxPrimitiveInstanceGpu>(
-                mapped.Slice((int)baseOffset * stride, instances.Length * stride));
+            var dst = new Span<VfxPrimitiveInstanceGpu>(mapped + byteOffset, instances.Length);
             for (var i = 0; i < instances.Length; i++)
             {
                 var bucket = GetBucketIndex(in instances[i]);
@@ -242,7 +259,7 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         }
         finally
         {
-            buf.Unmap(0, null);
+            buf.Unmap(0, new Vortice.Direct3D12.Range(byteOffset, byteOffset + byteLength));
         }
 
         slotWriteCursors[frameSlotIndex] = baseOffset + (uint)instances.Length;

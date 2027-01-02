@@ -93,7 +93,8 @@ PbrPsOut main(RigidDebrisVsOut input)
 
     PbrPsOut o;
     o.Color = float4(safeColor, 1.0f);
-    o.Velocity = Fensalir_ComputeVelocityUv(input.CurrClip, input.PrevClip);
+    float2 vel = Fensalir_ComputeVelocityUv(input.CurrClip, input.PrevClip);
+    o.Velocity = all(isfinite(vel)) ? vel : float2(0.0f, 0.0f);
     o.NormalRoughness = float4(n, roughness);
     o.AlbedoMetallic = float4(saturate(albedo), metallic);
     return o;

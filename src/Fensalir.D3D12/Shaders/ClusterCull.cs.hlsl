@@ -146,6 +146,10 @@ bool SphereInFrustumReverseZ(float4x4 vp, float3 center, float radius)
 
 float ProjectErrorPx(float3 center, float radius, float err, float3 camPos, float pxPerM, float nearM)
 {
+    if (!isfinite(pxPerM) || pxPerM <= 0.0f)
+    {
+        return 0.0f;
+    }
     if (err <= 0.0f)
     {
         return 0.0f;
@@ -228,6 +232,11 @@ bool IsHiZOccluded(
     }
 
     if (isnan(maxZ) || isinf(maxZ))
+    {
+        return false;
+    }
+
+    if (maxUv.x < 0.0f || minUv.x > 1.0f || maxUv.y < 0.0f || minUv.y > 1.0f || maxZ <= 0.0f)
     {
         return false;
     }
@@ -456,9 +465,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 cand.InstanceIndex = instIdx;
                 cand.ClusterIndex = globalClusterIdx;
                 candList[cSlot] = cand;
-                return;
             }
-            // Candidate overflow falls through into Phase1VisibleList (zero dropped clusters).
+            return;
         }
 
         RWStructuredBuffer<uint> phase1Counter = ResourceDescriptorHeap[gRoot.Phase1CounterUav];

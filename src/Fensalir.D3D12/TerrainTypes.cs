@@ -45,7 +45,9 @@ public struct TerrainBrushGpu
     {
         var rx = MathF.Max(0.05f, radiusX);
         var rz = MathF.Max(0.05f, radiusZ);
-        var maxR = MathF.Max(rx, rz);
+        var maxR = (kind is TerrainBrushKind.GradedTrack or TerrainBrushKind.Ramp)
+            ? rx + rz
+            : MathF.Max(rx, rz);
         return new TerrainBrushGpu
         {
             PosRot = new Vector4(x, z, MathF.Cos(rotationRad), MathF.Sin(rotationRad)),

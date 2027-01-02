@@ -38,8 +38,8 @@ public sealed unsafe class WaterPass : IDisposable
     private readonly ID3D12Resource? atlasTexture;
     private readonly BindlessSrv atlasSrv = BindlessSrv.Invalid;
 
-    private readonly D3D12TrackedResource? hdrSnapshot;
-    private readonly BindlessSrv hdrSnapshotSrv = BindlessSrv.Invalid;
+    private D3D12TrackedResource? hdrSnapshot;
+    private BindlessSrv hdrSnapshotSrv = BindlessSrv.Invalid;
 
     private D3D12TrackedResource? depthSnapshot;
     private BindlessSrv depthSnapshotSrv = BindlessSrv.Invalid;
@@ -58,8 +58,8 @@ public sealed unsafe class WaterPass : IDisposable
 
     private bool disposed;
 
-    public uint Width { get; }
-    public uint Height { get; }
+    public uint Width { get; private set; }
+    public uint Height { get; private set; }
 
     public WaterPass(
         FensalirDevice fensalirDevice,
@@ -141,27 +141,7 @@ public sealed unsafe class WaterPass : IDisposable
 
             (atlasTexture, atlasSrv) = CreateAndUploadSurfaceAtlas();
 
-            var hdrSnapDesc = ResourceDescription.Texture2D(
-                PbrMeshPass.HdrFormat,
-                Width,
-                Height,
-                arraySize: 1,
-                mipLevels: 1,
-                sampleCount: 1,
-                sampleQuality: 0,
-                flags: ResourceFlags.None);
-            var hdrSnapRes = device.CreateCommittedResource(
-                HeapType.Default,
-                hdrSnapDesc,
-                ResourceStates.CopyDest);
-            hdrSnapshot = new D3D12TrackedResource(hdrSnapRes, ResourceStates.CopyDest, "Fensalir.WaterHdrSnapshot");
-            hdrSnapshotSrv = bindless.AllocateSrv(hdrSnapRes, new ShaderResourceViewDescription
-            {
-                Format = PbrMeshPass.HdrFormat,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
-            });
+            AllocateHdrSnapshot();
 
             var paramsStride = (uint)Unsafe.SizeOf<WaterParamsGpu>();
             var drawStride = (uint)Unsafe.SizeOf<WaterDrawGpu>();
@@ -411,6 +391,91 @@ public sealed unsafe class WaterPass : IDisposable
             }
 
             commandList.DrawInstanced(draw.IndexCount, 1, 0, 0);
+        }
+    }
+
+    public void Resize(int width, int height)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(height, 1);
+        Resize((uint)width, (uint)height);
+    }
+
+    public void Resize(uint width, uint height)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (width < 1u) throw new ArgumentOutOfRangeException(nameof(width), width, "width must be >= 1.");
+        if (height < 1u) throw new ArgumentOutOfRangeException(nameof(height), height, "height must be >= 1.");
+        if (width == Width && height == Height)
+        {
+            return;
+        }
+
+        var hadDepthSnapshot = depthSnapshot is not null;
+
+        if (hdrSnapshotSrv.IsValid)
+        {
+            bindless.Retire(hdrSnapshotSrv);
+            hdrSnapshotSrv = BindlessSrv.Invalid;
+        }
+        if (hdrSnapshot is not null)
+        {
+            bindless.RetireResource(hdrSnapshot);
+            hdrSnapshot = null;
+        }
+
+        if (depthSnapshotSrv.IsValid)
+        {
+            bindless.Retire(depthSnapshotSrv);
+            depthSnapshotSrv = BindlessSrv.Invalid;
+        }
+        if (depthSnapshot is not null)
+        {
+            bindless.RetireResource(depthSnapshot);
+            depthSnapshot = null;
+        }
+
+        Width = width;
+        Height = height;
+
+        AllocateHdrSnapshot();
+        if (hadDepthSnapshot)
+        {
+            EnsureDepthSnapshotAllocated();
+        }
+    }
+
+    private void AllocateHdrSnapshot()
+    {
+        var hdrSnapDesc = ResourceDescription.Texture2D(
+            PbrMeshPass.HdrFormat,
+            Width,
+            Height,
+            arraySize: 1,
+            mipLevels: 1,
+            sampleCount: 1,
+            sampleQuality: 0,
+            flags: ResourceFlags.None);
+        var hdrSnapRes = device.CreateCommittedResource(
+            HeapType.Default,
+            hdrSnapDesc,
+            ResourceStates.CopyDest);
+        var tracked = new D3D12TrackedResource(hdrSnapRes, ResourceStates.CopyDest, "Fensalir.WaterHdrSnapshot");
+        try
+        {
+            hdrSnapshotSrv = bindless.AllocateSrv(hdrSnapRes, new ShaderResourceViewDescription
+            {
+                Format = PbrMeshPass.HdrFormat,
+                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+            });
+            hdrSnapshot = tracked;
+        }
+        catch
+        {
+            tracked.Dispose();
+            throw;
         }
     }
 
@@ -808,32 +873,54 @@ public sealed unsafe class WaterPass : IDisposable
 
         for (var i = 0; i < frameCount; i++)
         {
-            if (wakeSrvs[i].IsValid) bindless.Free(wakeSrvs[i]);
-            wakeBuffers[i]?.Dispose();
+            if (wakeSrvs[i].IsValid)
+            {
+                bindless.Retire(wakeSrvs[i]);
+                wakeSrvs[i] = BindlessSrv.Invalid;
+            }
+            bindless.RetireResource(wakeBuffers[i]);
             wakeBuffers[i] = null;
 
-            if (drawSrvs[i].IsValid) bindless.Free(drawSrvs[i]);
-            drawBuffers[i]?.Dispose();
+            if (drawSrvs[i].IsValid)
+            {
+                bindless.Retire(drawSrvs[i]);
+                drawSrvs[i] = BindlessSrv.Invalid;
+            }
+            bindless.RetireResource(drawBuffers[i]);
             drawBuffers[i] = null;
 
-            if (paramsSrvs[i].IsValid) bindless.Free(paramsSrvs[i]);
-            paramsBuffers[i]?.Dispose();
+            if (paramsSrvs[i].IsValid)
+            {
+                bindless.Retire(paramsSrvs[i]);
+                paramsSrvs[i] = BindlessSrv.Invalid;
+            }
+            bindless.RetireResource(paramsBuffers[i]);
             paramsBuffers[i] = null;
         }
 
-        if (depthSnapshotSrv.IsValid) bindless.Free(depthSnapshotSrv);
-        depthSnapshot?.Dispose();
+        if (depthSnapshotSrv.IsValid)
+        {
+            bindless.Retire(depthSnapshotSrv);
+            depthSnapshotSrv = BindlessSrv.Invalid;
+        }
+        bindless.RetireResource(depthSnapshot);
+        depthSnapshot = null;
 
-        if (hdrSnapshotSrv.IsValid) bindless.Free(hdrSnapshotSrv);
-        hdrSnapshot?.Dispose();
+        if (hdrSnapshotSrv.IsValid)
+        {
+            bindless.Retire(hdrSnapshotSrv);
+            hdrSnapshotSrv = BindlessSrv.Invalid;
+        }
+        bindless.RetireResource(hdrSnapshot);
+        hdrSnapshot = null;
 
-        if (atlasSrv.IsValid) bindless.Free(atlasSrv);
-        atlasTexture?.Dispose();
+        if (atlasSrv.IsValid) bindless.Retire(atlasSrv);
+        bindless.RetireResource(atlasTexture);
 
-        if (linearClampSampler.IsValid) bindless.Free(linearClampSampler);
-        if (linearWrapSampler.IsValid) bindless.Free(linearWrapSampler);
+        if (linearClampSampler.IsValid) bindless.Retire(linearClampSampler);
+        if (linearWrapSampler.IsValid) bindless.Retire(linearWrapSampler);
 
-        waterWriteDepthPso?.Dispose();
-        waterReadOnlyDepthPso?.Dispose();
+        bindless.RetireResource(waterWriteDepthPso);
+        bindless.RetireResource(waterReadOnlyDepthPso);
     }
 }

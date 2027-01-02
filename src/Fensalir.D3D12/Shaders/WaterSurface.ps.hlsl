@@ -319,7 +319,12 @@ float4 main(WaterVsOut input) : SV_Target0
     SamplerState clampSmp = SamplerDescriptorHeap[gRoot.ClampSamplerIdx];
 
     float2 invSize = float2(gRoot.InvWidth, gRoot.InvHeight);
-    float2 texSize = float2(1.0f / max(invSize.x, 1e-6f), 1.0f / max(invSize.y, 1e-6f));
+    uint texW = 0u;
+    uint texH = 0u;
+    hdrSnapshot.GetDimensions(texW, texH);
+    float2 texSize = (texW > 0u && texH > 0u)
+        ? float2(float(texW), float(texH))
+        : round(float2(1.0f / max(invSize.x, 1e-6f), 1.0f / max(invSize.y, 1e-6f)));
     int2 px = int2(input.Position.xy);
     float2 screenUv = input.Position.xy * invSize;
 
@@ -807,9 +812,9 @@ float4 main(WaterVsOut input) : SV_Target0
         float specMask = smoothstep(0.001f, 0.08f, ndl) * smoothstep(0.0f, 0.045f, nv);
         float spec = min(14.0f, D * specFresnel * 0.24f / max(0.18f, nv)) * specMask * shadow;
 
-        float spread = 1.0f - smoothstep(0.18f, 0.44f, sunDir.y);
+        float spread = (1.0f - smoothstep(0.18f, 0.44f, sunDir.y)) * sunElevLit;
         float hazeArc = 0.0f;
-        if (spread > 0.001f && R.y > -0.02f)
+        if (sunDir.y > -0.02f && spread > 0.001f && R.y > -0.02f)
         {
             float2 rXz = R.xz + float2(1e-5f, 1e-5f);
             float2 sXz = sunDir.xz + float2(1e-5f, 1e-5f);
@@ -829,11 +834,11 @@ float4 main(WaterVsOut input) : SV_Target0
     }
 
     float3 finalRgb = lerp(unrefractedHdr, waterCol, blendAlpha);
-    if (any(isnan(finalRgb)) || any(isinf(finalRgb)))
+    if (!all(isfinite(finalRgb)))
     {
-        finalRgb = unrefractedHdr;
+        finalRgb = all(isfinite(unrefractedHdr)) ? unrefractedHdr : float3(0.0f, 0.0f, 0.0f);
     }
-    finalRgb = max(finalRgb, 0.0f);
+    finalRgb = clamp(finalRgb, 0.0f, 65504.0f);
 
 #ifdef WATER_WRITE_VELOCITY
     WaterPsOut o;

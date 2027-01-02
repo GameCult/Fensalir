@@ -89,6 +89,7 @@ public sealed class GltfGpuMesh : IDisposable
     private readonly BindlessHeap bindless;
     private readonly List<ID3D12Resource> resources = [];
     private readonly List<BindlessSrv> allocatedSrvs = [];
+    private bool disposed;
 
     internal GltfGpuMesh(
         BindlessHeap bindless,
@@ -126,16 +127,22 @@ public sealed class GltfGpuMesh : IDisposable
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+
         foreach (var srv in allocatedSrvs)
         {
-            bindless.Free(srv);
+            bindless.Retire(srv);
         }
 
         allocatedSrvs.Clear();
 
         foreach (var resource in resources)
         {
-            resource.Dispose();
+            bindless.RetireResource(resource);
         }
 
         resources.Clear();
@@ -403,23 +410,29 @@ public sealed unsafe class GltfMeshLoader
         }
 
         // Traverse scene nodes so node transforms are preserved.
-        var nodes = model.DefaultScene?.VisualChildren ?? model.LogicalNodes;
+        // When DefaultScene is null, visit root nodes only so child subtrees are not duplicated.
+        var nodes = model.DefaultScene?.VisualChildren
+            ?? model.LogicalNodes.Where(static n => n.VisualParent is null);
+        PrimitiveType? firstSkippedNonTriangleMode = null;
+
         void VisitNode(SharpGLTF.Schema2.Node node)
         {
-            if (IsNonRenderableHelperNode(node.Name))
-            {
-                return;
-            }
-
-            if (node.Mesh is not null)
+            if (!IsNonRenderableHelperNode(node.Name) && node.Mesh is not null)
             {
                 var worldMatrix = node.WorldMatrix;
                 foreach (var prim in node.Mesh.Primitives)
                 {
-                    if (prim.DrawPrimitiveType != PrimitiveType.TRIANGLES)
+                    var mode = prim.DrawPrimitiveType;
+                    if (mode is PrimitiveType.POINTS or PrimitiveType.LINES or PrimitiveType.LINE_LOOP or PrimitiveType.LINE_STRIP)
                     {
-                        throw new NotSupportedException(
-                            $"glTF primitive mode '{prim.DrawPrimitiveType}' in '{glbPath}' is not supported; only PrimitiveType.TRIANGLES is supported.");
+                        firstSkippedNonTriangleMode ??= mode;
+                        continue;
+                    }
+
+                    if (mode is not (PrimitiveType.TRIANGLES or PrimitiveType.TRIANGLE_STRIP or PrimitiveType.TRIANGLE_FAN))
+                    {
+                        firstSkippedNonTriangleMode ??= mode;
+                        continue;
                     }
 
                     var positions = prim.GetVertexAccessor("POSITION")?.AsVector3Array();
@@ -430,40 +443,156 @@ public sealed unsafe class GltfMeshLoader
 
                     var normals = prim.GetVertexAccessor("NORMAL")?.AsVector3Array();
                     var uvs = prim.GetVertexAccessor("TEXCOORD_0")?.AsVector2Array();
-                    var primIndices = prim.GetIndices();
-                    if (primIndices is null || primIndices.Count == 0)
+                    var rawIndices = prim.GetIndices();
+                    var rawCount = rawIndices is not null && rawIndices.Count > 0
+                        ? rawIndices.Count
+                        : positions.Count;
+
+                    uint GetRawIndex(int k)
+                    {
+                        var idx = rawIndices is not null && rawIndices.Count > 0 ? rawIndices[k] : (uint)k;
+                        if (idx >= (uint)positions.Count)
+                        {
+                            throw new InvalidDataException(
+                                $"glTF primitive index {idx} in '{glbPath}' is out of range for {positions.Count} vertices.");
+                        }
+                        return idx;
+                    }
+
+                    List<uint> triIndices;
+                    if (mode == PrimitiveType.TRIANGLES)
+                    {
+                        if (rawCount % 3 != 0)
+                        {
+                            throw new InvalidDataException(
+                                $"glTF triangle primitive in '{glbPath}' has {rawCount} indices, which is not a multiple of 3.");
+                        }
+
+                        triIndices = new List<uint>(rawCount);
+                        for (var k = 0; k < rawCount; k++)
+                        {
+                            triIndices.Add(GetRawIndex(k));
+                        }
+                    }
+                    else if (mode == PrimitiveType.TRIANGLE_STRIP)
+                    {
+                        if (rawCount < 3)
+                        {
+                            continue;
+                        }
+
+                        triIndices = new List<uint>((rawCount - 2) * 3);
+                        for (var t = 0; t <= rawCount - 3; t++)
+                        {
+                            var a = GetRawIndex(t);
+                            var b = GetRawIndex(t + 1);
+                            var c = GetRawIndex(t + 2);
+                            if ((t & 1) != 0)
+                            {
+                                (a, b) = (b, a);
+                            }
+                            if (a == b || b == c || a == c)
+                            {
+                                continue;
+                            }
+                            triIndices.Add(a);
+                            triIndices.Add(b);
+                            triIndices.Add(c);
+                        }
+                    }
+                    else // PrimitiveType.TRIANGLE_FAN
+                    {
+                        if (rawCount < 3)
+                        {
+                            continue;
+                        }
+
+                        triIndices = new List<uint>((rawCount - 2) * 3);
+                        var hub = GetRawIndex(0);
+                        for (var t = 1; t <= rawCount - 2; t++)
+                        {
+                            var b = GetRawIndex(t);
+                            var c = GetRawIndex(t + 1);
+                            if (hub == b || b == c || hub == c)
+                            {
+                                continue;
+                            }
+                            triIndices.Add(hub);
+                            triIndices.Add(b);
+                            triIndices.Add(c);
+                        }
+                    }
+
+                    if (triIndices.Count == 0)
                     {
                         continue;
                     }
-                    if (primIndices.Count % 3 != 0)
-                    {
-                        throw new InvalidDataException(
-                            $"glTF triangle primitive in '{glbPath}' has {primIndices.Count} indices, which is not a multiple of 3.");
-                    }
 
-                    var baseVertex = (uint)vertices.Count;
                     var firstIndex = (uint)indices.Count;
                     var matIndex = GetOrCreateMaterial(prim.Material);
 
-                    for (var i = 0; i < positions.Count; i++)
+                    if (normals is not null)
                     {
-                        var p = positions[i];
-                        var worldP = Vector3.Transform(p, worldMatrix);
-                        boundsMin = Vector3.Min(boundsMin, worldP);
-                        boundsMax = Vector3.Max(boundsMax, worldP);
+                        var baseVertex = (uint)vertices.Count;
+                        for (var i = 0; i < positions.Count; i++)
+                        {
+                            var p = positions[i];
+                            var worldP = Vector3.Transform(p, worldMatrix);
+                            boundsMin = Vector3.Min(boundsMin, worldP);
+                            boundsMax = Vector3.Max(boundsMax, worldP);
 
-                        var n = normals is not null && i < normals.Count ? normals[i] : Vector3.UnitY;
-                        var uv = uvs is not null && i < uvs.Count ? uvs[i] : Vector2.Zero;
-                        vertices.Add(new PbrVertex { Position = p, Normal = n, Uv = uv });
+                            var n = i < normals.Count ? normals[i] : Vector3.UnitY;
+                            var uv = uvs is not null && i < uvs.Count ? uvs[i] : Vector2.Zero;
+                            vertices.Add(new PbrVertex { Position = p, Normal = n, Uv = uv });
+                        }
+
+                        foreach (var idx in triIndices)
+                        {
+                            indices.Add(baseVertex + idx);
+                        }
                     }
-
-                    foreach (var idx in primIndices)
+                    else
                     {
-                        indices.Add(baseVertex + idx);
+                        // glTF 2.0 §3.7.2.1: when NORMAL is omitted, compute flat per-triangle face normals.
+                        for (var t = 0; t < triIndices.Count; t += 3)
+                        {
+                            var ia = (int)triIndices[t];
+                            var ib = (int)triIndices[t + 1];
+                            var ic = (int)triIndices[t + 2];
+
+                            var p0 = positions[ia];
+                            var p1 = positions[ib];
+                            var p2 = positions[ic];
+
+                            var cross = Vector3.Cross(p1 - p0, p2 - p0);
+                            var len2 = cross.LengthSquared();
+                            var faceNormal = float.IsFinite(len2) && len2 > 1e-12f
+                                ? cross / MathF.Sqrt(len2)
+                                : Vector3.UnitY;
+
+                            var uv0 = uvs is not null && ia < uvs.Count ? uvs[ia] : Vector2.Zero;
+                            var uv1 = uvs is not null && ib < uvs.Count ? uvs[ib] : Vector2.Zero;
+                            var uv2 = uvs is not null && ic < uvs.Count ? uvs[ic] : Vector2.Zero;
+
+                            boundsMin = Vector3.Min(boundsMin, Vector3.Transform(p0, worldMatrix));
+                            boundsMax = Vector3.Max(boundsMax, Vector3.Transform(p0, worldMatrix));
+                            boundsMin = Vector3.Min(boundsMin, Vector3.Transform(p1, worldMatrix));
+                            boundsMax = Vector3.Max(boundsMax, Vector3.Transform(p1, worldMatrix));
+                            boundsMin = Vector3.Min(boundsMin, Vector3.Transform(p2, worldMatrix));
+                            boundsMax = Vector3.Max(boundsMax, Vector3.Transform(p2, worldMatrix));
+
+                            var triBase = (uint)vertices.Count;
+                            vertices.Add(new PbrVertex { Position = p0, Normal = faceNormal, Uv = uv0 });
+                            vertices.Add(new PbrVertex { Position = p1, Normal = faceNormal, Uv = uv1 });
+                            vertices.Add(new PbrVertex { Position = p2, Normal = faceNormal, Uv = uv2 });
+                            indices.Add(triBase);
+                            indices.Add(triBase + 1u);
+                            indices.Add(triBase + 2u);
+                        }
                     }
 
                     var (isDoubleSided, alphaMode) = materialFlagsMap[matIndex];
-                    subMeshes.Add(new PbrSubMesh(firstIndex, (uint)primIndices.Count, matIndex, worldMatrix, isDoubleSided, alphaMode));
+                    subMeshes.Add(new PbrSubMesh(firstIndex, (uint)triIndices.Count, matIndex, worldMatrix, isDoubleSided, alphaMode));
                 }
             }
 
@@ -480,6 +609,11 @@ public sealed unsafe class GltfMeshLoader
 
         if (vertices.Count == 0 || indices.Count == 0 || subMeshes.Count == 0)
         {
+            if (firstSkippedNonTriangleMode is { } skippedMode)
+            {
+                throw new NotSupportedException(
+                    $"glTF primitive mode '{skippedMode}' in '{glbPath}' is not supported and no renderable triangle primitives were found.");
+            }
             throw new InvalidOperationException($"glTF asset '{glbPath}' contains no drawable triangle geometry.");
         }
 

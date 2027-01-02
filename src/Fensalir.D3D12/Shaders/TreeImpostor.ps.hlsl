@@ -5,6 +5,7 @@
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
+static const float INV_PI = 0.31830988618f;
 
 struct FoliageRoot
 {
@@ -135,6 +136,23 @@ struct PsOut
     float4 AlbedoMetallic : SV_Target3;
 };
 
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
+float2 ComputeVelocityUv(float4 currClip, float4 prevClip)
+{
+    if (currClip.w <= 1e-6f || prevClip.w <= 1e-6f || !all(isfinite(currClip)) || !all(isfinite(prevClip)))
+    {
+        return float2(0.0f, 0.0f);
+    }
+    float2 currNdc = currClip.xy / currClip.w;
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    return (currNdc - prevNdc) * float2(0.5f, -0.5f);
+}
+
 float2 atlas_uv(float2 uv, float2 frame, float2 frameSize)
 {
     return clamp(frameSize * (frame + clamp(uv, 0.0f, 1.0f)), 0.0f, 1.0f);
@@ -142,8 +160,8 @@ float2 atlas_uv(float2 uv, float2 frame, float2 frameSize)
 
 float3 unpack_normal(float4 tex, float3 tangent, float3 binormal, float3 normal)
 {
-    float3 n = normalize(tex.xyz * 2.0f - 1.0f);
-    return normalize(tangent * n.x + binormal * n.y + normal * n.z);
+    float3 n = SafeNormalize(tex.xyz * 2.0f - 1.0f, float3(0.0f, 0.0f, 1.0f));
+    return SafeNormalize(tangent * n.x + binormal * n.y + normal * n.z, SafeNormalize(normal, float3(0.0f, 1.0f, 0.0f)));
 }
 
 float2 VogelDisk(uint sampleIdx, uint sampleCount, float phi)
@@ -262,10 +280,11 @@ PsOut main(PsIn input)
         texC = normalTex.Sample(clampSamp, atlasC);
     }
 
-    float3 n = normalize(
+    float3 n = SafeNormalize(
         unpack_normal(texA, input.WorldTangent, input.WorldBinormal, input.NormalA) * input.Weights.x +
         unpack_normal(texB, input.WorldTangent, input.WorldBinormal, input.NormalB) * input.Weights.y +
-        unpack_normal(texC, input.WorldTangent, input.WorldBinormal, input.NormalC) * input.Weights.z);
+        unpack_normal(texC, input.WorldTangent, input.WorldBinormal, input.NormalC) * input.Weights.z,
+        float3(0.0f, 1.0f, 0.0f));
 
     float leafAlpha = texA.a * input.Weights.x + texB.a * input.Weights.y + texC.a * input.Weights.z;
     float crownAo = lerp(0.60f, 1.04f, input.CrownY);
@@ -285,7 +304,7 @@ PsOut main(PsIn input)
     float3 backlight = lerp(albedo * p.BacklightAndStrength.rgb * lerp(0.55f, 1.25f, input.CrownY), float3(0.0f, 0.0f, 0.0f), isCharred)
         * leafAlpha * p.BacklightAndStrength.w;
 
-    float3 sunDir = normalize(float3(0.45f, 0.65f, -0.55f));
+    float3 sunDir = SafeNormalize(float3(0.45f, 0.65f, -0.55f), float3(0.0f, 1.0f, 0.0f));
     float3 sunColor = float3(1.0f, 0.95f, 0.85f);
     float sunEnergy = 4.0f;
     float shadow = 1.0f;
@@ -296,16 +315,16 @@ PsOut main(PsIn input)
         StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = sdBuf[0];
         shadow = SamplePssmShadow(sd, input.WorldPos, n, input.ViewDepth, input.Position.xy);
-        sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
+        sunDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, sunDir);
         sunColor = sd.LightColorAndIntensity.rgb;
         sunEnergy = sd.LightColorAndIntensity.w;
         iblIntensity = sd.IblIntensity;
     }
 
-    float3 viewDir = normalize(input.WorldPos - cam.CameraPos);
+    float3 viewDir = SafeNormalize(input.WorldPos - cam.CameraPos, float3(0.0f, 0.0f, -1.0f));
     float wrapNdotL = saturate(dot(n, sunDir) * 0.55f + 0.45f);
     float directAo = lerp(1.0f, ao, 0.65f);
-    float3 directSun = sunColor * sunEnergy * albedo * wrapNdotL * directAo * shadow;
+    float3 directSun = sunColor * sunEnergy * (albedo * (wrapNdotL * INV_PI)) * directAo * shadow;
 
     float backDot = pow(saturate(dot(viewDir, sunDir)), 3.0f);
     float3 sss = backlight * sunColor * sunEnergy * (backDot * 0.65f + 0.15f * wrapNdotL) * shadow;
@@ -314,17 +333,16 @@ PsOut main(PsIn input)
     if (fl.IrradianceSrv != INVALID_BINDLESS)
     {
         TextureCube<float4> irrTex = ResourceDescriptorHeap[fl.IrradianceSrv];
-        skyIbl = irrTex.SampleLevel(clampSamp, normalize(lerp(n, float3(0.0f, 1.0f, 0.0f), 0.5f)), 0.0f).rgb * iblIntensity;
+        skyIbl = irrTex.SampleLevel(clampSamp, SafeNormalize(lerp(n, float3(0.0f, 1.0f, 0.0f), 0.5f), float3(0.0f, 1.0f, 0.0f)), 0.0f).rgb * iblIntensity;
     }
 
     float3 radiance = directSun + sss + albedo * skyIbl * ao;
 
-    float2 currNdc = input.CurrClip.xy / max(1e-5f, input.CurrClip.w);
-    float2 prevNdc = input.PrevClip.xy / max(1e-5f, input.PrevClip.w);
-    float2 velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    float2 velocity = ComputeVelocityUv(input.CurrClip, input.PrevClip);
+    float3 safeRad = all(isfinite(radiance)) ? clamp(radiance, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
 
     PsOut o;
-    o.Color = float4(max(radiance, 0.0f), 1.0f);
+    o.Color = float4(safeRad, 1.0f);
     o.Velocity = velocity;
     o.NormalRoughness = float4(n, roughness);
     o.AlbedoMetallic = float4(albedo, 0.0f);

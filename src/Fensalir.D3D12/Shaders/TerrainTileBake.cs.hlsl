@@ -60,6 +60,10 @@ float sampleBaseDem(float wx, float wz, TileBakeParams params)
     Texture2D<float> baseDem = ResourceDescriptorHeap[gRoot.BaseDemSrv];
     SamplerState clampSamp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
     float mapSize = params.demInfo.z;
+    if (mapSize <= 1e-6f)
+    {
+        return 0.0f;
+    }
     float gridRes = params.demInfo.w;
     float2 clampedXz = clamp(float2(wx, wz), -mapSize * 0.5f, mapSize * 0.5f);
     float2 demUv = ((clampedXz + mapSize * 0.5f) / mapSize * (gridRes - 1.0f) + 0.5f) / gridRes;

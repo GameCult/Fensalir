@@ -108,7 +108,7 @@ float3 EvalBarkWorldDisplacement(
     {
         float3 flowUv = (worldPos - p.FlowOriginAndActive.xyz) * p.FlowInvExtent.xyz;
         float3 edgeFade = smoothstep(float3(0.0f, 0.0f, 0.0f), float3(0.10f, 0.10f, 0.10f), flowUv) *
-            smoothstep(float3(1.0f, 1.0f, 1.0f), float3(0.90f, 0.90f, 0.90f), flowUv);
+            (1.0f - smoothstep(float3(0.90f, 0.90f, 0.90f), float3(1.0f, 1.0f, 1.0f), flowUv));
         inFlow = edgeFade.x * edgeFade.y * edgeFade.z;
         if (inFlow > 0.001f)
         {

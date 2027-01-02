@@ -368,8 +368,8 @@ public sealed unsafe class RestirDiPass : IDisposable
         PbrMeshPass pbrPass,
         ReadOnlySpan<RestirLightGpu> lights,
         uint frameIndex,
-        float zNear = 0.25f,
-        float zFar = 500.0f,
+        float? zNear = null,
+        float? zFar = null,
         BindlessUav? outputRadianceUav = null,
         bool demodulateAlbedo = false,
         BindlessSrv? gpuLightBufferSrv = null,
@@ -380,6 +380,10 @@ public sealed unsafe class RestirDiPass : IDisposable
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+
+        var (derivedNear, derivedFar) = pbrPass.GetFrameCameraPlanes(frameSlotIndex, frameCameraSrv);
+        var resolvedNear = zNear is { } zn && float.IsFinite(zn) && zn > 1e-5f ? zn : derivedNear;
+        var resolvedFar = zFar is { } zf && float.IsFinite(zf) && zf > resolvedNear ? zf : MathF.Max(derivedFar, resolvedNear + 1.0f);
 
         var useCustomOutput = outputRadianceUav.HasValue;
         var outputMode = !useCustomOutput ? 0u : (demodulateAlbedo ? 2u : 1u);
@@ -428,8 +432,8 @@ public sealed unsafe class RestirDiPass : IDisposable
             LightCount = (uint)lightCount,
             FrameIndex = frameIndex,
             HasHistory = hasHistory ? 1u : 0u,
-            ZNear = zNear,
-            ZFar = zFar,
+            ZNear = resolvedNear,
+            ZFar = resolvedFar,
             OutputMode = outputMode,
             FullWidth = FullWidth,
             FullHeight = FullHeight,

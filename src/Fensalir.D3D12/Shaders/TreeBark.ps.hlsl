@@ -6,6 +6,7 @@
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
+static const float INV_PI = 0.31830988618f;
 
 struct FoliageRoot
 {
@@ -127,6 +128,23 @@ struct PsOut
     float4 NormalRoughness : SV_Target2;
     float4 AlbedoMetallic : SV_Target3;
 };
+
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
+float2 ComputeVelocityUv(float4 currClip, float4 prevClip)
+{
+    if (currClip.w <= 1e-6f || prevClip.w <= 1e-6f || !all(isfinite(currClip)) || !all(isfinite(prevClip)))
+    {
+        return float2(0.0f, 0.0f);
+    }
+    float2 currNdc = currClip.xy / currClip.w;
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    return (currNdc - prevNdc) * float2(0.5f, -0.5f);
+}
 
 float bark_hash21(float2 p)
 {
@@ -276,18 +294,18 @@ PsOut main(PsIn input)
 
     // Tangent-space normal perturbation
     float normalStrength = p.MaterialParams.x * lerp(1.0f, 0.65f, isCharred);
-    float3 nGeom = normalize(input.WorldNormal);
-    float3 tVec = normalize(input.WorldTangent.xyz - nGeom * dot(input.WorldTangent.xyz, nGeom));
-    float3 bVec = cross(nGeom, tVec) * input.WorldTangent.w;
+    float3 nGeom = SafeNormalize(input.WorldNormal, float3(0.0f, 1.0f, 0.0f));
+    float3 tVec = SafeNormalize(input.WorldTangent.xyz - nGeom * dot(input.WorldTangent.xyz, nGeom), float3(1.0f, 0.0f, 0.0f));
+    float3 bVec = SafeNormalize(cross(nGeom, tVec), float3(0.0f, 0.0f, 1.0f)) * input.WorldTangent.w;
     float3 nTs = nrmSample * 2.0f - 1.0f;
     nTs.xy *= normalStrength;
-    float3 n = normalize(tVec * nTs.x + bVec * nTs.y + nGeom * max(0.001f, nTs.z));
+    float3 n = SafeNormalize(tVec * nTs.x + bVec * nTs.y + nGeom * max(0.001f, nTs.z), nGeom);
 
     float ao = clamp(input.VertexColor.r, 0.15f, 1.0f) * lerp(0.48f, 1.0f, rootAo) * lerp(0.76f, 1.0f, furrowH);
     float aoLightAffect = p.MaterialParams.y;
     float roughness = lerp(clamp(0.74f + (1.0f - furrowH) * 0.22f, 0.70f, 0.96f), 0.98f, isCharred);
 
-    float3 sunDir = normalize(float3(0.45f, 0.65f, -0.55f));
+    float3 sunDir = SafeNormalize(float3(0.45f, 0.65f, -0.55f), float3(0.0f, 1.0f, 0.0f));
     float3 sunColor = float3(1.0f, 0.95f, 0.85f);
     float sunEnergy = 4.0f;
     float shadow = 1.0f;
@@ -298,20 +316,22 @@ PsOut main(PsIn input)
         StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = sdBuf[0];
         shadow = SamplePssmShadow(sd, input.WorldPos, n, input.ViewDepth, input.Position.xy);
-        sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
+        sunDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, sunDir);
         sunColor = sd.LightColorAndIntensity.rgb;
         sunEnergy = sd.LightColorAndIntensity.w;
         iblIntensity = sd.IblIntensity;
     }
 
     float nDotL = max(dot(n, sunDir), 0.0f);
-    float3 viewDir = normalize(cam.CameraPos - input.WorldPos);
-    float3 halfVec = normalize(sunDir + viewDir);
+    float3 viewDir = SafeNormalize(cam.CameraPos - input.WorldPos, float3(0.0f, 0.0f, 1.0f));
+    float3 halfVec = SafeNormalize(sunDir + viewDir, n);
     float specPow = lerp(8.0f, 48.0f, 1.0f - roughness);
-    float spec = pow(max(dot(n, halfVec), 0.0f), specPow) * 0.14f * (1.0f - roughness);
+    float spec = (nDotL > 0.0f)
+        ? (pow(max(dot(n, halfVec), 0.0f), specPow) * 0.14f * (1.0f - roughness))
+        : 0.0f;
     float directAo = lerp(1.0f, ao, aoLightAffect);
 
-    float3 directSun = sunColor * sunEnergy * (albedo * nDotL + spec) * directAo * shadow;
+    float3 directSun = sunColor * sunEnergy * (albedo * (nDotL * INV_PI) + spec) * directAo * shadow;
 
     float3 skyIbl = float3(0.10f, 0.13f, 0.18f) * iblIntensity;
     if (fl.IrradianceSrv != INVALID_BINDLESS)
@@ -322,12 +342,11 @@ PsOut main(PsIn input)
 
     float3 radiance = directSun + albedo * skyIbl * ao;
 
-    float2 currNdc = input.CurrClip.xy / max(1e-5f, input.CurrClip.w);
-    float2 prevNdc = input.PrevClip.xy / max(1e-5f, input.PrevClip.w);
-    float2 velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    float2 velocity = ComputeVelocityUv(input.CurrClip, input.PrevClip);
+    float3 safeRad = all(isfinite(radiance)) ? clamp(radiance, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
 
     PsOut o;
-    o.Color = float4(max(radiance, 0.0f), 1.0f);
+    o.Color = float4(safeRad, 1.0f);
     o.Velocity = velocity;
     o.NormalRoughness = float4(n, roughness);
     o.AlbedoMetallic = float4(albedo, 0.0f);

@@ -91,7 +91,12 @@ float Luminance(float3 rgb)
 
 float3 SanitizeRgb(float3 v)
 {
-    return (all(isfinite(v))) ? max(v, float3(0.0f, 0.0f, 0.0f)) : float3(0.0f, 0.0f, 0.0f);
+    return all(isfinite(v)) ? clamp(v, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+}
+
+float SafeLumaForMoment2(float luma)
+{
+    return (isfinite(luma) && luma > 0.0f) ? min(luma, 250.0f) : 0.0f;
 }
 
 // ============================================================================
@@ -125,11 +130,11 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
     float4 nr = normRoughTex.Load(int3(fullPx, 0));
 
     // Snapshot current depth & normal for next frame's temporal rejection.
-    prevDepthOut[px] = rawDepth;
-    prevNormOut[px] = nr;
+    prevDepthOut[px] = isfinite(rawDepth) ? rawDepth : 0.0f;
+    prevNormOut[px] = all(isfinite(nr)) ? nr : float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     float nLen2 = dot(nr.xyz, nr.xyz);
-    if (rawDepth <= 1e-6f || nLen2 < 1e-6f)
+    if (!isfinite(rawDepth) || rawDepth <= 1e-6f || !all(isfinite(nr.xyz)) || nLen2 < 1e-6f)
     {
         currHistOut[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         currMomOut[px] = float2(0.0f, 0.0f);
@@ -143,11 +148,12 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
     Texture2D<float4> rawTex = ResourceDescriptorHeap[gRoot.SrcSrv];
     float3 rawRgb = SanitizeRgb(rawTex.Load(int3(px, 0)).rgb);
     float rawLuma = Luminance(rawRgb);
+    float safeLuma = SafeLumaForMoment2(rawLuma);
 
     float3 accumRgb = rawRgb;
     float histLen = 1.0f;
     float m1 = rawLuma;
-    float m2 = rawLuma * rawLuma;
+    float m2 = safeLuma * safeLuma;
 
     // 3x3 bilateral neighborhood statistics for anti-smear history clamping
     // and fresh/disoccluded variance estimation (computed once).
@@ -155,7 +161,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 sumRgb = rawRgb;
     float3 sumRgb2 = rawRgb * rawRgb;
     float sumM1 = rawLuma;
-    float sumM2 = rawLuma * rawLuma;
+    float sumM2 = safeLuma * safeLuma;
     [unroll]
     for (int dy = -1; dy <= 1; dy++)
     {
@@ -173,30 +179,32 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
             uint2 qFull = DenoiseToFullPx(uint2(q), p);
             float qRawDepth = depthTex.Load(int3(qFull, 0));
-            if (qRawDepth <= 1e-6f)
+            if (!isfinite(qRawDepth) || qRawDepth <= 1e-6f)
             {
                 continue;
             }
             float qZ = LinearizeReverseZ(qRawDepth, p.ZNear, p.ZFar);
             float4 qNr = normRoughTex.Load(int3(qFull, 0));
             float qNLen2 = dot(qNr.xyz, qNr.xyz);
-            if (qNLen2 < 1e-6f)
+            if (!all(isfinite(qNr.xyz)) || qNLen2 < 1e-6f)
             {
                 continue;
             }
             float3 qN = qNr.xyz * rsqrt(qNLen2);
-            float wN = pow(max(dot(N, qN), 0.0f), 32.0f);
+            float nDot = dot(N, qN);
+            float wN = nDot > 0.0f ? pow(nDot, 32.0f) : 0.0f;
             float wZ = exp(-abs(linearZ - qZ) / max(linearZ * 0.05f, 0.05f));
             float w = wN * wZ;
             if (w > 1e-4f)
             {
                 float3 qRgb = SanitizeRgb(rawTex.Load(int3(q, 0)).rgb);
                 float qLuma = Luminance(qRgb);
+                float safeQLuma = SafeLumaForMoment2(qLuma);
                 sumW += w;
                 sumRgb += w * qRgb;
                 sumRgb2 += w * (qRgb * qRgb);
                 sumM1 += w * qLuma;
-                sumM2 += w * qLuma * qLuma;
+                sumM2 += w * safeQLuma * safeQLuma;
             }
         }
     }
@@ -217,7 +225,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
         float2 velocity = velTex.Load(int3(fullPx, 0));
         float2 prevUv = uv - velocity;
 
-        if (prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
+        if (all(isfinite(velocity)) && prevUv.x >= 0.0f && prevUv.x < 1.0f && prevUv.y >= 0.0f && prevUv.y < 1.0f)
         {
             // 2x2 bilateral bilinear temporal reprojection aligned to TraceToFullPx (exact identity at velocity=0).
             float2 prevPos = (prevUv * fullSize - 0.5f) / float(max(p.Scale, 1u));
@@ -266,7 +274,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
                 float prevRawDepth = prevDepthTex.Load(int3(tapPx, 0));
                 float3 prevN = prevNormTex.Load(int3(tapPx, 0)).xyz;
                 float prevNLen2 = dot(prevN, prevN);
-                if (prevRawDepth <= 1e-6f || prevNLen2 <= 1e-6f)
+                if (!isfinite(prevRawDepth) || prevRawDepth <= 1e-6f || !all(isfinite(prevN)) || prevNLen2 <= 1e-6f)
                 {
                     continue;
                 }
@@ -307,7 +315,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 
                 float clampDelta = length(clampedPrevRgb - prevHistRgb) / max(length(prevHistRgb), 0.05f);
                 float clampedM1 = clamp(prevMom.x, Luminance(clampMin), Luminance(clampMax));
-                float clampedM2 = max(prevMom.y, clampedM1 * clampedM1);
+                float clampedM2 = clamp(max(prevMom.y, clampedM1 * clampedM1), 0.0f, 65504.0f);
 
                 float minAlpha = lerp(MIN_TEMPORAL_ALPHA, 0.22f, saturate(motionPx / 12.0f));
                 histLen = min(prevHistLen + 1.0f, MAX_HISTORY_LEN);
@@ -319,7 +327,7 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
 
                 accumRgb = lerp(clampedPrevRgb, rawRgb, alpha);
                 m1 = lerp(clampedM1, rawLuma, alpha);
-                m2 = lerp(clampedM2, rawLuma * rawLuma, alpha);
+                m2 = lerp(clampedM2, safeLuma * safeLuma, alpha);
             }
         }
     }
@@ -334,9 +342,14 @@ void TemporalAccumulate(uint3 dispatchThreadId : SV_DispatchThreadID)
         variance = max(variance, spatialVar * blend);
     }
 
-    currHistOut[px] = float4(accumRgb, histLen);
-    currMomOut[px] = float2(m1, m2);
-    outTex[px] = float4(accumRgb, variance);
+    float3 safeAccum = SanitizeRgb(accumRgb);
+    float safeM1 = (isfinite(m1) && m1 > 0.0f) ? min(m1, 65504.0f) : 0.0f;
+    float safeM2 = (isfinite(m2) && m2 > 0.0f) ? min(m2, 65504.0f) : 0.0f;
+    float safeVar = (isfinite(variance) && variance > 0.0f) ? min(variance, 65504.0f) : 0.0f;
+
+    currHistOut[px] = float4(safeAccum, histLen);
+    currMomOut[px] = float2(safeM1, safeM2);
+    outTex[px] = float4(safeAccum, safeVar);
 }
 
 // ============================================================================
@@ -368,7 +381,7 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
     float rawDepth = depthTex.Load(int3(px, 0));
     float4 nr = normRoughTex.Load(int3(px, 0));
     float nLen2 = dot(nr.xyz, nr.xyz);
-    if (rawDepth <= 1e-6f || nLen2 < 1e-6f)
+    if (!isfinite(rawDepth) || rawDepth <= 1e-6f || !all(isfinite(nr.xyz)) || nLen2 < 1e-6f)
     {
         dstTex[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
@@ -389,33 +402,37 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
     float rawR = depthTex.Load(int3(clamp(int2(px) + int2( 1, 0), int2(0, 0), maxPx), 0));
     float rawU = depthTex.Load(int3(clamp(int2(px) + int2( 0,-1), int2(0, 0), maxPx), 0));
     float rawD = depthTex.Load(int3(clamp(int2(px) + int2( 0, 1), int2(0, 0), maxPx), 0));
+    bool validL = isfinite(rawL) && rawL > 1e-6f;
+    bool validR = isfinite(rawR) && rawR > 1e-6f;
+    bool validU = isfinite(rawU) && rawU > 1e-6f;
+    bool validD = isfinite(rawD) && rawD > 1e-6f;
     float dzDx = 0.0f;
-    if (rawL > 1e-6f && rawR > 1e-6f)
+    if (validL && validR)
     {
         float zL = LinearizeReverseZ(rawL, p.ZNear, p.ZFar);
         float zR = LinearizeReverseZ(rawR, p.ZNear, p.ZFar);
         dzDx = (abs(zR - zCenter) < abs(zCenter - zL)) ? (zR - zCenter) : (zCenter - zL);
     }
-    else if (rawR > 1e-6f)
+    else if (validR)
     {
         dzDx = LinearizeReverseZ(rawR, p.ZNear, p.ZFar) - zCenter;
     }
-    else if (rawL > 1e-6f)
+    else if (validL)
     {
         dzDx = zCenter - LinearizeReverseZ(rawL, p.ZNear, p.ZFar);
     }
     float dzDy = 0.0f;
-    if (rawU > 1e-6f && rawD > 1e-6f)
+    if (validU && validD)
     {
         float zU = LinearizeReverseZ(rawU, p.ZNear, p.ZFar);
         float zD = LinearizeReverseZ(rawD, p.ZNear, p.ZFar);
         dzDy = (abs(zD - zCenter) < abs(zCenter - zU)) ? (zD - zCenter) : (zCenter - zU);
     }
-    else if (rawD > 1e-6f)
+    else if (validD)
     {
         dzDy = LinearizeReverseZ(rawD, p.ZNear, p.ZFar) - zCenter;
     }
-    else if (rawU > 1e-6f)
+    else if (validU)
     {
         dzDy = zCenter - LinearizeReverseZ(rawU, p.ZNear, p.ZFar);
     }
@@ -480,14 +497,14 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
 
             float qRawDepth = depthTex.Load(int3(q, 0));
-            if (qRawDepth <= 1e-6f)
+            if (!isfinite(qRawDepth) || qRawDepth <= 1e-6f)
             {
                 continue;
             }
             float qZ = LinearizeReverseZ(qRawDepth, p.ZNear, p.ZFar);
             float4 qNr = normRoughTex.Load(int3(q, 0));
             float qNLen2 = dot(qNr.xyz, qNr.xyz);
-            if (qNLen2 < 1e-6f)
+            if (!all(isfinite(qNr.xyz)) || qNLen2 < 1e-6f)
             {
                 continue;
             }
@@ -497,7 +514,8 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 qRgb = SanitizeRgb(qVal.rgb);
             float qLuma = Luminance(qRgb);
 
-            float wN = pow(max(dot(nCenter, qN), 0.0f), 64.0f);
+            float nDot = dot(nCenter, qN);
+            float wN = nDot > 0.0f ? pow(nDot, 64.0f) : 0.0f;
             float dzStep = (dzDx * float(dx) + dzDy * float(dy)) * stepF;
             float expectedZ = zCenter + dzStep;
             float planeErr = abs(qZ - expectedZ);
@@ -523,6 +541,8 @@ void ATrousFilter(uint3 dispatchThreadId : SV_DispatchThreadID)
         filteredVar = sumVar * invW * invW;
     }
 
+    filteredRgb = SanitizeRgb(filteredRgb);
+    filteredVar = (isfinite(filteredVar) && filteredVar > 0.0f) ? min(filteredVar, 65504.0f) : 0.0f;
     dstTex[px] = float4(filteredRgb, filteredVar);
 
     // Standard SVGF 2017: feed back the 1st A-Trous pass (step == 1) into temporal history
@@ -555,7 +575,7 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
     float rawDepth = depthTex.Load(int3(px, 0));
-    if (rawDepth <= 1e-6f)
+    if (!isfinite(rawDepth) || rawDepth <= 1e-6f)
     {
         return;
     }
@@ -563,7 +583,7 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
     float3 fullNRaw = normRoughTex.Load(int3(px, 0)).xyz;
     float fullNLen2 = dot(fullNRaw, fullNRaw);
-    if (fullNLen2 < 1e-6f)
+    if (!all(isfinite(fullNRaw)) || fullNLen2 < 1e-6f)
     {
         return;
     }
@@ -615,7 +635,7 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
             float tapRawDepth = halfDepthTex.Load(int3(tapPx, 0));
             float3 tapNRaw = halfNormTex.Load(int3(tapPx, 0)).xyz;
             float tapNLen2 = dot(tapNRaw, tapNRaw);
-            if (tapRawDepth <= 1e-6f || tapNLen2 < 1e-6f)
+            if (!isfinite(tapRawDepth) || tapRawDepth <= 1e-6f || !all(isfinite(tapNRaw)) || tapNLen2 < 1e-6f)
             {
                 continue;
             }
@@ -625,7 +645,8 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 tapRgb = SanitizeRgb(srcTex.Load(int3(tapPx, 0)).rgb);
 
             float wZ = exp(-abs(fullZ - tapZ) * invSigmaZ);
-            float wN = pow(max(dot(fullN, tapN), 0.0f), 32.0f);
+            float nDot = dot(fullN, tapN);
+            float wN = nDot > 0.0f ? pow(nDot, 32.0f) : 0.0f;
             float geomW = wZ * wN;
             if (geomW > bestGeomW)
             {
@@ -656,6 +677,8 @@ void ReModulateAndComposite(uint3 dispatchThreadId : SV_DispatchThreadID)
     {
         RWTexture2D<float4> hdrUav = ResourceDescriptorHeap[gRoot.DstUav];
         float4 prev = hdrUav[px];
-        hdrUav[px] = float4(prev.rgb + directRgb, prev.a);
+        float3 sumRgb = prev.rgb + directRgb;
+        float3 safeRgb = all(isfinite(sumRgb)) ? clamp(sumRgb, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+        hdrUav[px] = float4(safeRgb, prev.a);
     }
 }

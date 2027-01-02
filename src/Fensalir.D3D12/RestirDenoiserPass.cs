@@ -202,8 +202,8 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         ID3D12GraphicsCommandList cmd,
         int frameSlotIndex,
         PbrMeshPass pbrPass,
-        float zNear = 0.25f,
-        float zFar = 500.0f,
+        float? zNear = null,
+        float? zFar = null,
         bool demodulateAlbedo = true,
         BindlessSrv? frameCameraSrv = null,
         RestirDiPass? sourcePass = null,
@@ -216,6 +216,9 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         ValidateScale(sourcePass, expectedScale);
 
         var resolvedCamSrv = frameCameraSrv ?? pbrPass.GetFrameCameraSrv(frameSlotIndex);
+        var (derivedNear, derivedFar) = pbrPass.GetFrameCameraPlanes(frameSlotIndex, resolvedCamSrv);
+        var resolvedNear = zNear is { } zn && float.IsFinite(zn) && zn > 1e-5f ? zn : derivedNear;
+        var resolvedFar = zFar is { } zf && float.IsFinite(zf) && zf > resolvedNear ? zf : MathF.Max(derivedFar, resolvedNear + 1.0f);
         var prevIdx = 1 - currIdx;
         var p = new RestirDenoiseParamsGpu
         {
@@ -235,8 +238,8 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
             Height = Height,
             HasHistory = hasHistory ? 1u : 0u,
             DemodulateEnabled = demodulateAlbedo ? 1u : 0u,
-            ZNear = zNear,
-            ZFar = zFar,
+            ZNear = resolvedNear,
+            ZFar = resolvedFar,
             FrameCameraSrv = resolvedCamSrv.IsValid ? resolvedCamSrv.Index : uint.MaxValue,
             CurrNormalSrv = prevNormalSrvs[currIdx].Index,
             FullWidth = FullWidth,

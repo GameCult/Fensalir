@@ -177,7 +177,15 @@ public sealed unsafe class ContactShadowPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        var sunDirView = Vector3.Normalize(Vector3.TransformNormal(Vector3.Normalize(directionToSunWorld), view));
+        var sunWorldLen2 = directionToSunWorld.LengthSquared();
+        var sunDirWorld = float.IsFinite(sunWorldLen2) && sunWorldLen2 > 1e-12f
+            ? Vector3.Normalize(directionToSunWorld)
+            : Vector3.UnitY;
+        var sunDirViewRaw = Vector3.TransformNormal(sunDirWorld, view);
+        var sunViewLen2 = sunDirViewRaw.LengthSquared();
+        var sunDirView = float.IsFinite(sunViewLen2) && sunViewLen2 > 1e-12f
+            ? Vector3.Normalize(sunDirViewRaw)
+            : Vector3.UnitY;
 
         var p = new ContactShadowParamsGpu
         {

@@ -427,9 +427,9 @@ public sealed unsafe class WaterMeshGpu : IDisposable
         }
         disposed = true;
 
-        if (IndexSrv.IsValid) bindless.Free(IndexSrv);
-        if (VertexSrv.IsValid) bindless.Free(VertexSrv);
-        indexBuffer.Dispose();
-        vertexBuffer.Dispose();
+        if (IndexSrv.IsValid) bindless.Retire(IndexSrv);
+        if (VertexSrv.IsValid) bindless.Retire(VertexSrv);
+        bindless.RetireResource(indexBuffer);
+        bindless.RetireResource(vertexBuffer);
     }
 }

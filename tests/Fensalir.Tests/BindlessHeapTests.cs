@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Fensalir.Contracts;
 using Fensalir.D3D12;
 using Vortice.Direct3D12;
@@ -91,5 +93,261 @@ public sealed class BindlessHeapTests
         // Out-of-bounds index rejected.
         Assert.Throws<ArgumentOutOfRangeException>(() => heap.Free(new BindlessSrv(BindlessHeap.MaxResourceDescriptors)));
         Assert.Throws<ArgumentOutOfRangeException>(() => heap.Free(new BindlessSampler(BindlessHeap.MaxSamplerDescriptors)));
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void BindlessHandles_DefaultIsInvalid_ZeroIsValid_MaxIsInvalid_AndSizeIs4Bytes()
+    {
+        Assert.Equal(4, Unsafe.SizeOf<BindlessSrv>());
+        Assert.Equal(4, Unsafe.SizeOf<BindlessUav>());
+        Assert.Equal(4, Unsafe.SizeOf<BindlessSampler>());
+
+        BindlessSrv defaultSrv = default;
+        Assert.False(defaultSrv.IsValid);
+        Assert.Equal(BindlessSrv.InvalidIndex, defaultSrv.Index);
+        Assert.Equal(BindlessSrv.Invalid, defaultSrv);
+        Assert.Equal(new BindlessSrv(uint.MaxValue), defaultSrv);
+        Assert.Equal("BindlessSrv(Invalid)", defaultSrv.ToString());
+
+        var zeroSrv = new BindlessSrv(0u);
+        Assert.True(zeroSrv.IsValid);
+        Assert.Equal(0u, zeroSrv.Index);
+        zeroSrv.Deconstruct(out var srvIdx);
+        Assert.Equal(0u, srvIdx);
+        Assert.Equal("BindlessSrv(0)", zeroSrv.ToString());
+
+        BindlessUav defaultUav = default;
+        Assert.False(defaultUav.IsValid);
+        Assert.Equal(BindlessUav.InvalidIndex, defaultUav.Index);
+        Assert.Equal(BindlessUav.Invalid, defaultUav);
+        Assert.Equal(new BindlessUav(uint.MaxValue), defaultUav);
+        Assert.Equal("BindlessUav(Invalid)", defaultUav.ToString());
+
+        var zeroUav = new BindlessUav(0u);
+        Assert.True(zeroUav.IsValid);
+        Assert.Equal(0u, zeroUav.Index);
+        zeroUav.Deconstruct(out var uavIdx);
+        Assert.Equal(0u, uavIdx);
+        Assert.Equal("BindlessUav(0)", zeroUav.ToString());
+
+        BindlessSampler defaultSampler = default;
+        Assert.False(defaultSampler.IsValid);
+        Assert.Equal(BindlessSampler.InvalidIndex, defaultSampler.Index);
+        Assert.Equal(BindlessSampler.Invalid, defaultSampler);
+        Assert.Equal(new BindlessSampler(uint.MaxValue), defaultSampler);
+        Assert.Equal("BindlessSampler(Invalid)", defaultSampler.ToString());
+
+        var zeroSampler = new BindlessSampler(0u);
+        Assert.True(zeroSampler.IsValid);
+        Assert.Equal(0u, zeroSampler.Index);
+        zeroSampler.Deconstruct(out var smpIdx);
+        Assert.Equal(0u, smpIdx);
+        Assert.Equal("BindlessSampler(0)", zeroSampler.ToString());
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void FrameLightingDataGpu_DefaultConstructor_InitializesAll12SrvsToInvalid()
+    {
+        Assert.Equal(160, Unsafe.SizeOf<FrameLightingDataGpu>());
+        Assert.Equal(160, Marshal.SizeOf<FrameLightingDataGpu>());
+
+        var fl = new FrameLightingDataGpu();
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.IrradianceSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.PmremSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.BrdfLutSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.ShadowDataSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.AoSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.ContactShadowSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.LightBufferSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.TileLightHeaderSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.TileLightIndicesSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.SkyVisSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.HeightOccSrv);
+        Assert.Equal(BindlessSrv.InvalidIndex, fl.ZoneTintSrv);
+        Assert.Equal(1.0f, fl.ZoneSkyBoost);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void BindlessHeap_DeferredRetirement_HoldsSlotsUntilDrain_RejectsDoubleRetire_AndFlushesOnDispose()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var tex = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, 16, 16, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.Common);
+
+        var trackerOnDrain = new TrackingDisposable();
+        var trackerOnDispose = new TrackingDisposable();
+
+        using (var heap = new BindlessHeap(device.Device))
+        {
+            Assert.False(heap.IsDeferredRetirementActive);
+
+            using (var frameRing = new FrameRing(device.Device, frameCount: 3, bindless: heap))
+            {
+                Assert.True(heap.IsDeferredRetirementActive);
+                Assert.Throws<InvalidOperationException>(() => new FrameRing(device.Device, frameCount: 3, bindless: heap));
+
+                var srv = heap.AllocateSrv(tex);
+                var uav = heap.AllocateUav(tex);
+                var smp = heap.AllocateSampler(SamplerDescription.LinearClamp);
+                Assert.Equal(2, heap.LiveResourceCount);
+                Assert.Equal(1, heap.LiveSamplerCount);
+
+                // Frame 0: retire slots & object via both Free() and Retire().
+                _ = frameRing.BeginFrame();
+                heap.Free(srv);
+                heap.Retire(uav);
+                heap.Free(smp);
+                heap.RetireResource(trackerOnDrain);
+
+                Assert.Equal(0, heap.LiveResourceCount);
+                Assert.Equal(0, heap.LiveSamplerCount);
+                Assert.Equal(2, heap.PendingResourceRetirementCount);
+                Assert.Equal(1, heap.PendingSamplerRetirementCount);
+                Assert.Equal(1, heap.PendingObjectRetirementCount);
+                Assert.False(trackerOnDrain.Disposed);
+
+                // Double-retire and double-free must throw synchronously.
+                Assert.Throws<InvalidOperationException>(() => heap.Retire(srv));
+                Assert.Throws<InvalidOperationException>(() => heap.Free(uav));
+                Assert.Throws<InvalidOperationException>(() => heap.Retire(smp));
+
+                // Next allocations must NOT reuse retired slots while still pending.
+                var freshSrv = heap.AllocateSrv(tex);
+                var freshSmp = heap.AllocateSampler(SamplerDescription.PointClamp);
+                Assert.NotEqual(srv.Index, freshSrv.Index);
+                Assert.NotEqual(uav.Index, freshSrv.Index);
+                Assert.NotEqual(smp.Index, freshSmp.Index);
+
+                frameRing.EndFrame(device.DirectQueue);
+
+                // Frames 1 and 2 advance without draining slot 0 yet.
+                _ = frameRing.BeginFrame();
+                frameRing.EndFrame(device.DirectQueue);
+
+                _ = frameRing.BeginFrame();
+                frameRing.EndFrame(device.DirectQueue);
+
+                // Frame 3 wraps back to slot 0, waits on frame 0's fence, and drains completed retirements.
+                _ = frameRing.BeginFrame();
+                Assert.Equal(0, heap.PendingResourceRetirementCount);
+                Assert.Equal(0, heap.PendingSamplerRetirementCount);
+                Assert.Equal(0, heap.PendingObjectRetirementCount);
+                Assert.True(trackerOnDrain.Disposed);
+
+                // Now the drained slots are back on the free-list and reused.
+                var reusedSrv = heap.AllocateSrv(tex);
+                var reusedSmp = heap.AllocateSampler(SamplerDescription.LinearClamp);
+                Assert.True(reusedSrv.Index == srv.Index || reusedSrv.Index == uav.Index);
+                Assert.Equal(smp.Index, reusedSmp.Index);
+
+                // Retire one more object without ending/draining to verify BindlessHeap.Dispose flushes all remaining.
+                heap.Retire(freshSrv);
+                heap.Retire(reusedSrv);
+                heap.Retire(freshSmp);
+                heap.Retire(reusedSmp);
+                heap.RetireResource(trackerOnDispose);
+                Assert.False(trackerOnDispose.Disposed);
+                frameRing.EndFrame(device.DirectQueue);
+            }
+
+            // FrameRing.Dispose detaches owner without flushing uncompleted retirements.
+            Assert.False(heap.IsDeferredRetirementActive);
+            Assert.False(trackerOnDispose.Disposed);
+
+            device.WaitForIdle();
+        }
+
+        // BindlessHeap.Dispose flushes all pending/sealed retirements.
+        Assert.True(trackerOnDispose.Disposed);
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void HiZPyramidPass_MidFrameResize_DefersRetirementAndPassesGbv()
+    {
+        using var device = FensalirDevice.CreateHeadless(128, 128, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var heap = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device, frameCount: 3, bindless: heap);
+        using var hiZ = new HiZPyramidPass(device, heap, 128, 128);
+
+        var depthDesc128 = ResourceDescription.Texture2D(Format.R32_Float, 128, 128, 1, 1);
+        using var depthTex128 = new D3D12TrackedResource(
+            device.Device.CreateCommittedResource(HeapType.Default, depthDesc128, ResourceStates.NonPixelShaderResource),
+            ResourceStates.NonPixelShaderResource,
+            "TestDepth128");
+
+        var depthDesc64 = ResourceDescription.Texture2D(Format.R32_Float, 64, 64, 1, 1);
+        using var depthTex64 = new D3D12TrackedResource(
+            device.Device.CreateCommittedResource(HeapType.Default, depthDesc64, ResourceStates.NonPixelShaderResource),
+            ResourceStates.NonPixelShaderResource,
+            "TestDepth64");
+
+        var slot0 = frameRing.BeginFrame();
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot0.DirectAllocator))
+        {
+            hiZ.Build(cmd, depthTex128, 128, 128);
+            // Mid-frame resize on the same command list before ExecuteCommandList: old Hi-Z textures & descriptors MUST be deferred!
+            hiZ.Resize(64, 64);
+            Assert.True(heap.PendingResourceRetirementCount > 0);
+            Assert.True(heap.PendingObjectRetirementCount >= 2);
+
+            hiZ.Build(cmd, depthTex64, 64, 64);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+
+        // Advance 3 frames to exercise fence-gated drain without WaitForIdle().
+        for (var f = 0; f < 3; f++)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            hiZ.Build(cmd, depthTex64, 64, 64);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        Assert.Equal(0, heap.PendingResourceRetirementCount);
+        Assert.Equal(0, heap.PendingObjectRetirementCount);
+
+        device.WaitForIdle();
+        Assert.Empty(device.DrainValidationErrors());
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void WaitForFenceBounded_ThrowsDeviceLostOnTimeout()
+    {
+        using var device = FensalirDevice.CreateHeadless(64, 64, enableDebugLayer: false);
+        using var fence = device.Device.CreateFence(0, FenceFlags.None);
+        using var fenceEvent = new AutoResetEvent(false);
+
+        var callbackCount = 0;
+        var ex = Assert.Throws<FensalirDeviceLostException>(() =>
+            FensalirDevice.WaitForFenceBounded(
+                device.Device,
+                fence,
+                targetValue: 1,
+                fenceEvent,
+                TimeSpan.FromMilliseconds(15),
+                "TimeoutTestOp",
+                (_, _) => callbackCount++));
+
+        Assert.Equal("TimeoutTestOp", ex.Operation);
+        Assert.Equal(1, callbackCount);
+    }
+
+    private sealed class TrackingDisposable : IDisposable
+    {
+        public bool Disposed { get; private set; }
+
+        public void Dispose() => Disposed = true;
     }
 }

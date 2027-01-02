@@ -9,9 +9,20 @@ public sealed unsafe class D3D12UploadRing : IDisposable
     private readonly ID3D12Resource resource;
     private readonly byte* mapped;
     private int cursor;
+    private bool disposed;
 
     public D3D12UploadRing(ID3D12Device device, int capacityBytes, string name)
     {
+        ArgumentNullException.ThrowIfNull(device);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacityBytes);
+        if (capacityBytes > int.MaxValue - 255)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(capacityBytes),
+                capacityBytes,
+                "Upload ring capacity must align to 256 bytes within Int32.MaxValue.");
+        }
+
         CapacityBytes = Align256(capacityBytes);
         Name = name;
         resource = device.CreateCommittedResource(
@@ -19,8 +30,16 @@ public sealed unsafe class D3D12UploadRing : IDisposable
             ResourceDescription.Buffer((ulong)CapacityBytes),
             ResourceStates.GenericRead,
             null);
-        resource.Name = name;
-        mapped = (byte*)resource.Map<byte>(0);
+        try
+        {
+            resource.Name = name;
+            mapped = (byte*)resource.Map<byte>(0);
+        }
+        catch
+        {
+            resource.Dispose();
+            throw;
+        }
     }
 
     public int CapacityBytes { get; }
@@ -29,17 +48,36 @@ public sealed unsafe class D3D12UploadRing : IDisposable
 
     public string Name { get; }
 
-    public ulong GpuVirtualAddress => resource.GPUVirtualAddress;
+    public ulong GpuVirtualAddress
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return resource.GPUVirtualAddress;
+        }
+    }
 
-    public ID3D12Resource Resource => resource;
+    public ID3D12Resource Resource
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return resource;
+        }
+    }
 
-    public void Reset() => cursor = 0;
+    public void Reset()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        cursor = 0;
+    }
 
     public D3D12UploadAllocation WriteConstant<T>(in T value)
         where T : unmanaged
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         var size = Align256(Unsafe.SizeOf<T>());
-        if (cursor + size > CapacityBytes)
+        if (checked(cursor + size) > CapacityBytes)
         {
             throw new InvalidOperationException(
                 $"D3D12 upload ring '{Name}' exhausted ({cursor}/{CapacityBytes} bytes used, requested {size} bytes).");
@@ -47,16 +85,17 @@ public sealed unsafe class D3D12UploadRing : IDisposable
 
         var offset = cursor;
         Unsafe.Write(mapped + offset, value);
-        cursor += size;
+        cursor = checked(cursor + size);
         return new D3D12UploadAllocation(GpuVirtualAddress + (ulong)offset, (uint)size, offset, Unsafe.SizeOf<T>());
     }
 
     public D3D12UploadAllocation WriteArray<T>(ReadOnlySpan<T> values)
         where T : unmanaged
     {
-        var byteCount = Unsafe.SizeOf<T>() * values.Length;
+        ObjectDisposedException.ThrowIf(disposed, this);
+        var byteCount = checked(Unsafe.SizeOf<T>() * values.Length);
         var size = Align256(byteCount);
-        if (cursor + size > CapacityBytes)
+        if (checked(cursor + size) > CapacityBytes)
         {
             throw new InvalidOperationException(
                 $"D3D12 upload ring '{Name}' exhausted ({cursor}/{CapacityBytes} bytes used, requested {size} bytes).");
@@ -68,17 +107,23 @@ public sealed unsafe class D3D12UploadRing : IDisposable
             MemoryMarshal.AsBytes(values).CopyTo(new Span<byte>(mapped + offset, byteCount));
         }
 
-        cursor += size;
+        cursor = checked(cursor + size);
         return new D3D12UploadAllocation(GpuVirtualAddress + (ulong)offset, (uint)size, offset, byteCount);
     }
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
         resource.Unmap(0, null);
         resource.Dispose();
     }
 
-    private static int Align256(int value) => (value + 255) & ~255;
+    private static int Align256(int value) => checked((value + 255) & ~255);
 }
 
 public readonly record struct D3D12UploadAllocation(

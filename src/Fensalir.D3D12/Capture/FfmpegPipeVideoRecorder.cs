@@ -30,6 +30,7 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
     private byte[]? _rowScratch;
     private int _framesWritten;
     private bool _finished;
+    private bool _aborted;
     private bool _disposed;
 
     public FfmpegPipeVideoRecorder(FfmpegVideoOptions options)
@@ -75,18 +76,43 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
         _process = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start '{options.FfmpegExecutable}'. Ensure ffmpeg is on PATH.");
-        _stdin = _process.StandardInput.BaseStream;
 
-        Stream stderrStream = _process.StandardError.BaseStream;
-        string logPath = _logPath;
-        Action<string>? onLog = _options.OnLog;
-        _stderrDrainTask = Task.Run(() => DrainStderrAsync(stderrStream, logPath, onLog));
+        try
+        {
+            _stdin = _process.StandardInput.BaseStream;
 
-        _wallClock.Start();
-        Log(
-            $"CAPTURE_RECORDER_STARTED: out='{_outputPath}' {Width}x{Height}@{Fps}fps " +
-            $"pixFmt={PixelFormat.ToFfmpegPixFmt()} totalFrames={TotalFrames} " +
-            $"audio={(hasAudio ? options.AudioPath : "none")} log='{_logPath}'");
+            Stream stderrStream = _process.StandardError.BaseStream;
+            string logPath = _logPath;
+            Action<string>? onLog = _options.OnLog;
+            _stderrDrainTask = Task.Run(() => DrainStderrAsync(stderrStream, logPath, onLog));
+
+            _wallClock.Start();
+            Log(
+                $"CAPTURE_RECORDER_STARTED: out='{_outputPath}' {Width}x{Height}@{Fps}fps " +
+                $"pixFmt={PixelFormat.ToFfmpegPixFmt()} totalFrames={TotalFrames} " +
+                $"audio={(hasAudio ? options.AudioPath : "none")} log='{_logPath}'");
+        }
+        catch
+        {
+            if (_stdin is not null)
+            {
+                try { _stdin.Dispose(); } catch { }
+                _stdin = null;
+            }
+
+            try
+            {
+                if (!_process.HasExited)
+                {
+                    _process.Kill(entireProcessTree: true);
+                }
+            }
+            catch { }
+
+            try { _process.Dispose(); } catch { }
+            _process = null;
+            throw;
+        }
     }
 
     internal FfmpegPipeVideoRecorder(FfmpegVideoOptions options, Stream pipeStream, bool leaveOpen = false)
@@ -199,8 +225,18 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
                 nameof(tightlyPacked));
         }
 
-        if (_finished || HasFailed || _stdin is null)
+        if (_finished || _aborted || HasFailed || _stdin is null)
         {
+            return false;
+        }
+
+        if (_process is { HasExited: true })
+        {
+            int exitedCode = _process.ExitCode;
+            ExitCode ??= exitedCode;
+            HasFailed = true;
+            LastError = $"ffmpeg exited prematurely (code {exitedCode}) before frame {_framesWritten}.";
+            Log($"[Capture] Error: {LastError}");
             return false;
         }
 
@@ -238,7 +274,10 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
         }
     }
 
-    public void WritePitchedFrame(in CapturedFrame frame)
+    public void WritePitchedFrame(in CapturedFrame frame) =>
+        _ = TryWritePitchedFrame(in frame);
+
+    public bool TryWritePitchedFrame(in CapturedFrame frame)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -272,20 +311,96 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
                 nameof(frame));
         }
 
-        if (_finished || HasFailed || _stdin is null)
+        if (_finished || _aborted || HasFailed || _stdin is null)
         {
-            return;
+            return false;
+        }
+
+        if (_process is { HasExited: true })
+        {
+            int exitedCode = _process.ExitCode;
+            ExitCode ??= exitedCode;
+            HasFailed = true;
+            LastError = $"ffmpeg exited prematurely (code {exitedCode}) before frame {_framesWritten}.";
+            Log($"[Capture] Error: {LastError}");
+            return false;
         }
 
         if (frame.RowPitchBytes == _rowBytes)
         {
-            WriteFrame(frame.PitchedBytes[.._expectedFrameBytes], frame.Meta);
-            return;
+            return WriteFrame(frame.PitchedBytes[.._expectedFrameBytes], frame.Meta);
         }
 
         _rowScratch ??= GC.AllocateUninitializedArray<byte>(_expectedFrameBytes);
         PixelRowPacker.UnpadRows(frame.PitchedBytes, frame.RowPitchBytes, Width, Height, _bpp, _rowScratch);
-        WriteFrame(_rowScratch, frame.Meta);
+        return WriteFrame(_rowScratch, frame.Meta);
+    }
+
+    public void Abort()
+    {
+        if (_aborted)
+        {
+            return;
+        }
+
+        _aborted = true;
+        _finished = true;
+        HasFailed = true;
+        LastError ??= "Capture aborted.";
+
+        if (_stdin is not null)
+        {
+            if (!_leavePipeOpen)
+            {
+                try
+                {
+                    _stdin.Dispose();
+                }
+                catch
+                {
+                    // Ignore pipe close errors during abort.
+                }
+            }
+
+            _stdin = null;
+        }
+
+        if (_process is not null)
+        {
+            try
+            {
+                if (!_process.HasExited)
+                {
+                    _process.Kill(entireProcessTree: true);
+                }
+
+                _process.WaitForExit(2_000);
+                if (_process.HasExited)
+                {
+                    ExitCode ??= _process.ExitCode;
+                }
+            }
+            catch (Exception ex)
+            {
+                SafeLog(_options.OnLog, $"[Capture] Warning: Error aborting ffmpeg process: {ex.Message}");
+            }
+        }
+
+        ExitCode ??= -1;
+
+        if (_stderrDrainTask is not null)
+        {
+            try
+            {
+                _stderrDrainTask.Wait(2_000);
+            }
+            catch
+            {
+                // Ignore stderr drain timeout/exceptions during abort.
+            }
+        }
+
+        _wallClock.Stop();
     }
 
     public int Finish()
@@ -395,7 +510,14 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
         if (!_finished)
         {
-            Finish();
+            if (HasFailed || _aborted)
+            {
+                Abort();
+            }
+            else
+            {
+                Finish();
+            }
         }
 
         _disposed = true;
@@ -478,23 +600,102 @@ public sealed class FfmpegPipeVideoRecorder : IDisposable
 
     internal static async Task DrainStderrAsync(Stream stderrStream, string logPath, Action<string>? log)
     {
+        FileStream? logFile = null;
         try
         {
-            await using var logFile = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
-            await stderrStream.CopyToAsync(logFile).ConfigureAwait(false);
-            await logFile.FlushAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            log?.Invoke($"[Capture] Warning: ffmpeg stderr log drain error: {ex.Message}");
             try
             {
-                await stderrStream.CopyToAsync(Stream.Null).ConfigureAwait(false);
+                logFile = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
             }
-            catch (Exception drainEx)
+            catch (Exception ex)
             {
-                log?.Invoke($"[Capture] Warning: ffmpeg stderr null drain error: {drainEx.Message}");
+                SafeLog(log, $"[Capture] Warning: ffmpeg stderr log drain error: {ex.Message}");
             }
+
+            byte[] buffer = new byte[8192];
+            while (true)
+            {
+                int bytesRead;
+                try
+                {
+                    bytesRead = await stderrStream.ReadAsync(buffer).ConfigureAwait(false);
+                }
+                catch (Exception readEx)
+                {
+                    SafeLog(log, $"[Capture] Warning: ffmpeg stderr read error: {readEx.Message}");
+                    break;
+                }
+
+                if (bytesRead <= 0)
+                {
+                    break;
+                }
+
+                if (logFile is not null)
+                {
+                    try
+                    {
+                        await logFile.WriteAsync(buffer.AsMemory(0, bytesRead)).ConfigureAwait(false);
+                    }
+                    catch (Exception writeEx)
+                    {
+                        SafeLog(log, $"[Capture] Warning: ffmpeg stderr log drain error: {writeEx.Message}");
+                        try
+                        {
+                            await logFile.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // Ignore dispose errors on broken log stream.
+                        }
+
+                        logFile = null;
+                    }
+                }
+            }
+
+            if (logFile is not null)
+            {
+                try
+                {
+                    await logFile.FlushAsync().ConfigureAwait(false);
+                }
+                catch (Exception flushEx)
+                {
+                    SafeLog(log, $"[Capture] Warning: ffmpeg stderr log drain error: {flushEx.Message}");
+                }
+            }
+        }
+        finally
+        {
+            if (logFile is not null)
+            {
+                try
+                {
+                    await logFile.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Ignore dispose errors on stderr log file.
+                }
+            }
+        }
+    }
+
+    private static void SafeLog(Action<string>? log, string message)
+    {
+        if (log is null)
+        {
+            return;
+        }
+
+        try
+        {
+            log(message);
+        }
+        catch
+        {
+            // Never let log callback failures deadlock or crash stderr draining / abort.
         }
     }
 

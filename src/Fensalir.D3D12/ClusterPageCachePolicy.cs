@@ -144,7 +144,7 @@ public static class ClusterPageCachePolicy
             for (var s = 0; s < slots.Length; s++)
             {
                 ref readonly var slot = ref slots[s];
-                if (!slot.Occupied || slot.Pinned || slot.PendingReclaim)
+                if (!slot.Occupied || slot.Pinned || slot.PendingReclaim || slot.LastUsedFrame >= currentFrame)
                 {
                     continue;
                 }
@@ -185,7 +185,8 @@ public static class ClusterPageCachePolicy
         var s0 = new Vector3(m.M11, m.M12, m.M13).Length();
         var s1 = new Vector3(m.M21, m.M22, m.M23).Length();
         var s2 = new Vector3(m.M31, m.M32, m.M33).Length();
-        return MathF.Max(s0, MathF.Max(s1, s2));
+        var maxScale = MathF.Max(s0, MathF.Max(s1, s2));
+        return float.IsFinite(maxScale) ? maxScale : 1f;
     }
 
     internal static void TransformPageBounds(
@@ -195,7 +196,12 @@ public static class ClusterPageCachePolicy
         out Vector3 worldCenter,
         out float worldRadius)
     {
-        worldCenter = Vector3.Transform(localBounds.SphereCenter, model);
-        worldRadius = localBounds.SphereRadius * maxScale;
+        var wc = Vector3.Transform(localBounds.SphereCenter, model);
+        worldCenter = float.IsFinite(wc.X) && float.IsFinite(wc.Y) && float.IsFinite(wc.Z)
+            ? wc
+            : localBounds.SphereCenter;
+        var safeScale = float.IsFinite(maxScale) && maxScale >= 0f ? maxScale : 1f;
+        var wr = localBounds.SphereRadius * safeScale;
+        worldRadius = float.IsFinite(wr) ? wr : localBounds.SphereRadius;
     }
 }

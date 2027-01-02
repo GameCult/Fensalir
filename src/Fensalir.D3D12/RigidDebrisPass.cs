@@ -360,8 +360,38 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         };
     }
 
+    internal static float SanitizeFadeDuration(float fadeDuration) =>
+        float.IsFinite(fadeDuration) ? MathF.Max(0f, fadeDuration) : 1.2f;
+
+    internal static float SanitizeDemNormalStep(float demNormalStep) =>
+        float.IsFinite(demNormalStep) && demNormalStep > 0f ? demNormalStep : 0.5f;
+
+    internal static System.Numerics.Vector4 SanitizeDemInfo(System.Numerics.Vector4 demInfo) =>
+        new(
+            float.IsFinite(demInfo.X) ? demInfo.X : 0f,
+            float.IsFinite(demInfo.Y) ? demInfo.Y : 0f,
+            float.IsFinite(demInfo.Z) && demInfo.Z > 0f ? demInfo.Z : 1f,
+            float.IsFinite(demInfo.W) && demInfo.W >= 2f ? demInfo.W : 2f);
+
+    internal static System.Numerics.Vector4 SanitizeVec4(
+        System.Numerics.Vector4 v,
+        System.Numerics.Vector4 fallback) =>
+        new(
+            float.IsFinite(v.X) ? v.X : fallback.X,
+            float.IsFinite(v.Y) ? v.Y : fallback.Y,
+            float.IsFinite(v.Z) ? v.Z : fallback.Z,
+            float.IsFinite(v.W) ? v.W : fallback.W);
+
+    internal static RigidDebrisObbColliderGpu SanitizeCollider(in RigidDebrisObbColliderGpu coll)
+    {
+        var copy = coll;
+        copy.Restitution = float.IsFinite(coll.Restitution) ? Math.Clamp(coll.Restitution, 0f, 1f) : 0.35f;
+        copy.Friction = float.IsFinite(coll.Friction) ? Math.Clamp(coll.Friction, 0f, 10f) : 0.55f;
+        return copy;
+    }
     /// <summary>
-    /// Marks the persistent debris pool to be zero-cleared on the next <see cref="RecordStep"/>.
+    /// Marks the persistent debris pool to be zero-cleared on the next <see cref="RecordStep"/>,
+    /// and prevents <see cref="RecordDraw"/> from rendering stale debris before the next step runs.
     /// </summary>
     public void Clear()
     {
@@ -416,7 +446,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             needsClear = false;
         }
 
-        var bounds = dem.DeltaTexGutterBounds;
+        var bounds = SanitizeVec4(dem.DeltaTexGutterBounds, new System.Numerics.Vector4(0f, 0f, -1e4f, 1e4f));
         if (bounds == System.Numerics.Vector4.Zero)
         {
             bounds = new System.Numerics.Vector4(0f, 0f, -1e4f, 1e4f);
@@ -426,7 +456,10 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         var safeTime = float.IsFinite(timeSeconds) ? timeSeconds : 0f;
         var safeGravity = float.IsFinite(gravity) ? gravity : -20f;
         var safeGroundY = float.IsFinite(groundY) ? groundY : -1e5f;
-        var safeFade = float.IsFinite(fadeDuration) ? MathF.Max(0f, fadeDuration) : 1.2f;
+        var safeFade = SanitizeFadeDuration(fadeDuration);
+        var safeDemInfo = SanitizeDemInfo(dem.DemInfo);
+        var safeTileOriginSizeInner = SanitizeVec4(dem.DeltaTileOriginSizeInner, System.Numerics.Vector4.Zero);
+        var safeDemNormalStep = SanitizeDemNormalStep(dem.DemNormalStep);
 
         var pMapped = paramBuffers[frameSlotIndex]!.Map<RigidDebrisStepParamsGpu>(0, 1);
         pMapped[0] = new RigidDebrisStepParamsGpu
@@ -443,8 +476,8 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             LinearClampSampler = linearClampSampler.Index,
             LinearDrag = 0.08f,
             AngularDrag = 0.12f,
-            DemInfo = dem.DemInfo,
-            DeltaTileOriginSizeInner = dem.DeltaTileOriginSizeInner,
+            DemInfo = safeDemInfo,
+            DeltaTileOriginSizeInner = safeTileOriginSizeInner,
             DeltaTexGutterBounds = bounds,
             FadeDuration = safeFade,
             SleepLinSpeed = 0.35f,
@@ -452,7 +485,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             SleepFrameThreshold = 12u,
             GroundRestitutionScale = 1.0f,
             GroundFriction = 0.62f,
-            DemNormalStep = dem.DemNormalStep > 0f ? dem.DemNormalStep : 0.5f,
+            DemNormalStep = safeDemNormalStep,
             BounceMinSpeed = 1.4f,
         };
         paramBuffers[frameSlotIndex]!.Unmap(0, null);
@@ -473,7 +506,10 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         if (colliderCount > 0)
         {
             var cMapped = colliderBuffers[frameSlotIndex]!.Map<RigidDebrisObbColliderGpu>(0, (int)colliderCount);
-            colliders[..(int)colliderCount].CopyTo(cMapped);
+            for (var i = 0; i < (int)colliderCount; i++)
+            {
+                cMapped[i] = SanitizeCollider(in colliders[i]);
+            }
             colliderBuffers[frameSlotIndex]!.Unmap(0, null);
         }
 
@@ -541,6 +577,13 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
 
+        if (needsClear)
+        {
+            return;
+        }
+
+        var safeFade = SanitizeFadeDuration(fadeDuration);
+
         stateBuffer!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         aliveIndicesBuffer!.Transition(commandList, ResourceStates.NonPixelShaderResource);
         indirectArgsBuffer!.Transition(commandList, ResourceStates.IndirectArgument);
@@ -577,7 +620,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             ActiveVerse = activeVerse,
             VerseIdSrv = verseIdSrv is { IsValid: true } v ? v.Index : BindlessSrv.InvalidIndex,
             PortalBufferSrv = portalBufferSrv is { IsValid: true } p ? p.Index : BindlessSrv.InvalidIndex,
-            FadeDurationBits = BitConverter.SingleToUInt32Bits(fadeDuration),
+            FadeDurationBits = BitConverter.SingleToUInt32Bits(safeFade),
         };
         commandList.SetGraphicsRoot32BitConstants(0, 9, &rc, 0);
 
@@ -596,42 +639,42 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         }
         disposed = true;
 
-        if (linearClampSampler.IsValid) bindless.Free(linearClampSampler);
+        if (linearClampSampler.IsValid) bindless.Retire(linearClampSampler);
         linearClampSampler = BindlessSampler.Invalid;
 
-        if (stateSrv.IsValid) bindless.Free(stateSrv);
-        if (stateUav.IsValid) bindless.Free(stateUav);
-        if (aliveIndicesSrv.IsValid) bindless.Free(aliveIndicesSrv);
-        if (aliveIndicesUav.IsValid) bindless.Free(aliveIndicesUav);
-        if (indirectArgsUav.IsValid) bindless.Free(indirectArgsUav);
+        if (stateSrv.IsValid) bindless.Retire(stateSrv);
+        if (stateUav.IsValid) bindless.Retire(stateUav);
+        if (aliveIndicesSrv.IsValid) bindless.Retire(aliveIndicesSrv);
+        if (aliveIndicesUav.IsValid) bindless.Retire(aliveIndicesUav);
+        if (indirectArgsUav.IsValid) bindless.Retire(indirectArgsUav);
 
         for (var i = 0; i < frameCount; i++)
         {
-            if (paramSrvs[i].IsValid) bindless.Free(paramSrvs[i]);
+            if (paramSrvs[i].IsValid) bindless.Retire(paramSrvs[i]);
             paramSrvs[i] = BindlessSrv.Invalid;
-            paramBuffers[i]?.Dispose();
+            bindless.RetireResource(paramBuffers[i]);
             paramBuffers[i] = null;
 
-            if (spawnSrvs[i].IsValid) bindless.Free(spawnSrvs[i]);
+            if (spawnSrvs[i].IsValid) bindless.Retire(spawnSrvs[i]);
             spawnSrvs[i] = BindlessSrv.Invalid;
-            spawnBuffers[i]?.Dispose();
+            bindless.RetireResource(spawnBuffers[i]);
             spawnBuffers[i] = null;
 
-            if (colliderSrvs[i].IsValid) bindless.Free(colliderSrvs[i]);
+            if (colliderSrvs[i].IsValid) bindless.Retire(colliderSrvs[i]);
             colliderSrvs[i] = BindlessSrv.Invalid;
-            colliderBuffers[i]?.Dispose();
+            bindless.RetireResource(colliderBuffers[i]);
             colliderBuffers[i] = null;
         }
 
-        zeroStateUpload?.Dispose();
-        resetArgsUpload?.Dispose();
-        indirectArgsBuffer?.Dispose();
-        aliveIndicesBuffer?.Dispose();
-        stateBuffer?.Dispose();
-        commandSignature?.Dispose();
-        drawPso?.Dispose();
-        stepPso?.Dispose();
-        spawnPso?.Dispose();
+        bindless.RetireResource(zeroStateUpload);
+        bindless.RetireResource(resetArgsUpload);
+        bindless.RetireResource(indirectArgsBuffer);
+        bindless.RetireResource(aliveIndicesBuffer);
+        bindless.RetireResource(stateBuffer);
+        bindless.RetireResource(commandSignature);
+        bindless.RetireResource(drawPso);
+        bindless.RetireResource(stepPso);
+        bindless.RetireResource(spawnPso);
     }
 
     [StructLayout(LayoutKind.Sequential)]

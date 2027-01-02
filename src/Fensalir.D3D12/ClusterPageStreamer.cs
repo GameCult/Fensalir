@@ -122,6 +122,67 @@ internal sealed class ClusterPageStreamer : IDisposable
         }
     }
 
+    public void DiscardCompleted()
+    {
+        while (completed.TryDequeue(out _))
+        {
+        }
+    }
+
+    public void PurgeAsset(int assetIndex, uint generation)
+    {
+        lock (sync)
+        {
+            permanentFailed.RemoveWhere(k => k.AssetIndex == assetIndex && k.Generation == generation);
+            if (retryCounts.Count > 0)
+            {
+                List<(int AssetIndex, uint Generation, ushort PageId)>? toRemove = null;
+                foreach (var k in retryCounts.Keys)
+                {
+                    if (k.AssetIndex == assetIndex && k.Generation == generation)
+                    {
+                        toRemove ??= [];
+                        toRemove.Add(k);
+                    }
+                }
+
+                if (toRemove is not null)
+                {
+                    for (var i = 0; i < toRemove.Count; i++)
+                    {
+                        retryCounts.Remove(toRemove[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    internal (int PermanentFailed, int Retrying) GetFailureCountsForAsset(int assetIndex, uint generation)
+    {
+        lock (sync)
+        {
+            var perm = 0;
+            foreach (var k in permanentFailed)
+            {
+                if (k.AssetIndex == assetIndex && k.Generation == generation)
+                {
+                    perm++;
+                }
+            }
+
+            var retrying = 0;
+            foreach (var k in retryCounts.Keys)
+            {
+                if (k.AssetIndex == assetIndex && k.Generation == generation)
+                {
+                    retrying++;
+                }
+            }
+
+            return (perm, retrying);
+        }
+    }
+
     private async Task RunWorkerAsync()
     {
         var ct = cts.Token;

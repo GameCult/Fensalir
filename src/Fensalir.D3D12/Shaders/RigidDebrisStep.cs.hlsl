@@ -217,16 +217,21 @@ float SampleBaseDem(float2 worldXz, RigidDebrisStepParams p)
     float2 clamped = clamp(worldXz, -halfArena, halfArena);
     float2 demUv = ((clamped + halfArena) / mapSize * maxIdx + 0.5f) / gridRes;
     float raw = baseDem.SampleLevel(clampSamp, demUv, 0.0f);
-    return (p.DemInfo.y > 0.0f) ? (p.DemInfo.x + raw * p.DemInfo.y) : raw;
+    if (!isfinite(raw))
+    {
+        return 0.0f;
+    }
+    float scaled = (p.DemInfo.y > 0.0f) ? (p.DemInfo.x + raw * p.DemInfo.y) : raw;
+    return isfinite(scaled) ? scaled : 0.0f;
 }
 
 float SampleDemWorldHeight(float2 worldXz, RigidDebrisStepParams p)
 {
-    float mapSize = max(1.0f, p.DemInfo.z);
+    float mapSize = isfinite(p.DemInfo.z) ? max(1.0f, p.DemInfo.z) : 1.0f;
     float halfArena = mapSize * 0.5f;
     float baseH = SampleBaseDem(worldXz, p);
-    float hMin = p.DeltaTexGutterBounds.z;
-    float hMax = p.DeltaTexGutterBounds.w;
+    float hMin = isfinite(p.DeltaTexGutterBounds.z) ? p.DeltaTexGutterBounds.z : -1e4f;
+    float hMax = isfinite(p.DeltaTexGutterBounds.w) ? p.DeltaTexGutterBounds.w : 1e4f;
     if (hMax < hMin)
     {
         float tmp = hMin;
@@ -245,7 +250,8 @@ float SampleDemWorldHeight(float2 worldXz, RigidDebrisStepParams p)
         {
             float edgeDist = halfArena - max(abs(worldXz.x), abs(worldXz.y));
             float taper = smoothstep(0.0f, 8.0f, edgeDist);
-            float dh = deltaTex.SampleLevel(clampSamp, ToBakedUvWorld(worldXz, p), 0.0f).r * taper;
+            float dhSample = deltaTex.SampleLevel(clampSamp, ToBakedUvWorld(worldXz, p), 0.0f).r;
+            float dh = isfinite(dhSample) ? (dhSample * taper) : 0.0f;
             return clamp(baseH + dh, hMin, hMax);
         }
     }
@@ -254,7 +260,7 @@ float SampleDemWorldHeight(float2 worldXz, RigidDebrisStepParams p)
 
 void SampleDemHeightAndNormal(float2 worldXz, RigidDebrisStepParams p, out float h, out float3 n)
 {
-    float stepM = max(0.05f, p.DemNormalStep);
+    float stepM = isfinite(p.DemNormalStep) ? max(0.05f, p.DemNormalStep) : 0.5f;
     h = SampleDemWorldHeight(worldXz, p);
     float hL = SampleDemWorldHeight(worldXz - float2(stepM, 0.0f), p);
     float hR = SampleDemWorldHeight(worldXz + float2(stepM, 0.0f), p);
@@ -365,8 +371,11 @@ void ApplyContactImpulse(
         float3 invI_rXn = ApplyWorldInvInertia(q, invILocal, rXn);
         float denomN = 1.0f + dot(n, cross(invI_rXn, r));
 
-        float e = (vN < -bounceMinSpeed) ? clamp(restitution, 0.0f, 0.99f) : 0.0f;
-        float j = -(1.0f + e) * vN / max(denomN, 1e-6f);
+        float safeRestitution = isfinite(restitution) ? clamp(restitution, 0.0f, 0.99f) : 0.0f;
+        float safeFriction = isfinite(friction) ? clamp(friction, 0.0f, 10.0f) : 0.5f;
+        float e = (vN < -bounceMinSpeed) ? safeRestitution : 0.0f;
+        float rawJ = -(1.0f + e) * vN / max(denomN, 1e-6f);
+        float j = isfinite(rawJ) ? max(0.0f, rawJ) : 0.0f;
         float3 impN = n * j;
         vel += impN;
         angVel += ApplyWorldInvInertia(q, invILocal, cross(r, impN));
@@ -374,12 +383,13 @@ void ApplyContactImpulse(
         float3 vAfterN = vel + cross(angVel, r) - bodyVel;
         float3 vTan = vAfterN - n * dot(vAfterN, n);
         float vTanLen = length(vTan);
-        if (vTanLen > 1e-5f)
+        if (isfinite(vTanLen) && vTanLen > 1e-5f)
         {
             float3 tDir = vTan / vTanLen;
             float3 rXt = cross(r, tDir);
             float denomT = 1.0f + dot(tDir, cross(ApplyWorldInvInertia(q, invILocal, rXt), r));
-            float jt = clamp(-vTanLen / max(denomT, 1e-6f), -friction * j, friction * j);
+            float rawJt = -vTanLen / max(denomT, 1e-6f);
+            float jt = isfinite(rawJt) ? clamp(rawJt, -safeFriction * j, safeFriction * j) : 0.0f;
             float3 impT = tDir * jt;
             vel += impT;
             angVel += ApplyWorldInvInertia(q, invILocal, cross(r, impT));
@@ -632,8 +642,10 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                 {
                     pos += nWorld * pen;
                     float3 r = SupportManifoldLever(ax, ay, az, halfExtents, nWorld);
-                    float mu = 0.5f * (st.Friction + coll.Friction);
-                    float e = 0.5f * (st.Restitution + coll.Restitution);
+                    float collFriction = isfinite(coll.Friction) ? clamp(coll.Friction, 0.0f, 10.0f) : 0.5f;
+                    float collRestitution = isfinite(coll.Restitution) ? clamp(coll.Restitution, 0.0f, 1.0f) : 0.35f;
+                    float mu = 0.5f * (st.Friction + collFriction);
+                    float e = 0.5f * (st.Restitution + collRestitution);
                     float3 collVel = SanitizeVec3(coll.Velocity, float3(0.0f, 0.0f, 0.0f));
                     ApplyContactImpulse(
                         vel,

@@ -386,14 +386,14 @@ public sealed unsafe class ClusterPagePool : IDisposable
         {
             for (var i = 0; i < uploadRings.Length; i++)
             {
-                uploadRings[i]?.Dispose();
+                bindless.RetireResource(uploadRings[i]);
             }
         }
 
         if (poolSrv.IsValid)
         {
-            bindless.Free(poolSrv);
+            bindless.Retire(poolSrv);
         }
-        poolBuffer?.Dispose();
+        bindless.RetireResource(poolBuffer);
     }
 }

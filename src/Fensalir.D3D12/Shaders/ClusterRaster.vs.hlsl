@@ -68,7 +68,7 @@ float3 DecodeOctNormal(int octX, int octY)
     }
     float3 n = float3(ox, oy, nz);
     float len = length(n);
-    return (len > 1e-6f) ? (n / len) : float3(0.0f, 1.0f, 0.0f);
+    return (isfinite(len) && len > 1e-6f) ? (n / len) : float3(0.0f, 1.0f, 0.0f);
 }
 
 PbrVsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
@@ -157,7 +157,7 @@ PbrVsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 
     float3 worldNormal = mul(float4(localNormal, 0.0f), inst.NormalMatrix).xyz;
     float wnLen = length(worldNormal);
-    worldNormal = (wnLen > 1e-6f) ? (worldNormal / wnLen) : float3(0.0f, 1.0f, 0.0f);
+    worldNormal = (isfinite(wnLen) && wnLen > 1e-6f) ? (worldNormal / wnLen) : float3(0.0f, 1.0f, 0.0f);
 
     float4 clipPosJittered = mul(worldPos, cam.ViewProjJittered);
     float4 currClipUnjittered = mul(worldPos, cam.ViewProjUnjittered);

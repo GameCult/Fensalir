@@ -188,13 +188,13 @@ public sealed unsafe class ExecuteIndirectClusterRasterBackend : IClusterRasterB
 
         if (indirectArgUav.IsValid)
         {
-            bindless.Free(indirectArgUav);
+            bindless.Retire(indirectArgUav);
             indirectArgUav = BindlessUav.Invalid;
         }
-        indirectArgBuffer?.Dispose();
-        drawCommandSignature?.Dispose();
-        rasterPso?.Dispose();
-        indirectBuildPso?.Dispose();
+        bindless.RetireResource(indirectArgBuffer);
+        bindless.RetireResource(drawCommandSignature);
+        bindless.RetireResource(rasterPso);
+        bindless.RetireResource(indirectBuildPso);
     }
 
     [StructLayout(LayoutKind.Sequential)]

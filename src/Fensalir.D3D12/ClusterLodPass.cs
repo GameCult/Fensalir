@@ -18,6 +18,148 @@ namespace Fensalir.D3D12;
 public sealed unsafe class ClusterLodPass : IDisposable
 {
     public const uint MaxDispatchableClusters = 65_535u * 64u;
+    public const uint MaxAllowedClusters = 1u << 24;
+    public const uint MaxAllowedPages = 1u << 22;
+    public const uint MaxAllowedGroupWords = 1u << 20;
+    public const uint MaxAllowedTileBounds = 1u << 22;
+    public const uint MaxAllowedVisibleClusters = 1u << 22;
+    public const uint MaxAllowedCandidates = 1u << 23;
+
+    internal sealed class MetadataSlabAllocator
+    {
+        private readonly record struct SlabRange(uint Offset, uint Length)
+        {
+            public uint End => Offset + Length;
+        }
+
+        private readonly uint capacity;
+        private readonly List<SlabRange> freeRanges = [];
+
+        public MetadataSlabAllocator(uint capacity)
+        {
+            this.capacity = capacity;
+        }
+
+        public uint Capacity => capacity;
+        public uint HighWaterMark { get; private set; }
+        internal int FreeRangeCount => freeRanges.Count;
+
+        public bool CanAllocate(uint count)
+        {
+            if (count == 0u)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < freeRanges.Count; i++)
+            {
+                if (freeRanges[i].Length >= count)
+                {
+                    return true;
+                }
+            }
+
+            return (ulong)HighWaterMark + count <= capacity;
+        }
+
+        public uint Allocate(uint count)
+        {
+            if (count == 0u)
+            {
+                return 0u;
+            }
+
+            for (var i = 0; i < freeRanges.Count; i++)
+            {
+                var r = freeRanges[i];
+                if (r.Length >= count)
+                {
+                    var off = r.Offset;
+                    if (r.Length == count)
+                    {
+                        freeRanges.RemoveAt(i);
+                    }
+                    else
+                    {
+                        freeRanges[i] = new SlabRange(r.Offset + count, r.Length - count);
+                    }
+                    return off;
+                }
+            }
+
+            if ((ulong)HighWaterMark + count > capacity)
+            {
+                throw new InvalidOperationException(
+                    $"Metadata slab capacity exceeded ({HighWaterMark} + {count} > {capacity}).");
+            }
+
+            var tailOff = HighWaterMark;
+            HighWaterMark += count;
+            return tailOff;
+        }
+
+        public void Free(uint offset, uint count)
+        {
+            if (count == 0u)
+            {
+                return;
+            }
+
+            if ((ulong)offset + count > HighWaterMark)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(count),
+                    $"Freed slab [{offset}, {(ulong)offset + count}) exceeds HighWaterMark ({HighWaterMark}).");
+            }
+
+            var idx = 0;
+            while (idx < freeRanges.Count && freeRanges[idx].Offset < offset)
+            {
+                idx++;
+            }
+
+            if (idx > 0 && freeRanges[idx - 1].End > offset)
+            {
+                throw new InvalidOperationException("Double free or overlapping slab free (left).");
+            }
+            if (idx < freeRanges.Count && (ulong)offset + count > freeRanges[idx].Offset)
+            {
+                throw new InvalidOperationException("Double free or overlapping slab free (right).");
+            }
+
+            var mergedOff = offset;
+            var mergedLen = count;
+
+            if (idx > 0 && freeRanges[idx - 1].End == mergedOff)
+            {
+                mergedOff = freeRanges[idx - 1].Offset;
+                mergedLen += freeRanges[idx - 1].Length;
+                idx--;
+                freeRanges.RemoveAt(idx);
+            }
+
+            if (idx < freeRanges.Count && mergedOff + mergedLen == freeRanges[idx].Offset)
+            {
+                mergedLen += freeRanges[idx].Length;
+                freeRanges.RemoveAt(idx);
+            }
+
+            if (mergedOff + mergedLen == HighWaterMark)
+            {
+                HighWaterMark = mergedOff;
+            }
+            else
+            {
+                freeRanges.Insert(idx, new SlabRange(mergedOff, mergedLen));
+            }
+        }
+
+        public void Reset()
+        {
+            freeRanges.Clear();
+            HighWaterMark = 0u;
+        }
+    }
 
     private sealed class RegisteredAsset
     {
@@ -145,13 +287,12 @@ public sealed unsafe class ClusterLodPass : IDisposable
     private uint[] expandedMaskScratch = [];
     private bool[] pageBoolScratch = [];
 
-    private uint allocatedClusters;
-    private uint allocatedPages;
-    private uint allocatedGroupWords;
-    private uint allocatedTileBounds;
-
-    private uint uploadedClusterCount;
-    private uint uploadedTileBoundsCount;
+    private readonly MetadataSlabAllocator clusterAllocator;
+    private readonly MetadataSlabAllocator pageAllocator;
+    private readonly MetadataSlabAllocator groupWordAllocator;
+    private readonly MetadataSlabAllocator tileBoundsAllocator;
+    private readonly List<(uint Offset, uint Count)> dirtyClusterRanges = [];
+    private readonly List<(uint Offset, uint Count)> dirtyTileBoundsRanges = [];
     private bool pageTableDirty;
     private bool groupBitsetDirty;
 
@@ -195,6 +336,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
         pageResidentCpu = new uint[this.options.MaxPages];
         Array.Fill(pageResidentCpu, ClusterLodConstants.InvalidIndex);
         groupBitsetCpu = new uint[this.options.MaxGroupWords];
+
+        clusterAllocator = new MetadataSlabAllocator(this.options.MaxClusters);
+        pageAllocator = new MetadataSlabAllocator(this.options.MaxPages);
+        groupWordAllocator = new MetadataSlabAllocator(this.options.MaxGroupWords);
+        tileBoundsAllocator = new MetadataSlabAllocator(this.options.MaxTileBounds);
 
         instanceBuffers = new ID3D12Resource?[frameCount];
         instanceSrvs = new BindlessSrv[frameCount];
@@ -351,24 +497,52 @@ public sealed unsafe class ClusterLodPass : IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(options), "FrameCount must be >= 1.");
         }
-        if (options.MaxClusters == 0 || options.MaxClusters > MaxDispatchableClusters)
+        var maxClustersLimit = Math.Min(MaxDispatchableClusters, MaxAllowedClusters);
+        if (options.MaxClusters == 0 || options.MaxClusters > maxClustersLimit)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(options),
                 options.MaxClusters,
-                $"MaxClusters must be in [1, {MaxDispatchableClusters}] (D3D12 1D Dispatch limit).");
+                $"MaxClusters must be in [1, {maxClustersLimit}] (D3D12 1D Dispatch limit).");
         }
-        if (options.MaxPages == 0 || options.MaxGroupWords == 0)
+        if (options.MaxPages == 0 || options.MaxPages > MaxAllowedPages)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "MaxPages and MaxGroupWords must be >= 1.");
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.MaxPages,
+                $"MaxPages must be in [1, {MaxAllowedPages}].");
+        }
+        if (options.MaxGroupWords == 0 || options.MaxGroupWords > MaxAllowedGroupWords)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.MaxGroupWords,
+                $"MaxGroupWords must be in [1, {MaxAllowedGroupWords}].");
+        }
+        if (options.MaxTileBounds > MaxAllowedTileBounds)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.MaxTileBounds,
+                $"MaxTileBounds must be in [0, {MaxAllowedTileBounds}].");
         }
         if (options.MaxInstances == 0 || options.MaxInstances > 65_535u)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "MaxInstances must be in [1, 65535] (D3D12 Dispatch Y limit).");
         }
-        if (options.MaxVisibleClusters == 0 || options.MaxCandidates == 0)
+        if (options.MaxVisibleClusters == 0 || options.MaxVisibleClusters > MaxAllowedVisibleClusters)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "MaxVisibleClusters and MaxCandidates must be >= 1.");
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.MaxVisibleClusters,
+                $"MaxVisibleClusters must be in [1, {MaxAllowedVisibleClusters}].");
+        }
+        if (options.MaxCandidates == 0 || options.MaxCandidates > MaxAllowedCandidates)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.MaxCandidates,
+                $"MaxCandidates must be in [1, {MaxAllowedCandidates}].");
         }
         if (options.MaxClusterTris == 0 || options.MaxClusterTris > ClusterLodConstants.MaxClusterTris)
         {
@@ -416,6 +590,12 @@ public sealed unsafe class ClusterLodPass : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(asset);
 
+        if (asset.PinnedPageCount > pagePool!.SlotCount)
+        {
+            throw new InvalidOperationException(
+                $"ClodAsset '{asset.SourcePath ?? "<stream>"}' requires {asset.PinnedPageCount} pinned pages, exceeding PagePool capacity ({pagePool.SlotCount} slots).");
+        }
+
         if (enableStreaming && !asset.CanReadPages && asset.PageCount > asset.PinnedPageCount)
         {
             throw new InvalidOperationException(
@@ -427,25 +607,25 @@ public sealed unsafe class ClusterLodPass : IDisposable
         var gwCount = (uint)asset.GroupBitsetWordCount;
         var tbCount = (uint)asset.TileBounds.Length;
 
-        if (allocatedClusters + cCount > options.MaxClusters)
+        if (!clusterAllocator.CanAllocate(cCount))
         {
             throw new InvalidOperationException(
-                $"ClusterDescBuffer capacity exceeded ({allocatedClusters} + {cCount} > {options.MaxClusters}).");
+                $"ClusterDescBuffer capacity exceeded (highWater={clusterAllocator.HighWaterMark}, requested={cCount}, max={options.MaxClusters}).");
         }
-        if (allocatedPages + pCount > options.MaxPages)
+        if (!pageAllocator.CanAllocate(pCount))
         {
             throw new InvalidOperationException(
-                $"PageResidentTable capacity exceeded ({allocatedPages} + {pCount} > {options.MaxPages}).");
+                $"PageResidentTable capacity exceeded (highWater={pageAllocator.HighWaterMark}, requested={pCount}, max={options.MaxPages}).");
         }
-        if (allocatedGroupWords + gwCount > options.MaxGroupWords)
+        if (!groupWordAllocator.CanAllocate(gwCount))
         {
             throw new InvalidOperationException(
-                $"GroupResidentBitset capacity exceeded ({allocatedGroupWords} + {gwCount} > {options.MaxGroupWords}).");
+                $"GroupResidentBitset capacity exceeded (highWater={groupWordAllocator.HighWaterMark}, requested={gwCount}, max={options.MaxGroupWords}).");
         }
-        if (allocatedTileBounds + tbCount > options.MaxTileBounds)
+        if (!tileBoundsAllocator.CanAllocate(tbCount))
         {
             throw new InvalidOperationException(
-                $"TileBoundsBuffer capacity exceeded ({allocatedTileBounds} + {tbCount} > {options.MaxTileBounds}).");
+                $"TileBoundsBuffer capacity exceeded (highWater={tileBoundsAllocator.HighWaterMark}, requested={tbCount}, max={options.MaxTileBounds}).");
         }
 
         if (enableStreaming)
@@ -453,15 +633,10 @@ public sealed unsafe class ClusterLodPass : IDisposable
             EnsureStreamingInfrastructure();
         }
 
-        var cOff = allocatedClusters;
-        var pOff = allocatedPages;
-        var gwOff = allocatedGroupWords;
-        var tbOff = allocatedTileBounds;
-
-        allocatedClusters += cCount;
-        allocatedPages += pCount;
-        allocatedGroupWords += gwCount;
-        allocatedTileBounds += tbCount;
+        var cOff = clusterAllocator.Allocate(cCount);
+        var pOff = pageAllocator.Allocate(pCount);
+        var gwOff = groupWordAllocator.Allocate(gwCount);
+        var tbOff = tileBoundsAllocator.Allocate(tbCount);
 
         var clusters = asset.Clusters;
         var parentGroupIndices = asset.ClusterParentGroupIndices;
@@ -505,6 +680,14 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
         Array.Fill(pageResidentCpu, ClusterLodConstants.InvalidIndex, (int)pOff, (int)pCount);
         Array.Clear(groupBitsetCpu, (int)gwOff, (int)gwCount);
+        if (cCount > 0u)
+        {
+            dirtyClusterRanges.Add((cOff, cCount));
+        }
+        if (tbCount > 0u)
+        {
+            dirtyTileBoundsRanges.Add((tbOff, tbCount));
+        }
         pageTableDirty = true;
         groupBitsetDirty = true;
 
@@ -593,6 +776,15 @@ public sealed unsafe class ClusterLodPass : IDisposable
         rec.HasSlotBoundsModel = false;
 
         pagePool!.ReleaseAssetPages(handle.Index);
+        streamer?.PurgeAsset(handle.Index, oldGen);
+
+        clusterAllocator.Free(rec.ClusterOffset, rec.ClusterCount);
+        pageAllocator.Free(rec.PageOffset, rec.PageCount);
+        groupWordAllocator.Free(rec.GroupWordOffset, rec.GroupWordCount);
+        tileBoundsAllocator.Free(rec.TileBoundsOffset, rec.TileBoundsCount);
+
+        RemoveRangeFromDirtyList(dirtyClusterRanges, rec.ClusterOffset, rec.ClusterCount);
+        RemoveRangeFromDirtyList(dirtyTileBoundsRanges, rec.TileBoundsOffset, rec.TileBoundsCount);
 
         if (rec.PageCount > 0u)
         {
@@ -636,6 +828,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 break;
             }
         }
+
+        if (!hasStreamingAssets && streamer is not null)
+        {
+            streamer.DiscardCompleted();
+        }
     }
 
     public void ResetAssets()
@@ -648,7 +845,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
             var rec = assets[i];
             if (rec.IsRegistered)
             {
-                rec.Generation = rec.Generation + 1u == 0u ? 1u : rec.Generation + 1u;
+                var oldGen = rec.Generation;
+                rec.Generation = oldGen + 1u == 0u ? 1u : oldGen + 1u;
                 rec.IsRegistered = false;
                 rec.Asset = null!;
                 rec.GroupBitsetDirty = false;
@@ -656,6 +854,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 rec.HasInstanceTransform = false;
                 rec.HasSlotBoundsModel = false;
                 pagePool!.ReleaseAssetPages(rec.Index);
+                streamer?.PurgeAsset(rec.Index, oldGen);
             }
             freeAssetSlots.Push(i);
         }
@@ -664,21 +863,41 @@ public sealed unsafe class ClusterLodPass : IDisposable
         pendingPageSet.Clear();
         deferredUploads.Clear();
         deferredUploadSet.Clear();
+        streamer?.DiscardCompleted();
         Array.Clear(feedbackSlotHasCopy);
         Array.Clear(candidateCounterSlotHasCopy, 0, candidateCounterSlotHasCopy.Length);
         candidateOverflowCount = 0;
 
-        allocatedClusters = 0u;
-        allocatedPages = 0u;
-        allocatedGroupWords = 0u;
-        allocatedTileBounds = 0u;
-        uploadedClusterCount = 0u;
-        uploadedTileBoundsCount = 0u;
+        clusterAllocator.Reset();
+        pageAllocator.Reset();
+        groupWordAllocator.Reset();
+        tileBoundsAllocator.Reset();
+        dirtyClusterRanges.Clear();
+        dirtyTileBoundsRanges.Clear();
         Array.Fill(pageResidentCpu, ClusterLodConstants.InvalidIndex);
         Array.Clear(groupBitsetCpu);
         pageTableDirty = false;
         groupBitsetDirty = false;
         hasStreamingAssets = false;
+    }
+
+    private static void RemoveRangeFromDirtyList(List<(uint Offset, uint Count)> ranges, uint freedOffset, uint freedCount)
+    {
+        if (freedCount == 0u || ranges.Count == 0)
+        {
+            return;
+        }
+
+        var freedEnd = (ulong)freedOffset + freedCount;
+        for (var i = ranges.Count - 1; i >= 0; i--)
+        {
+            var r = ranges[i];
+            var rEnd = (ulong)r.Offset + r.Count;
+            if (r.Offset >= freedOffset && rEnd <= freedEnd)
+            {
+                ranges.RemoveAt(i);
+            }
+        }
     }
 
     public void QueuePageUpload(ClusterAssetHandle handle, ushort pageId, bool pinned = false)
@@ -1110,13 +1329,20 @@ public sealed unsafe class ClusterLodPass : IDisposable
             assets[i].HasInstanceTransform = false;
         }
 
+        var camFinite = IsFiniteVector3(camPosWorld);
         for (var i = 0; i < instances.Length; i++)
         {
             ref readonly var desc = ref instances[i];
             var rec = ValidateAssetHandle(desc.Asset);
+            var model = desc.Model;
+            if (!IsFiniteMatrix(in model))
+            {
+                continue;
+            }
             var localCenter = (rec.Asset.Header.BoundsMin + rec.Asset.Header.BoundsMax) * 0.5f;
             var worldCenter = Vector3.Transform(localCenter, desc.Model);
-            var distSq = Vector3.DistanceSquared(worldCenter, camPosWorld);
+            var rawDistSq = camFinite ? Vector3.DistanceSquared(worldCenter, camPosWorld) : float.MaxValue;
+            var distSq = float.IsFinite(rawDistSq) ? rawDistSq : float.MaxValue;
             if (!rec.HasInstanceTransform || distSq < rec.NearestInstanceDistSq)
             {
                 rec.HasInstanceTransform = true;
@@ -1441,50 +1667,72 @@ public sealed unsafe class ClusterLodPass : IDisposable
         var ring = metadataUploadRings[frameSlot];
         var anyMetaCopies = false;
 
-        if (allocatedClusters > uploadedClusterCount)
+        if (dirtyClusterRanges.Count > 0)
         {
-            var count = allocatedClusters - uploadedClusterCount;
-            var slice = clusterDescCpu.AsSpan((int)uploadedClusterCount, (int)count);
-            StageAndCopyMetadata(
-                cmd,
-                frameSlot,
-                ring,
-                clusterDescBuffer!,
-                (ulong)uploadedClusterCount * (ulong)Unsafe.SizeOf<GpuClodCluster>(),
-                slice);
-            uploadedClusterCount = allocatedClusters;
-            anyMetaCopies = true;
+            var stride = (ulong)Unsafe.SizeOf<GpuClodCluster>();
+            for (var i = 0; i < dirtyClusterRanges.Count; i++)
+            {
+                var (offset, count) = dirtyClusterRanges[i];
+                if (count == 0u)
+                {
+                    continue;
+                }
+                var slice = clusterDescCpu.AsSpan((int)offset, (int)count);
+                StageAndCopyMetadata(
+                    cmd,
+                    frameSlot,
+                    ring,
+                    clusterDescBuffer!,
+                    checked((ulong)offset * stride),
+                    slice);
+                anyMetaCopies = true;
+            }
+            dirtyClusterRanges.Clear();
         }
 
-        if (allocatedTileBounds > uploadedTileBoundsCount)
+        if (dirtyTileBoundsRanges.Count > 0)
         {
-            var count = allocatedTileBounds - uploadedTileBoundsCount;
-            var slice = tileBoundsCpu.AsSpan((int)uploadedTileBoundsCount, (int)count);
-            StageAndCopyMetadata(
-                cmd,
-                frameSlot,
-                ring,
-                tileBoundsBuffer!,
-                (ulong)uploadedTileBoundsCount * (ulong)Unsafe.SizeOf<ClodTileBoundsGpu>(),
-                slice);
-            uploadedTileBoundsCount = allocatedTileBounds;
-            anyMetaCopies = true;
+            var stride = (ulong)Unsafe.SizeOf<ClodTileBoundsGpu>();
+            for (var i = 0; i < dirtyTileBoundsRanges.Count; i++)
+            {
+                var (offset, count) = dirtyTileBoundsRanges[i];
+                if (count == 0u)
+                {
+                    continue;
+                }
+                var slice = tileBoundsCpu.AsSpan((int)offset, (int)count);
+                StageAndCopyMetadata(
+                    cmd,
+                    frameSlot,
+                    ring,
+                    tileBoundsBuffer!,
+                    checked((ulong)offset * stride),
+                    slice);
+                anyMetaCopies = true;
+            }
+            dirtyTileBoundsRanges.Clear();
         }
 
-        if (pageTableDirty && allocatedPages > 0u)
+        if (pageTableDirty)
         {
-            var slice = pageResidentCpu.AsSpan(0, (int)allocatedPages);
-            StageAndCopyMetadata(cmd, frameSlot, ring, pageResidentTable!, 0ul, slice);
+            if (pageAllocator.HighWaterMark > 0u)
+            {
+                var slice = pageResidentCpu.AsSpan(0, (int)pageAllocator.HighWaterMark);
+                StageAndCopyMetadata(cmd, frameSlot, ring, pageResidentTable!, 0ul, slice);
+                anyMetaCopies = true;
+            }
             pageTableDirty = false;
-            anyMetaCopies = true;
         }
 
-        if (groupBitsetDirty && allocatedGroupWords > 0u)
+        if (groupBitsetDirty)
         {
-            var slice = groupBitsetCpu.AsSpan(0, (int)allocatedGroupWords);
-            StageAndCopyMetadata(cmd, frameSlot, ring, groupResidentBitset!, 0ul, slice);
+            if (groupWordAllocator.HighWaterMark > 0u)
+            {
+                var slice = groupBitsetCpu.AsSpan(0, (int)groupWordAllocator.HighWaterMark);
+                StageAndCopyMetadata(cmd, frameSlot, ring, groupResidentBitset!, 0ul, slice);
+                anyMetaCopies = true;
+            }
             groupBitsetDirty = false;
-            anyMetaCopies = true;
         }
 
         if (anyMetaCopies)
@@ -1687,8 +1935,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
             return;
         }
 
-        var byteCount = Unsafe.SizeOf<T>() * data.Length;
-        var alignedBytes = (byteCount + 255) & ~255;
+        var byteCount = checked(Unsafe.SizeOf<T>() * data.Length);
+        var alignedBytes = checked((byteCount + 255) & ~255);
 
         dst.Transition(cmd, ResourceStates.CopyDest);
 
@@ -1742,8 +1990,11 @@ public sealed unsafe class ClusterLodPass : IDisposable
             {
                 ref readonly var desc = ref instances[i];
                 var rec = ValidateAssetHandle(desc.Asset);
-                var prevModel = desc.PrevModel ?? desc.Model;
-                var normalMat = Matrix4x4.Invert(desc.Model, out var inv)
+                var rawModel = desc.Model;
+                var safeModel = IsFiniteMatrix(in rawModel) ? rawModel : Matrix4x4.Identity;
+                var rawPrev = desc.PrevModel ?? safeModel;
+                var prevModel = IsFiniteMatrix(in rawPrev) ? rawPrev : safeModel;
+                var normalMat = Matrix4x4.Invert(safeModel, out var inv) && IsFiniteMatrix(in inv)
                     ? Matrix4x4.Transpose(inv)
                     : Matrix4x4.Identity;
                 var matSrv = desc.MaterialSrvOverride is { IsValid: true } ms
@@ -1752,7 +2003,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
                 dst[i] = new ClusterInstanceGpu
                 {
-                    Model = desc.Model,
+                    Model = safeModel,
                     PrevModel = prevModel,
                     NormalMatrix = normalMat,
                     BoundsMin = rec.Asset.Header.BoundsMin,
@@ -1798,9 +2049,10 @@ public sealed unsafe class ClusterLodPass : IDisposable
             ? MathF.Max(0f, frameParams.MaxScreenErrorPx)
             : 1f;
 
+        var safePrevCam = IsFiniteVector3(resolvedPrevCamPos) ? resolvedPrevCamPos : Vector3.Zero;
         var gpuParams = new ClusterCullFrameParamsGpu
         {
-            PrevCameraPos = resolvedPrevCamPos,
+            PrevCameraPos = safePrevCam,
             NearPlaneM = safeNear,
             PxPerMeterAtUnitDist = safePxPerM,
             MaxScreenErrorPx = safeMaxErr,
@@ -1811,8 +2063,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
             InstanceCount = instanceCount,
             MaxVisibleClusters = options.MaxVisibleClusters,
             MaxCandidates = options.MaxCandidates,
-            TotalPageCount = allocatedPages,
-            TotalGroupCount = allocatedGroupWords * 32u,
+            TotalPageCount = pageAllocator.HighWaterMark,
+            TotalGroupCount = groupWordAllocator.HighWaterMark * 32u,
             MaxClusterTris = options.MaxClusterTris,
         };
 
@@ -1958,6 +2210,15 @@ public sealed unsafe class ClusterLodPass : IDisposable
         },
     };
 
+    private static bool IsFiniteVector3(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    private static bool IsFiniteMatrix(in Matrix4x4 m) =>
+        float.IsFinite(m.M11) && float.IsFinite(m.M12) && float.IsFinite(m.M13) && float.IsFinite(m.M14) &&
+        float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24) &&
+        float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34) &&
+        float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
+
     public void Dispose()
     {
         if (disposed)
@@ -1968,40 +2229,42 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
         streamer?.Dispose();
 
-        if (feedbackUav.IsValid) bindless.Free(feedbackUav);
-        feedbackBuffer?.Dispose();
+        if (feedbackUav.IsValid) { bindless.Retire(feedbackUav); feedbackUav = BindlessUav.Invalid; }
+        bindless.RetireResource(feedbackBuffer);
+        feedbackBuffer = null;
         if (feedbackReadbackBuffers is not null)
         {
             for (var i = 0; i < feedbackReadbackBuffers.Length; i++)
             {
-                feedbackReadbackBuffers[i]?.Dispose();
+                bindless.RetireResource(feedbackReadbackBuffers[i]);
+                feedbackReadbackBuffers[i] = null;
             }
         }
 
-        if (phase2DispatchArgsUav.IsValid) bindless.Free(phase2DispatchArgsUav);
-        phase2DispatchArgs?.Dispose();
+        if (phase2DispatchArgsUav.IsValid) bindless.Retire(phase2DispatchArgsUav);
+        bindless.RetireResource(phase2DispatchArgs);
 
-        if (candidateCounterUav.IsValid) bindless.Free(candidateCounterUav);
-        candidateCounter?.Dispose();
+        if (candidateCounterUav.IsValid) bindless.Retire(candidateCounterUav);
+        bindless.RetireResource(candidateCounter);
 
-        if (candidateListUav.IsValid) bindless.Free(candidateListUav);
-        candidateList?.Dispose();
+        if (candidateListUav.IsValid) bindless.Retire(candidateListUav);
+        bindless.RetireResource(candidateList);
 
-        if (phase2CounterUav.IsValid) bindless.Free(phase2CounterUav);
-        if (phase2CounterSrv.IsValid) bindless.Free(phase2CounterSrv);
-        phase2Counter?.Dispose();
+        if (phase2CounterUav.IsValid) bindless.Retire(phase2CounterUav);
+        if (phase2CounterSrv.IsValid) bindless.Retire(phase2CounterSrv);
+        bindless.RetireResource(phase2Counter);
 
-        if (phase2VisibleUav.IsValid) bindless.Free(phase2VisibleUav);
-        if (phase2VisibleSrv.IsValid) bindless.Free(phase2VisibleSrv);
-        phase2VisibleBuffer?.Dispose();
+        if (phase2VisibleUav.IsValid) bindless.Retire(phase2VisibleUav);
+        if (phase2VisibleSrv.IsValid) bindless.Retire(phase2VisibleSrv);
+        bindless.RetireResource(phase2VisibleBuffer);
 
-        if (phase1CounterUav.IsValid) bindless.Free(phase1CounterUav);
-        if (phase1CounterSrv.IsValid) bindless.Free(phase1CounterSrv);
-        phase1Counter?.Dispose();
+        if (phase1CounterUav.IsValid) bindless.Retire(phase1CounterUav);
+        if (phase1CounterSrv.IsValid) bindless.Retire(phase1CounterSrv);
+        bindless.RetireResource(phase1Counter);
 
-        if (phase1VisibleUav.IsValid) bindless.Free(phase1VisibleUav);
-        if (phase1VisibleSrv.IsValid) bindless.Free(phase1VisibleSrv);
-        phase1VisibleBuffer?.Dispose();
+        if (phase1VisibleUav.IsValid) bindless.Retire(phase1VisibleUav);
+        if (phase1VisibleSrv.IsValid) bindless.Retire(phase1VisibleSrv);
+        bindless.RetireResource(phase1VisibleBuffer);
 
         for (var i = 0; i < frameCount; i++)
         {
@@ -2010,35 +2273,37 @@ public sealed unsafe class ClusterLodPass : IDisposable
             {
                 for (var t = 0; t < transients.Count; t++)
                 {
-                    transients[t].Dispose();
+                    bindless.RetireResource(transients[t]);
                 }
                 transients.Clear();
             }
-            metadataUploadRings[i]?.Dispose();
-            candidateCounterReadbackBuffers[i]?.Dispose();
-            if (cullParamsSrvs[i].IsValid) bindless.Free(cullParamsSrvs[i]);
-            cullParamsBuffers[i]?.Dispose();
-            if (instanceSrvs[i].IsValid) bindless.Free(instanceSrvs[i]);
-            instanceBuffers[i]?.Dispose();
+            bindless.RetireResource(metadataUploadRings[i]);
+            bindless.RetireResource(candidateCounterReadbackBuffers[i]);
+            if (cullParamsSrvs[i].IsValid) { bindless.Retire(cullParamsSrvs[i]); cullParamsSrvs[i] = BindlessSrv.Invalid; }
+            bindless.RetireResource(cullParamsBuffers[i]);
+            cullParamsBuffers[i] = null;
+            if (instanceSrvs[i].IsValid) { bindless.Retire(instanceSrvs[i]); instanceSrvs[i] = BindlessSrv.Invalid; }
+            bindless.RetireResource(instanceBuffers[i]);
+            instanceBuffers[i] = null;
         }
 
-        if (groupResidentSrv.IsValid) bindless.Free(groupResidentSrv);
-        groupResidentBitset?.Dispose();
+        if (groupResidentSrv.IsValid) bindless.Retire(groupResidentSrv);
+        bindless.RetireResource(groupResidentBitset);
 
-        if (pageResidentSrv.IsValid) bindless.Free(pageResidentSrv);
-        pageResidentTable?.Dispose();
+        if (pageResidentSrv.IsValid) bindless.Retire(pageResidentSrv);
+        bindless.RetireResource(pageResidentTable);
 
-        if (tileBoundsSrv.IsValid) bindless.Free(tileBoundsSrv);
-        tileBoundsBuffer?.Dispose();
+        if (tileBoundsSrv.IsValid) bindless.Retire(tileBoundsSrv);
+        bindless.RetireResource(tileBoundsBuffer);
 
-        if (clusterDescSrv.IsValid) bindless.Free(clusterDescSrv);
-        clusterDescBuffer?.Dispose();
+        if (clusterDescSrv.IsValid) bindless.Retire(clusterDescSrv);
+        bindless.RetireResource(clusterDescBuffer);
 
-        if (linearClampSampler.IsValid) bindless.Free(linearClampSampler);
-        if (anisoWrapSampler.IsValid) bindless.Free(anisoWrapSampler);
+        if (linearClampSampler.IsValid) { bindless.Retire(linearClampSampler); linearClampSampler = BindlessSampler.Invalid; }
+        if (anisoWrapSampler.IsValid) { bindless.Retire(anisoWrapSampler); anisoWrapSampler = BindlessSampler.Invalid; }
 
-        dispatchCommandSignature?.Dispose();
-        cullPso?.Dispose();
+        bindless.RetireResource(dispatchCommandSignature);
+        bindless.RetireResource(cullPso);
 
         if (ownsRasterBackend)
         {

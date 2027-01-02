@@ -227,7 +227,8 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         bucketCounts.Clear();
         for (var i = 0; i < instances.Length; i++)
         {
-            bucketCounts[GetBucketIndex(in instances[i])]++;
+            var sanitized = SanitizeInstance(in instances[i]);
+            bucketCounts[GetBucketIndex(in sanitized)]++;
         }
 
         Span<uint> bucketStarts = stackalloc uint[BucketCount];
@@ -252,9 +253,10 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
             var dst = new Span<VfxPrimitiveInstanceGpu>(mapped + byteOffset, instances.Length);
             for (var i = 0; i < instances.Length; i++)
             {
-                var bucket = GetBucketIndex(in instances[i]);
+                var sanitized = SanitizeInstance(in instances[i]);
+                var bucket = GetBucketIndex(in sanitized);
                 var writeIdx = (int)bucketCursors[bucket]++;
-                dst[writeIdx] = instances[i];
+                dst[writeIdx] = sanitized;
             }
         }
         finally
@@ -316,6 +318,40 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         }
     }
 
+    internal static VfxPrimitiveInstanceGpu SanitizeInstance(in VfxPrimitiveInstanceGpu inst)
+    {
+        var copy = inst;
+        copy.Start = SanitizeVec3(inst.Start);
+        copy.End = SanitizeVec3(inst.End);
+        copy.Color = SanitizeVec4(inst.Color);
+        copy.SecondaryColor = SanitizeVec4(inst.SecondaryColor);
+        copy.RadiusStart = float.IsFinite(inst.RadiusStart) ? MathF.Max(0f, inst.RadiusStart) : 0f;
+        copy.RadiusEnd = float.IsFinite(inst.RadiusEnd) ? MathF.Max(0f, inst.RadiusEnd) : 0f;
+        copy.SoftFadeMeters = float.IsFinite(inst.SoftFadeMeters) ? MathF.Max(0f, inst.SoftFadeMeters) : 0f;
+        copy.AgeNorm = float.IsFinite(inst.AgeNorm) ? Math.Clamp(inst.AgeNorm, 0f, 1f) : 0f;
+        copy.Param0 = float.IsFinite(inst.Param0) ? inst.Param0 : 1f;
+        copy.Param1 = float.IsFinite(inst.Param1) ? inst.Param1 : 0f;
+        copy.Phase = float.IsFinite(inst.Phase) ? inst.Phase : 0f;
+        copy.UvScale = float.IsFinite(inst.UvScale) ? inst.UvScale : 1f;
+        copy.AlphaScale = float.IsFinite(inst.AlphaScale) ? MathF.Max(0f, inst.AlphaScale) : 0f;
+        copy.Kind = inst.Kind < 5u ? inst.Kind : (uint)VfxPrimitiveKind.BillboardQuad;
+        copy.BlendMode = inst.BlendMode < 2u ? inst.BlendMode : (uint)VfxBlendMode.Alpha;
+        return copy;
+    }
+
+    private static System.Numerics.Vector3 SanitizeVec3(System.Numerics.Vector3 v) =>
+        new(
+            float.IsFinite(v.X) ? v.X : 0f,
+            float.IsFinite(v.Y) ? v.Y : 0f,
+            float.IsFinite(v.Z) ? v.Z : 0f);
+
+    private static System.Numerics.Vector4 SanitizeVec4(System.Numerics.Vector4 v) =>
+        new(
+            float.IsFinite(v.X) ? v.X : 0f,
+            float.IsFinite(v.Y) ? v.Y : 0f,
+            float.IsFinite(v.Z) ? v.Z : 0f,
+            float.IsFinite(v.W) ? v.W : 0f);
+
     private static int GetBucketIndex(in VfxPrimitiveInstanceGpu instance)
     {
         var noDepth = (instance.Flags & (uint)VfxPrimitiveFlags.NoDepthTest) != 0u ? 1 : 0;
@@ -345,17 +381,17 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         }
         disposed = true;
 
-        if (linearClampSampler.IsValid) bindless.Free(linearClampSampler);
+        if (linearClampSampler.IsValid) bindless.Retire(linearClampSampler);
         for (var i = 0; i < instanceSrvs.Length; i++)
         {
-            if (instanceSrvs[i].IsValid) bindless.Free(instanceSrvs[i]);
-            instanceBuffers[i]?.Dispose();
+            if (instanceSrvs[i].IsValid) { bindless.Retire(instanceSrvs[i]); instanceSrvs[i] = BindlessSrv.Invalid; }
+            bindless.RetireResource(instanceBuffers[i]);
             instanceBuffers[i] = null;
         }
 
-        additiveDepthPso?.Dispose();
-        alphaDepthPso?.Dispose();
-        additiveNoDepthPso?.Dispose();
-        alphaNoDepthPso?.Dispose();
+        bindless.RetireResource(additiveDepthPso);
+        bindless.RetireResource(alphaDepthPso);
+        bindless.RetireResource(additiveNoDepthPso);
+        bindless.RetireResource(alphaNoDepthPso);
     }
 }

@@ -848,6 +848,10 @@ public sealed class ThingSurfaceBuilder
 
     private static void WriteValFiniteF64(MsgPackWriter w, double v)
     {
+        if (!double.IsFinite(v))
+        {
+            throw new ArgumentOutOfRangeException(nameof(v), v, "ValFiniteF64 requires a finite double value.");
+        }
         w.Array(2);
         w.UInt(0);
         w.Array(1);
@@ -919,7 +923,7 @@ public sealed class ThingSurfaceBuilder
         w.Array(0);
     }
 
-    private sealed class MsgPackWriter
+    internal sealed class MsgPackWriter
     {
         private readonly List<byte> buf = new(4096);
 
@@ -931,7 +935,8 @@ public sealed class ThingSurfaceBuilder
             if (v <= 0x7F) buf.Add((byte)v);
             else if (v <= 0xFF) { buf.Add(0xCC); buf.Add((byte)v); }
             else if (v <= 0xFFFF) { buf.Add(0xCD); WriteU16((ushort)v); }
-            else { buf.Add(0xCE); WriteU32((uint)v); }
+            else if (v <= 0xFFFF_FFFFUL) { buf.Add(0xCE); WriteU32((uint)v); }
+            else { buf.Add(0xCF); WriteU64(v); }
         }
 
         public void Int(long v)
@@ -950,10 +955,12 @@ public sealed class ThingSurfaceBuilder
 
         public void Str(string s)
         {
+            ArgumentNullException.ThrowIfNull(s);
             var bytes = Encoding.UTF8.GetBytes(s);
             if (bytes.Length <= 31) buf.Add((byte)(0xA0 | bytes.Length));
             else if (bytes.Length <= 255) { buf.Add(0xD9); buf.Add((byte)bytes.Length); }
-            else { buf.Add(0xDA); WriteU16((ushort)bytes.Length); }
+            else if (bytes.Length <= 0xFFFF) { buf.Add(0xDA); WriteU16((ushort)bytes.Length); }
+            else { buf.Add(0xDB); WriteU32((uint)bytes.Length); }
             buf.AddRange(bytes);
         }
 
@@ -966,6 +973,7 @@ public sealed class ThingSurfaceBuilder
 
         private void WriteU16(ushort v) { Span<byte> t = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(t, v); buf.AddRange(t); }
         private void WriteU32(uint v) { Span<byte> t = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(t, v); buf.AddRange(t); }
+        private void WriteU64(ulong v) { Span<byte> t = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(t, v); buf.AddRange(t); }
         private void WriteI64(long v) { Span<byte> t = stackalloc byte[8]; BinaryPrimitives.WriteInt64BigEndian(t, v); buf.AddRange(t); }
         public byte[] ToArray() => buf.ToArray();
     }

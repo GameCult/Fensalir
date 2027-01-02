@@ -127,12 +127,12 @@ float3 RotateVec(float4 q, float3 v)
 
 float2 ComputeFadeTransform(float age, float maxLife, float fadeDur, uint flags)
 {
-    if ((flags & DEBRIS_FLAG_DISABLE_FADE_SHRINK) != 0u || fadeDur <= 1e-4f)
+    if ((flags & DEBRIS_FLAG_DISABLE_FADE_SHRINK) != 0u || !isfinite(fadeDur) || fadeDur <= 1e-4f)
     {
         return float2(1.0f, 0.0f);
     }
     float remaining = maxLife - age;
-    if (remaining >= fadeDur)
+    if (!isfinite(remaining) || remaining >= fadeDur)
     {
         return float2(1.0f, 0.0f);
     }

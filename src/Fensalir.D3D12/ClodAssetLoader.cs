@@ -24,6 +24,7 @@ public sealed class ClodAsset : IDisposable
     private readonly uint[] clusterOwnGroupIdx;
     private readonly object fileHandleSync = new();
     private SafeFileHandle? fileHandle;
+    private int activeFileReads;
     private bool disposed;
 
     internal readonly struct DagGroup
@@ -112,7 +113,7 @@ public sealed class ClodAsset : IDisposable
 
     public byte[] ReadPage(ushort pageId)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed), this);
         if (pageId >= pages.Length)
         {
             throw new ArgumentOutOfRangeException(nameof(pageId));
@@ -127,21 +128,21 @@ public sealed class ClodAsset : IDisposable
         }
         if (sourcePath is not null)
         {
-            var handle = GetOrOpenFileHandle();
-            return ClodAssetLoader.ReadAndVerifyPage(handle, in pages[pageId], pageId, sourcePath);
+            var handle = AcquireFileHandleRead();
+            try
+            {
+                return ClodAssetLoader.ReadAndVerifyPage(handle, in pages[pageId], pageId, sourcePath);
+            }
+            finally
+            {
+                ReleaseFileHandleRead();
+            }
         }
         throw new InvalidOperationException("Asset was opened from a non-retained stream; use ReadPage(Stream, ushort).");
     }
 
-    private SafeFileHandle GetOrOpenFileHandle()
+    private SafeFileHandle AcquireFileHandleRead()
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        var existing = Volatile.Read(ref fileHandle);
-        if (existing is not null && !existing.IsClosed)
-        {
-            return existing;
-        }
-
         lock (fileHandleSync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
@@ -154,7 +155,20 @@ public sealed class ClodAsset : IDisposable
                     FileShare.Read,
                     FileOptions.RandomAccess);
             }
+            activeFileReads++;
             return fileHandle;
+        }
+    }
+
+    private void ReleaseFileHandleRead()
+    {
+        lock (fileHandleSync)
+        {
+            activeFileReads--;
+            if (activeFileReads == 0 && disposed)
+            {
+                Monitor.PulseAll(fileHandleSync);
+            }
         }
     }
 
@@ -166,7 +180,11 @@ public sealed class ClodAsset : IDisposable
             {
                 return;
             }
-            disposed = true;
+            Volatile.Write(ref disposed, true);
+            while (activeFileReads > 0)
+            {
+                Monitor.Wait(fileHandleSync);
+            }
             fileHandle?.Dispose();
             fileHandle = null;
         }
@@ -758,12 +776,15 @@ public static class ClodAssetLoader
         {
             MaterialId = materialId;
             ParentLodLevel = parentLodLevel;
-            Cx = BitConverter.SingleToInt32Bits(center.X);
-            Cy = BitConverter.SingleToInt32Bits(center.Y);
-            Cz = BitConverter.SingleToInt32Bits(center.Z);
-            R = BitConverter.SingleToInt32Bits(radius);
-            Err = BitConverter.SingleToInt32Bits(error);
+            Cx = CanonicalFloatBits(center.X);
+            Cy = CanonicalFloatBits(center.Y);
+            Cz = CanonicalFloatBits(center.Z);
+            R = CanonicalFloatBits(radius);
+            Err = CanonicalFloatBits(error);
         }
+
+        private static int CanonicalFloatBits(float v) =>
+            BitConverter.SingleToInt32Bits(v == 0f ? 0f : v);
 
         public bool Equals(DagGroupKey other) =>
             MaterialId == other.MaterialId &&

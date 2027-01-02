@@ -33,7 +33,7 @@ PbrPsOut main(PbrVsOut input, bool isFrontFace : SV_IsFrontFace)
     float metallic = 0.0f;
     float roughness = 0.65f;
     float wnLen = length(input.WorldNormal);
-    float3 geomN = (wnLen > 1e-6f) ? (input.WorldNormal / wnLen) : float3(0.0f, 1.0f, 0.0f);
+    float3 geomN = (isfinite(wnLen) && wnLen > 1e-6f) ? (input.WorldNormal / wnLen) : float3(0.0f, 1.0f, 0.0f);
     if (!isFrontFace)
     {
         geomN = -geomN;

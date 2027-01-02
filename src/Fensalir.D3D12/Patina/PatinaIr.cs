@@ -455,10 +455,15 @@ public sealed class PatinaGraph
                 throw new PatinaIrException($"Patina IR nodes[{nodes.Count}] must have a non-empty string 'id'.");
             }
             var id = idEl.GetString()!;
-            if (id.Contains(':'))
+            if (id.Contains(':') || id.Contains('.'))
             {
                 throw new PatinaIrException(
-                    $"Node id '{id}' cannot contain ':' (reserved for stack expander synthetic nodes).");
+                    $"Node id '{id}' cannot contain ':' or '.' (reserved for stack expander synthetic nodes and port separators).");
+            }
+            if (id.Length != id.Trim().Length)
+            {
+                throw new PatinaIrException(
+                    $"Node id '{id}' cannot have leading or trailing whitespace.");
             }
             if (!seenIds.Add(id))
             {
@@ -824,7 +829,137 @@ public sealed class PatinaGraph
                     }
                     for (var i = 0; i < 3; i++)
                     {
-                        _ = AsFiniteDouble(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                        _ = AsFiniteFloat(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                    }
+                    break;
+                }
+                case "IntVec2Param":
+                {
+                    const long MaxIntVec2Abs = 4096;
+                    if (val is not IReadOnlyList<object?> arr || arr.Count != 2)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): IntVec2Param '{paramName}' must be a 2-element integer array.");
+                    }
+                    for (var i = 0; i < 2; i++)
+                    {
+                        var l = AsWholeLong(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                        if (l < -MaxIntVec2Abs || l > MaxIntVec2Abs)
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): IntVec2Param '{paramName}[{i}]' value {l} is outside [-{MaxIntVec2Abs}, {MaxIntVec2Abs}].");
+                        }
+                        if ((pDecl.Min.HasValue && l < pDecl.Min.Value) ||
+                            (pDecl.Max.HasValue && l > pDecl.Max.Value))
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): IntVec2Param '{paramName}[{i}]' value {l} is outside [{pDecl.Min}, {pDecl.Max}].");
+                        }
+                        if ((nodeType is "aniso_noise" or "planks" or "bricks" or "masonry" or "cast_concrete") &&
+                            (paramName is "scale" or "count" or "repeat") &&
+                            l < 1)
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): divisor '{paramName}[{i}]' must be >= 1, got {l}.");
+                        }
+                    }
+                    break;
+                }
+                case "Vec2Param":
+                {
+                    if (val is not IReadOnlyList<object?> arr || arr.Count != 2)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): Vec2Param '{paramName}' must be a 2-element numeric array.");
+                    }
+                    for (var i = 0; i < 2; i++)
+                    {
+                        var d = AsFiniteDouble(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                        _ = AsFiniteFloat(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                        if ((pDecl.Min.HasValue && d < pDecl.Min.Value) ||
+                            (pDecl.Max.HasValue && d > pDecl.Max.Value))
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): Vec2Param '{paramName}[{i}]' value {d} is outside [{pDecl.Min}, {pDecl.Max}].");
+                        }
+                    }
+                    break;
+                }
+                case "Vec3Param":
+                {
+                    if (val is not IReadOnlyList<object?> arr || arr.Count != 3)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): Vec3Param '{paramName}' must be a 3-element numeric array.");
+                    }
+                    for (var i = 0; i < 3; i++)
+                    {
+                        var d = AsFiniteDouble(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                        _ = AsFiniteFloat(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                        if ((pDecl.Min.HasValue && d < pDecl.Min.Value) ||
+                            (pDecl.Max.HasValue && d > pDecl.Max.Value))
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): Vec3Param '{paramName}[{i}]' value {d} is outside [{pDecl.Min}, {pDecl.Max}].");
+                        }
+                    }
+                    break;
+                }
+                case "Positions":
+                {
+                    const int MaxPositions = 4096;
+                    if (val is not IReadOnlyList<object?> positions)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): Positions '{paramName}' must be an array of [x, y] pairs.");
+                    }
+                    if (positions.Count > MaxPositions)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): Positions '{paramName}' has {positions.Count} entries (max {MaxPositions}).");
+                    }
+                    for (var i = 0; i < positions.Count; i++)
+                    {
+                        if (positions[i] is not IReadOnlyList<object?> pair || pair.Count != 2)
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): Positions '{paramName}[{i}]' must be a 2-element [x, y] pair.");
+                        }
+                        _ = AsFiniteFloat(pair[0], nodeId, nodeType, $"{paramName}[{i}][0]");
+                        _ = AsFiniteFloat(pair[1], nodeId, nodeType, $"{paramName}[{i}][1]");
+                    }
+                    break;
+                }
+                case "Numbers":
+                {
+                    const int MaxNumbers = 4096;
+                    if (val is not IReadOnlyList<object?> arr)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): Numbers '{paramName}' must be a numeric array.");
+                    }
+                    if (arr.Count > MaxNumbers)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): Numbers '{paramName}' has {arr.Count} entries (max {MaxNumbers}).");
+                    }
+                    var nums = new float[arr.Count];
+                    for (var i = 0; i < arr.Count; i++)
+                    {
+                        nums[i] = AsFiniteFloat(arr[i], nodeId, nodeType, $"{paramName}[{i}]");
+                    }
+                    if (nodeType is PatinaMaterialEvaluator.OwnClayTilesType or PatinaMaterialEvaluator.OwnSlateLauzesType)
+                    {
+                        if (nums.Length != 4)
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): 'numbers' must be a float array of length 4.");
+                        }
+                        if (nums[0] <= 0.0f || nums[2] <= 0.0f || nums[3] <= 0.0f)
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): 'numbers' divisors [0] (units={nums[0]}), [2] (nx={nums[2]}), [3] (ny={nums[3]}) must be > 0.");
+                        }
                     }
                     break;
                 }

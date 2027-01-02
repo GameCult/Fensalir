@@ -38,7 +38,7 @@ float3 PatinaDecodeObjectNormal(float3 raw, uint isEncoded01)
     float3 v = (isEncoded01 != 0u) ? (raw * 2.0f - 1.0f) : raw;
 
     float l2 = dot(v, v);
-    if (!(l2 >= 1e-12f))
+    if (!isfinite(l2) || !(l2 >= 1e-12f))
     {
         return float3(0.0f, 1.0f, 0.0f);
     }
@@ -86,7 +86,7 @@ void main(uint3 gid : SV_DispatchThreadID)
         }
     }
     float nLenSq = dot(nRaw, nRaw);
-    float3 n = (nLenSq >= 1e-12f) ? (nRaw * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    float3 n = (isfinite(nLenSq) && nLenSq >= 1e-12f) ? (nRaw * rsqrt(nLenSq)) : float3(0.0f, 0.0f, 1.0f);
 
     float roughness;
     if ((p.ConstFlags & 4u) != 0u)

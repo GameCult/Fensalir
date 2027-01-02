@@ -156,11 +156,14 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         TransitionForRead(cmd, inH);
 
         var radiusTexels = GetFloat(node, "radius", 0.01f) * res;
-        var b0 = texturePool.Acquire(Format.R32_Float, res, res);
-        var b1 = texturePool.Acquire(Format.R32_Float, res, res);
-        var b2 = texturePool.Acquire(Format.R32_Float, res, res);
+        PooledTex? b0 = null;
+        PooledTex? b1 = null;
+        PooledTex? b2 = null;
         try
         {
+            b0 = texturePool.Acquire(Format.R32_Float, res, res);
+            b1 = texturePool.Acquire(Format.R32_Float, res, res);
+            b2 = texturePool.Acquire(Format.R32_Float, res, res);
             EmitBlur(cmd, slice, plan.Seed, plan.Wrap, res, inH, b0.Resource, b0.Uav, Format.R32_Float, 1u, radiusTexels);
             EmitBlur(cmd, slice, plan.Seed, plan.Wrap, res, inH, b1.Resource, b1.Uav, Format.R32_Float, 1u, radiusTexels * 0.5f);
             EmitBlur(cmd, slice, plan.Seed, plan.Wrap, res, inH, b2.Resource, b2.Uav, Format.R32_Float, 1u, radiusTexels * 0.25f);
@@ -195,9 +198,9 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            texturePool.Release(b2);
-            texturePool.Release(b1);
-            texturePool.Release(b0);
+            ReleaseIfNonNull(b2);
+            ReleaseIfNonNull(b1);
+            ReleaseIfNonNull(b0);
         }
     }
 
@@ -426,14 +429,19 @@ public sealed unsafe partial class PatinaMaterialEvaluator
             ConstWhere = hasWhere && inWhere.IsConst ? inWhere.ConstValue.Scalar : 0.0f,
         };
 
-        var wide = texturePool.Acquire(Format.R32_Float, res, res);
-        var far = texturePool.Acquire(Format.R32_Float, res, res);
-        var a = texturePool.Acquire(Format.R32G32_Float, res, res);
-        var b = texturePool.Acquire(Format.R32G32_Float, res, res);
-        var bent = texturePool.Acquire(Format.R32G32_Float, res, res);
+        PooledTex? wide = null;
+        PooledTex? far = null;
+        PooledTex? a = null;
+        PooledTex? b = null;
+        PooledTex? bent = null;
 
         try
         {
+            wide = texturePool.Acquire(Format.R32_Float, res, res);
+            far = texturePool.Acquire(Format.R32_Float, res, res);
+            a = texturePool.Acquire(Format.R32G32_Float, res, res);
+            b = texturePool.Acquire(Format.R32G32_Float, res, res);
+            bent = texturePool.Acquire(Format.R32G32_Float, res, res);
             TransitionForWrite(cmd, wide.Resource);
             TransitionForWrite(cmd, a.Resource);
             DispatchCompute(
@@ -491,11 +499,11 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            texturePool.Release(bent);
-            texturePool.Release(b);
-            texturePool.Release(a);
-            texturePool.Release(far);
-            texturePool.Release(wide);
+            ReleaseIfNonNull(bent);
+            ReleaseIfNonNull(b);
+            ReleaseIfNonNull(a);
+            ReleaseIfNonNull(far);
+            ReleaseIfNonNull(wide);
         }
     }
 
@@ -636,15 +644,21 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         var scars = GetFloat(node, "scars", 0.3f);
         var seed = GetSeed(node, "seed", 0u);
 
-        var stateA = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var identA = texturePool.Acquire(Format.R32_UInt, res, res);
-        var depthA = texturePool.Acquire(Format.R32G32_Float, res, res);
-        var stateB = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var identB = texturePool.Acquire(Format.R32_UInt, res, res);
-        var depthB = texturePool.Acquire(Format.R32G32_Float, res, res);
+        PooledTex? stateA = null;
+        PooledTex? identA = null;
+        PooledTex? stateB = null;
+        PooledTex? identB = null;
+        PooledTex? depthA = null;
+        PooledTex? depthB = null;
 
         try
         {
+            stateA = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            identA = texturePool.Acquire(Format.R32_UInt, res, res);
+            depthA = texturePool.Acquire(Format.R32G32_Float, res, res);
+            stateB = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            identB = texturePool.Acquire(Format.R32_UInt, res, res);
+            depthB = texturePool.Acquire(Format.R32G32_Float, res, res);
             TransitionForWrite(cmd, stateA.Resource);
             TransitionForWrite(cmd, identA.Resource);
             TransitionForWrite(cmd, depthA.Resource);
@@ -725,12 +739,12 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            texturePool.Release(depthB);
-            texturePool.Release(identB);
-            texturePool.Release(stateB);
-            texturePool.Release(depthA);
-            texturePool.Release(identA);
-            texturePool.Release(stateA);
+            ReleaseIfNonNull(depthB);
+            ReleaseIfNonNull(identB);
+            ReleaseIfNonNull(stateB);
+            ReleaseIfNonNull(depthA);
+            ReleaseIfNonNull(identA);
+            ReleaseIfNonNull(stateA);
         }
     }
 
@@ -1029,7 +1043,11 @@ internal readonly record struct BrokenPlateLevel(
 
 internal static partial class PatinaFiltersMath
 {
-    private static readonly ConcurrentDictionary<string, double[]> HeadStartCache = new(StringComparer.Ordinal);
+    private const int MaxHeadStartCacheEntries = 64;
+    private static readonly object HeadStartCacheLock = new();
+    private static readonly Dictionary<string, double[]> HeadStartCache = new(StringComparer.Ordinal);
+    private static readonly LinkedList<string> HeadStartCacheLru = new();
+    private static readonly Dictionary<string, LinkedListNode<string>> HeadStartCacheNodes = new(StringComparer.Ordinal);
 
     private static uint Lowbias32(uint v)
     {
@@ -1087,9 +1105,17 @@ internal static partial class PatinaFiltersMath
         var roundedBlend = Math.Round((double)blend, 6);
         var key = string.Join(",", shares.Select(s => s.ToString("R", CultureInfo.InvariantCulture))) + "|" +
                   roundedBlend.ToString("R", CultureInfo.InvariantCulture);
-        if (HeadStartCache.TryGetValue(key, out var cached))
+        lock (HeadStartCacheLock)
         {
-            return cached;
+            if (HeadStartCache.TryGetValue(key, out var cached))
+            {
+                if (HeadStartCacheNodes.TryGetValue(key, out var lruNode) && lruNode != HeadStartCacheLru.Last)
+                {
+                    HeadStartCacheLru.Remove(lruNode);
+                    HeadStartCacheLru.AddLast(lruNode);
+                }
+                return cached;
+            }
         }
 
         var n = shares.Length;
@@ -1155,7 +1181,21 @@ internal static partial class PatinaFiltersMath
             }
         }
 
-        HeadStartCache.TryAdd(key, b);
+        lock (HeadStartCacheLock)
+        {
+            if (HeadStartCache.TryGetValue(key, out var existing))
+            {
+                return existing;
+            }
+            while (HeadStartCache.Count >= MaxHeadStartCacheEntries && HeadStartCacheLru.First is { } oldest)
+            {
+                HeadStartCacheLru.RemoveFirst();
+                HeadStartCacheNodes.Remove(oldest.Value);
+                HeadStartCache.Remove(oldest.Value);
+            }
+            HeadStartCache[key] = b;
+            HeadStartCacheNodes[key] = HeadStartCacheLru.AddLast(key);
+        }
         return b;
     }
 
@@ -1185,15 +1225,25 @@ internal static partial class PatinaFiltersMath
 
     public static (uint Cells, float Single) PaletteGrainCells(float grainTexels, int width)
     {
-        if (grainTexels <= 0.0f)
+        if (!float.IsFinite(grainTexels) || grainTexels <= 0.0f || width <= 0)
         {
             return (1u, 0.0f);
         }
-        return ((uint)Math.Max((int)Math.Floor(width / (double)grainTexels + 0.5), 1), Math.Min(grainTexels, 1.0f));
+        var maxCells = Math.Max(1.0, (double)width * 4.0);
+        var cells = Math.Clamp(Math.Floor(width / (double)grainTexels + 0.5), 1.0, maxCells);
+        return ((uint)cells, Math.Min(grainTexels, 1.0f));
     }
 
-    public static uint PaletteBaseFrequency(float sizeTexels, int width) =>
-        (uint)Math.Max((int)Math.Floor(width / (sizeTexels * 2.236068) + 0.5), 1);
+    public static uint PaletteBaseFrequency(float sizeTexels, int width)
+    {
+        if (!float.IsFinite(sizeTexels) || sizeTexels <= 0.0f || width <= 0)
+        {
+            return 1u;
+        }
+        var maxCells = Math.Max(1.0, (double)width * 4.0);
+        var cells = Math.Clamp(Math.Floor(width / ((double)sizeTexels * 2.236068) + 0.5), 1.0, maxCells);
+        return (uint)cells;
+    }
 
     public static WaterStainsPlanNumbers WaterStainsPlan(
         float widthTexels,
@@ -1262,7 +1312,16 @@ internal static partial class PatinaFiltersMath
 
     public static Vector4[] BuildCastConcreteTies(IReadOnlyList<(float X, float Y)> ties, int nx, int ny)
     {
-        var result = new Vector4[nx * ny * ties.Count];
+        if (nx < 1 || ny < 1 || ties.Count == 0)
+        {
+            throw new PatinaIrException($"cast_concrete repeat [{nx}, {ny}] and ties count ({ties.Count}) must be >= 1.");
+        }
+        var total = (long)nx * ny * ties.Count;
+        if (total > 262_144)
+        {
+            throw new PatinaIrException($"cast_concrete ties table ({total} entries) exceeds maximum 262144.");
+        }
+        var result = new Vector4[total];
         var idx = 0;
         for (var j = 0; j < ny; j++)
         {
@@ -1614,6 +1673,10 @@ internal static partial class PatinaFiltersMath
                 ys = new List<double>(line.Count * 2);
                 foreach (var (a, b, c, d, ja, jb) in line)
                 {
+                    if (1L + HeadRows * (long)heads.Count + geo.Count + rows.Count + 3 > MaxRows)
+                    {
+                        throw new PatinaIrException($"Layout too large (exceeded max {MaxRows} rows).");
+                    }
                     var ln = Math.Sqrt((c - a) * (c - a) + (d - b) * (d - b));
                     var h0 = 0.5 * s * (w0 + (w1 - w0) * run / total);
                     var h1 = 0.5 * s * (w0 + (w1 - w0) * (run + ln) / total);
@@ -1631,6 +1694,10 @@ internal static partial class PatinaFiltersMath
                 kindId = 2;
                 for (var i = 0; i < part.Pts.Count; i++)
                 {
+                    if (1L + HeadRows * (long)heads.Count + geo.Count + rows.Count + 1 > MaxRows)
+                    {
+                        throw new PatinaIrException($"Layout too large (exceeded max {MaxRows} rows).");
+                    }
                     var (a, b) = part.Pts[i];
                     var (c, d) = part.Pts[(i + 1) % part.Pts.Count];
                     rows.Add(new Vector4((float)(a * s), (float)(b * s), (float)(c * s), (float)(d * s)));
@@ -1692,6 +1759,10 @@ internal static partial class PatinaFiltersMath
             }
 
             geo.AddRange(rows);
+            if (1L + HeadRows * (long)heads.Count + geo.Count > MaxRows)
+            {
+                throw new PatinaIrException($"Layout too large ({1L + HeadRows * (long)heads.Count + geo.Count} rows, max {MaxRows}).");
+            }
             number += pieces;
         }
 

@@ -22,6 +22,10 @@ float px_rnd(float i, float j, float s)
 
 int px_floordiv(int a, int b)
 {
+    if (b == 0)
+    {
+        return 0;
+    }
     int q = a / b;
     int r = a - b * q;
     return q - ((r != 0 && ((r < 0) != (b < 0))) ? 1 : 0);
@@ -36,6 +40,10 @@ float px_grad(int i, int j, uint k, float x, float y)
 int2 px_corner(int i, int j, int2 a, int2 b)
 {
     int det = a.x * b.y - a.y * b.x;
+    if (det == 0)
+    {
+        return int2(0, 0);
+    }
     int s = px_floordiv(i * b.y - j * b.x, det);
     int t = px_floordiv(j * a.x - i * a.y, det);
     return int2(i, j) - s * a - t * b;
@@ -60,8 +68,10 @@ float px_lat(float2 p, int2 a, int2 b, uint k)
 
 float px_noise1(float x, float y, float sx, float sy, float seed, bool odd)
 {
-    float w = px_units / max(sx, 1e-4f);
-    float h = px_tall / max(sy, 1e-4f);
+    float safeUnits = max(px_units, 1e-4f);
+    float safeTall = max(px_tall, 1e-4f);
+    float w = safeUnits / max(sx, 1e-4f);
+    float h = safeTall / max(sy, 1e-4f);
     uint key = hash_seed(px_seed, asuint(int(floor(seed))) + 7919u);
     int k = int(floor(w / 2.236068f + 0.5f));
     int m = int(floor(h / 2.236068f + 0.5f));
@@ -72,8 +82,8 @@ float px_noise1(float x, float y, float sx, float sy, float seed, bool odd)
         k = int(max(floor(w + 0.5f), 1.0f));
         m = int(max(floor(h + 0.5f), 1.0f));
     }
-    float u = x / px_units * float(k);
-    float v = y / px_tall * float(m);
+    float u = x / safeUnits * float(k);
+    float v = y / safeTall * float(m);
     float t = float(s);
     float2 p = turned
         ? float2(2.0f * u - t * v + 0.23f, t * u + 2.0f * v + 0.71f)
@@ -85,6 +95,10 @@ float px_noise1(float x, float y, float sx, float sy, float seed, bool odd)
 
 float px_fade(float sx, float sy)
 {
+    if (px_texel <= 0.0f)
+    {
+        return 0.0f;
+    }
     return clamp(min(sx, sy) / px_texel - 1.0f, 0.0f, 1.0f);
 }
 
@@ -95,12 +109,16 @@ float px_noise(float x, float y, float sx, float sy, float seed)
 
 float px_fbm(float x, float y, float sx, float sy, float seed, float octaves, float gain)
 {
+    if (px_texel <= 0.0f)
+    {
+        return 0.0f;
+    }
     float a = 1.0f;
     float t = 0.0f;
     float n = 0.0f;
     float bx = sx;
     float by = sy;
-    int many = int(octaves + px_zero);
+    int many = clamp(int(octaves + px_zero), 0, 16);
     for (int o = 0; o < many; o++)
     {
         float f = px_fade(bx, by);
@@ -156,6 +174,10 @@ float px_round(float a)
 
 float px_div(float a, float b)
 {
+    if (abs(b) < 1e-12f)
+    {
+        return 0.0f;
+    }
     float q = floor(a / b);
     float r = (a - b * q) * sign(b);
     return q + ((r >= abs(b)) ? 1.0f : 0.0f) - ((r < 0.0f) ? 1.0f : 0.0f);
@@ -163,6 +185,10 @@ float px_div(float a, float b)
 
 float px_mod(float a, float b)
 {
+    if (abs(b) < 1e-12f)
+    {
+        return a;
+    }
     return a - b * px_div(a, b);
 }
 

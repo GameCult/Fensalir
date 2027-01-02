@@ -161,7 +161,8 @@ struct BrickLay
 
 float br_course_line(uint s, int r, int n, float variety)
 {
-    return (u01(hash2(s, uint(wrap_coord(r, n)), 5u)) - 0.5f) * 0.09f * variety;
+    int safeN = max(n, 1);
+    return (u01(hash2(s, uint(wrap_coord(r, safeN)), 5u)) - 0.5f) * 0.09f * variety;
 }
 
 float3 br_cut_at(uint s, int row, float x0, int cx, uint b)
@@ -211,8 +212,8 @@ float3 br_cut_at(uint s, int row, float x0, int cx, uint b)
 
 BrickLay br_laid(uint s, float2 uv, float U, PatinaBricksParams p, uint2 size)
 {
-    int cx = p.Count.x;
-    int cy = p.Count.y;
+    int cx = max(p.Count.x, 1);
+    int cy = max(p.Count.y, 1);
     float2 W = float2(size);
     float y = uv.y * float(cy) + 0.05f * p.Variety * fr_noise2(hash_seed(s, 6u), uv, int2(2, 2), 2, 0.5f, W.x);
     int r = int(floor(y));

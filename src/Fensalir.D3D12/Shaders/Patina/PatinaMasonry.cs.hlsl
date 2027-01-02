@@ -65,7 +65,8 @@ float m_draw(uint key, uint c)
 
 float m_border_off(uint s, int k, int n, uint row, float spread)
 {
-    return (u01(hash2(s, uint(wrap_coord(k, n)), row)) - 0.5f) * spread;
+    int safeN = max(n, 1);
+    return (u01(hash2(s, uint(wrap_coord(k, safeN)), row)) - 0.5f) * spread;
 }
 
 MasonrySlot m_find_slot(float x, int n, uint s, uint row, float spread)
@@ -93,17 +94,18 @@ MasonrySlot m_find_slot(float x, int n, uint s, uint row, float spread)
 
 float m_sagging(uint s, float2 uv, float uneven, int countY, float W)
 {
-    return 0.32f * uneven / float(countY) * fr_noise2(hash_seed(s, 9u), uv, int2(4, 3), 2, 0.5f, W);
+    int safeCountY = max(countY, 1);
+    return 0.32f * uneven / float(safeCountY) * fr_noise2(hash_seed(s, 9u), uv, int2(4, 3), 2, 0.5f, W);
 }
 
 MasonryUnit m_coursed(uint s, float2 uv0, PatinaMasonryParams p, uint2 size)
 {
     float W = float(size.x);
     float H = float(size.y);
-    float sag = m_sagging(s, uv0, p.Uneven, p.Count.y, W);
+    int cx = max(p.Count.x, 1);
+    int cy = max(p.Count.y, 1);
+    float sag = m_sagging(s, uv0, p.Uneven, cy, W);
     float2 uv = float2(uv0.x, uv0.y + sag);
-    int cx = p.Count.x;
-    int cy = p.Count.y;
     float sw = W / float(cx);
     float sh = H / float(cy);
     float org = p.Origin;

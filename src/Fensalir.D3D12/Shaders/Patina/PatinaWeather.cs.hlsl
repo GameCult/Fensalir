@@ -315,7 +315,7 @@ void HistBlock(
     int2 n = patina_tex_dims(srcTex);
     float4 m = mmTex.Load(int3(0, 0, 0));
     float spread = m.y - m.x;
-    float scale = (spread > 0.0f) ? (256.0f / spread) : 0.0f;
+    float scale = (isfinite(spread) && spread > 1e-6f) ? (256.0f / spread) : 0.0f;
 
     int2 blockBase = int2(groupId.xy) * 16;
     int2 threadBase = blockBase + int2(localId.xy) * 2;
@@ -405,6 +405,10 @@ void HistReduce(uint3 gid : SV_DispatchThreadID)
 
 float hist_quantile(Texture2D<uint> histTex, float q, float total, float lo, float w)
 {
+    if (!isfinite(total) || total <= 0.0f || !isfinite(w) || w <= 0.0f)
+    {
+        return isfinite(lo) ? lo : 0.0f;
+    }
     float goal = q * total;
     float cum = 0.0f;
     uint last = 0u;
@@ -447,7 +451,8 @@ void HistLevel(uint3 gid : SV_DispatchThreadID)
         total = total + float(histTex.Load(int3(int(b % 16u), int(b / 16u), 0)));
     }
 
-    float w = (m.y - m.x) / 256.0f;
+    float spread = m.y - m.x;
+    float w = (isfinite(spread) && spread > 1e-6f) ? (spread / 256.0f) : 0.0f;
     RWTexture2D<float4> dstTex = ResourceDescriptorHeap[gRoot.OutputUav0];
     dstTex[int2(0, 0)] = float4(
         hist_quantile(histTex, p.PLo, total, m.x, w),

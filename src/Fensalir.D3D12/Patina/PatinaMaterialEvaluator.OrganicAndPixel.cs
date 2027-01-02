@@ -14,7 +14,39 @@ public sealed unsafe partial class PatinaMaterialEvaluator
     internal const string OwnSlateLauzesType = "own_slate_lauzes_0915be00325e";
     internal const string OwnSlateLauzesSha256 = "0915be00325e7a3d2d79f030ebe2633e075ff9f443f2f104ccfbeb1226b6796d";
 
+    private const int MaxPlantsLayoutCacheEntries = 64;
+
     private readonly Dictionary<string, (int Cells, int First, int Start)> plantsLayoutCache = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> plantsLayoutCacheLru = new();
+    private readonly Dictionary<string, LinkedListNode<string>> plantsLayoutCacheNodes = new(StringComparer.Ordinal);
+
+    private void TouchPlantsLayoutKey(string key)
+    {
+        if (plantsLayoutCacheNodes.TryGetValue(key, out var node))
+        {
+            if (node != plantsLayoutCacheLru.Last)
+            {
+                plantsLayoutCacheLru.Remove(node);
+                plantsLayoutCacheLru.AddLast(node);
+            }
+            return;
+        }
+
+        plantsLayoutCacheNodes[key] = plantsLayoutCacheLru.AddLast(key);
+    }
+
+    private void StorePlantsLayout(string key, (int Cells, int First, int Start) layout)
+    {
+        while (plantsLayoutCache.Count >= MaxPlantsLayoutCacheEntries && plantsLayoutCacheLru.First is { } oldest)
+        {
+            plantsLayoutCacheLru.RemoveFirst();
+            plantsLayoutCacheNodes.Remove(oldest.Value);
+            plantsLayoutCache.Remove(oldest.Value);
+        }
+
+        plantsLayoutCache[key] = layout;
+        TouchPlantsLayoutKey(key);
+    }
 
     private ID3D12PipelineState? rocksPso;
     private ID3D12PipelineState? coloniesCentresPso;
@@ -176,11 +208,13 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         var seedHash = PatinaOrganicMath.HashSeed(plan.Seed, seed);
 
         PooledTex? centresTex = null;
-        var fieldTex = texturePool.Acquire(Format.R32_Float, res, res);
-        var fieldSTex = texturePool.Acquire(Format.R32_Float, res, res);
+        PooledTex? fieldTex = null;
+        PooledTex? fieldSTex = null;
 
         try
         {
+            fieldTex = texturePool.Acquire(Format.R32_Float, res, res);
+            fieldSTex = texturePool.Acquire(Format.R32_Float, res, res);
             if (hasDensity)
             {
                 var (cw, ch) = PatinaOrganicMath.ColoniesCentreRows(n0, levels, stretch, (int)axis);
@@ -294,12 +328,9 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            texturePool.Release(fieldSTex);
-            texturePool.Release(fieldTex);
-            if (centresTex is not null)
-            {
-                texturePool.Release(centresTex);
-            }
+            ReleaseIfNonNull(fieldSTex);
+            ReleaseIfNonNull(fieldTex);
+            ReleaseIfNonNull(centresTex);
         }
     }
 
@@ -335,6 +366,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         BindlessSrv tableSrv;
         if (instance.LargeTableCache.ContainsKey(cacheKey) && plantsLayoutCache.TryGetValue(cacheKey, out layout))
         {
+            TouchPlantsLayoutKey(cacheKey);
             tableSrv = GetOrUploadLargeTable<Vector4>(cmd, slice, instance, cacheKey, () => throw new InvalidOperationException("Unreachable on LargeTableCache hit."));
         }
         else
@@ -343,7 +375,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator
                 plantsSeed, habit, count, sizeFrac, scaleLo, scaleHi, leafFrac, fullness, upright, leaves, dead, angle, lean);
             var built = PatinaOrganicMath.PlantsBuildTable(parts, leafFrac, 1.0 / res);
             layout = (built.Cells, built.First, built.Start);
-            plantsLayoutCache[cacheKey] = layout;
+            StorePlantsLayout(cacheKey, layout);
             tableSrv = GetOrUploadLargeTable<Vector4>(cmd, slice, instance, cacheKey, () => built.Table);
         }
 
@@ -619,6 +651,7 @@ internal static class PatinaOrganicMath
     public const int RocksTops = 5;
     public const int PlantsCols = 24;
     public const int PlantsLimit = 400_000;
+    public const int MaxPlantsCellRefs = 8_000_000;
     public const int PlantsBatch = 64;
     public const int PlantsJoints = 32;
 
@@ -1278,7 +1311,7 @@ internal static class PatinaOrganicMath
     private static List<double[]> GrowCreeperBatch(
         Dice u, uint[] plant, double[] rootX, double[] rootY, double[] reach,
         double size, double leaf, double fullness, double upright, double leaves, double dead,
-        double way, double lean)
+        double way, double lean, int remainingBudget = PlantsLimit)
     {
         const double stemKind = 0.0;
         const double leafKind = 2.0;
@@ -1346,9 +1379,16 @@ internal static class PatinaOrganicMath
         }
 
         var chunks = new List<double[]>();
+        int batchParts = 0;
 
         for (int level = 0; level < 3; level++)
         {
+            int budget = remainingBudget - batchParts;
+            if (budget <= 0)
+            {
+                break;
+            }
+
             int sc = curKey.Length;
             if (sc == 0)
             {
@@ -1358,12 +1398,26 @@ internal static class PatinaOrganicMath
             var kArr = new int[sc];
             var step = new double[sc];
             int maxK = 0;
+            int plannedStemParts = 0;
+            int scBudget = 0;
             for (int s = 0; s < sc; s++)
             {
+                if (plannedStemParts >= budget)
+                {
+                    break;
+                }
                 int kv = Math.Clamp((int)Math.Round(length[s] / (0.80 * leaf), MidpointRounding.ToEven), 2, PlantsJoints);
-                kArr[s] = kv;
+                int kvAllowed = Math.Min(kv, budget - plannedStemParts);
+                kArr[s] = kvAllowed;
                 step[s] = length[s] / kv;
-                if (kv > maxK) maxK = kv;
+                if (kvAllowed > maxK) maxK = kvAllowed;
+                plannedStemParts += kvAllowed;
+                scBudget++;
+            }
+            sc = scBudget;
+            if (sc == 0)
+            {
+                break;
             }
 
             uint sTurn1 = u.NextStepSeed();
@@ -1387,7 +1441,7 @@ internal static class PatinaOrganicMath
                 int kv = kArr[s];
                 stemPartCount += kv;
 
-                for (int c = 0; c < maxK; c++)
+                for (int c = 0; c < kv; c++)
                 {
                     double turn = baseTurn + 0.42 * (Dice.Eval2(sTurn2, k32, (uint)c) - 0.5);
                     curA += turn;
@@ -1398,7 +1452,7 @@ internal static class PatinaOrganicMath
                     posY[s * (maxK + 1) + c + 1] = py;
                 }
 
-                for (int c = 0; c <= maxK; c++)
+                for (int c = 0; c <= kv; c++)
                 {
                     lie[s * (maxK + 1) + c] = z0[s] + leaf / size * (0.35 + 0.5 * upright) * Dice.Eval2(sLie, k32, (uint)c);
                     age[s * (maxK + 1) + c] = tip0[s] + (1.0 - tip0[s]) * c / kv;
@@ -1436,6 +1490,13 @@ internal static class PatinaOrganicMath
                 }
             }
             chunks.Add(stemChunk);
+            batchParts += stemPartCount;
+
+            int leafBudget = remainingBudget - batchParts;
+            if (leafBudget <= 0)
+            {
+                break;
+            }
 
             // Leaves at joints 1..k[s]
             uint sLeafKeep = u.NextStepSeed();
@@ -1444,15 +1505,15 @@ internal static class PatinaOrganicMath
             var leafSide = new List<double>();
             var leafKk = new List<uint>();
 
-            for (int s = 0; s < sc; s++)
+            for (int s = 0; s < sc && leafS.Count < leafBudget; s++)
             {
                 int kv = kArr[s];
                 int rowBase = s * (maxK + 1);
-                for (int i = 1; i <= kv; i++)
+                for (int i = 1; i <= kv && leafS.Count < leafBudget; i++)
                 {
                     double ageI = age[rowBase + i];
                     double keepProb = leaves * Math.Clamp(0.55 + 3.0 * ageI, 0.0, 1.0);
-                    for (int sideIdx = 0; sideIdx < 2; sideIdx++)
+                    for (int sideIdx = 0; sideIdx < 2 && leafS.Count < leafBudget; sideIdx++)
                     {
                         double side = sideIdx == 0 ? -1.0 : 1.0;
                         long kk = curKey[s] * 4096L + i * 2L + (side > 0.0 ? 1L : 0L);
@@ -1514,22 +1575,25 @@ internal static class PatinaOrganicMath
                         rollVal, foldVal, plant[who[s]], ageI, ageI, dryVal, dryVal);
                 }
                 chunks.Add(leafChunk);
+                batchParts += lc;
             }
 
-            if (level == 2)
+            int branchBudget = remainingBudget - batchParts;
+            if (level == 2 || branchBudget <= 0)
             {
                 break;
             }
 
             uint sGrown = u.NextStepSeed();
             double grownProb = (0.22 + 0.30 * fullness) * (1.0 - 0.35 * level);
+            int maxBranches = Math.Max(1, branchBudget / 2);
             var nextS = new List<int>();
             var nextI = new List<int>();
             var nextKk = new List<long>();
-            for (int s = 0; s < sc; s++)
+            for (int s = 0; s < sc && nextS.Count < maxBranches; s++)
             {
                 int kv = kArr[s];
-                for (int i = 1; i < kv - 2; i++)
+                for (int i = 1; i < kv - 2 && nextS.Count < maxBranches; i++)
                 {
                     long kk = curKey[s] * 4096L + i;
                     if (Dice.Eval(sGrown, unchecked((uint)kk)) < grownProb)
@@ -1594,8 +1658,13 @@ internal static class PatinaOrganicMath
     private static double[] GrowGrassBatch(
         Dice u, uint[] plant, double[] rootX, double[] rootY, double[] reach,
         double size, double leaf, double fullness, double upright, double leaves, double dead,
-        double way, double lean)
+        double way, double lean, int remainingBudget = PlantsLimit)
     {
+        if (remainingBudget <= 0)
+        {
+            return [];
+        }
+
         const double bladeKind = 1.0;
         const double footKind = 3.0;
 
@@ -1605,15 +1674,15 @@ internal static class PatinaOrganicMath
         uint sShare = u.NextStepSeed();
         uint sKeep = u.NextStepSeed();
         var share = new double[batchLen];
-        var whoList = new List<int>(batchLen * n);
-        var jList = new List<int>(batchLen * n);
-        var keyList = new List<uint>(batchLen * n);
+        var whoList = new List<int>(Math.Min(batchLen * n, remainingBudget));
+        var jList = new List<int>(Math.Min(batchLen * n, remainingBudget));
+        var keyList = new List<uint>(Math.Min(batchLen * n, remainingBudget));
 
-        for (int p = 0; p < batchLen; p++)
+        for (int p = 0; p < batchLen && whoList.Count < remainingBudget; p++)
         {
             share[p] = (0.30 + 0.70 * Dice.Eval(sShare, plant[p])) * Math.Clamp(reach[p] / size, 0.3, 1.0);
             double maxJ = share[p] * n;
-            for (int jj = 0; jj < n; jj++)
+            for (int jj = 0; jj < n && whoList.Count < remainingBudget; jj++)
             {
                 uint key = unchecked(plant[p] * 512u + (uint)jj);
                 if (jj < maxJ && Dice.Eval(sKeep, key) < leaves)
@@ -1763,6 +1832,11 @@ internal static class PatinaOrganicMath
             d1Arr[idx] = dry ? 1.0 : pale;
 
             bool bent = Dice.Eval(sBent, k) < (dry ? 0.45 : 0.12);
+            int rowsNeeded = bent ? 2 : 1;
+            if (wholeRows.Count + bentRows.Count * 2 + rowsNeeded > remainingBudget)
+            {
+                break;
+            }
             bentFlag[idx] = bent;
             cutArr[idx] = 0.35 + 0.4 * Dice.Eval(sCut, k);
             double tSign = Dice.Eval(sTurnSign, k) < 0.5 ? -1.0 : 1.0;
@@ -1829,12 +1903,17 @@ internal static class PatinaOrganicMath
 
     private static double[] GrowRosetteBatch(
         Dice u, uint[] plant, double[] rootX, double[] rootY, double[] reach,
-        double size, double leaf, double fullness, double upright, double leaves, double dead)
+        double size, double leaf, double fullness, double upright, double leaves, double dead,
+        int remainingBudget = PlantsLimit)
     {
+        if (remainingBudget <= 0)
+        {
+            return [];
+        }
         const double leafKind = 2.0;
         int n = (int)Math.Round(6.0 + 12.0 * fullness, MidpointRounding.ToEven);
         int batchLen = plant.Length;
-        int totalCand = batchLen * n;
+        int totalCand = Math.Min(batchLen * n, remainingBudget);
 
         uint sPlantAng = u.NextStepSeed();
         uint sAngJit = u.NextStepSeed();
@@ -1851,10 +1930,10 @@ internal static class PatinaOrganicMath
         double deg1375 = 137.5 * (Math.PI / 180.0);
         var rows = new List<double[]>(totalCand);
 
-        for (int p = 0; p < batchLen; p++)
+        for (int p = 0; p < batchLen && rows.Count < remainingBudget; p++)
         {
             double plantAngBase = 7.0 * Dice.Eval(sPlantAng, plant[p]);
-            for (int j = 0; j < n; j++)
+            for (int j = 0; j < n && rows.Count < remainingBudget; j++)
             {
                 uint key = unchecked(plant[p] * 64u + (uint)j);
                 double young = (j + 0.5) / n;
@@ -1900,15 +1979,19 @@ internal static class PatinaOrganicMath
     private static double[] GrowLitterBatch(
         Dice u, uint[] plant, double[] rootX, double[] rootY, double[] reach,
         double size, double leaf, double fullness, double upright, double leaves,
-        double way, double lean)
+        double way, double lean, int remainingBudget = PlantsLimit)
     {
+        if (remainingBudget <= 0)
+        {
+            return [];
+        }
         const double stemKind = 0.0;
         const double bladeKind = 1.0;
         const double leafKind = 2.0;
 
         int n = (int)Math.Round(3.0 + 14.0 * fullness, MidpointRounding.ToEven);
         int batchLen = plant.Length;
-        int totalCand = batchLen * n;
+        int totalCand = Math.Min(batchLen * n, remainingBudget);
 
         uint sP0Ang = u.NextStepSeed();
         uint sP0Rad = u.NextStepSeed();
@@ -1932,9 +2015,9 @@ internal static class PatinaOrganicMath
         double unit = leaf / size;
         var keptRows = new List<double[]>(totalCand);
 
-        for (int p = 0; p < batchLen; p++)
+        for (int p = 0; p < batchLen && keptRows.Count < remainingBudget; p++)
         {
-            for (int j = 0; j < n; j++)
+            for (int j = 0; j < n && keptRows.Count < remainingBudget; j++)
             {
                 uint key = unchecked(plant[p] * 64u + (uint)j);
                 double p0Ang = 2.0 * Math.PI * Dice.Eval(sP0Ang, key);
@@ -2062,20 +2145,13 @@ internal static class PatinaOrganicMath
             }
 
             var batchDice = new Dice(batchSeed);
+            int remainingBudget = PlantsLimit - totalParts;
             switch (habit)
             {
                 case "grass":
                 {
-                    var part = GrowGrassBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, dead, way, lean);
-                    StampRootAndKeep(part, rootX, rootY, keep);
-                    chunks.Add(part);
-                    totalParts += part.Length / PlantsCols;
-                    break;
-                }
-                case "creeper":
-                {
-                    var subChunks = GrowCreeperBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, dead, way, lean);
-                    foreach (var part in subChunks)
+                    var part = GrowGrassBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, dead, way, lean, remainingBudget);
+                    if (part.Length > 0)
                     {
                         StampRootAndKeep(part, rootX, rootY, keep);
                         chunks.Add(part);
@@ -2083,20 +2159,40 @@ internal static class PatinaOrganicMath
                     }
                     break;
                 }
+                case "creeper":
+                {
+                    var subChunks = GrowCreeperBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, dead, way, lean, remainingBudget);
+                    foreach (var part in subChunks)
+                    {
+                        if (part.Length > 0)
+                        {
+                            StampRootAndKeep(part, rootX, rootY, keep);
+                            chunks.Add(part);
+                            totalParts += part.Length / PlantsCols;
+                        }
+                    }
+                    break;
+                }
                 case "rosette":
                 {
-                    var part = GrowRosetteBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, dead);
-                    StampRootAndKeep(part, rootX, rootY, keep);
-                    chunks.Add(part);
-                    totalParts += part.Length / PlantsCols;
+                    var part = GrowRosetteBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, dead, remainingBudget);
+                    if (part.Length > 0)
+                    {
+                        StampRootAndKeep(part, rootX, rootY, keep);
+                        chunks.Add(part);
+                        totalParts += part.Length / PlantsCols;
+                    }
                     break;
                 }
                 case "litter":
                 {
-                    var part = GrowLitterBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, way, lean);
-                    StampRootAndKeep(part, rootX, rootY, keep);
-                    chunks.Add(part);
-                    totalParts += part.Length / PlantsCols;
+                    var part = GrowLitterBatch(batchDice, q, qRootX, qRootY, qReach, size, leaf, fullness, upright, leaves, way, lean, remainingBudget);
+                    if (part.Length > 0)
+                    {
+                        StampRootAndKeep(part, rootX, rootY, keep);
+                        chunks.Add(part);
+                        totalParts += part.Length / PlantsCols;
+                    }
                     break;
                 }
                 default:
@@ -2189,11 +2285,17 @@ internal static class PatinaOrganicMath
             int nx = Math.Min(bx - ax + 1, g);
             int ny = Math.Min(by - ay + 1, g);
 
+            long nextTotalRefs = totalRefs + (long)nx * ny;
+            if (nextTotalRefs > MaxPlantsCellRefs)
+            {
+                throw new PatinaIrException(
+                    $"Plants cell-reference table exceeds maximum of {MaxPlantsCellRefs} entries (reached {nextTotalRefs} at part {p}/{numParts}).");
+            }
             partAx[p] = ax;
             partAy[p] = ay;
             partNx[p] = nx;
             partNy[p] = ny;
-            totalRefs += (long)nx * ny;
+            totalRefs = nextTotalRefs;
 
             for (int dy = 0; dy < ny; dy++)
             {
@@ -2250,16 +2352,20 @@ internal static class PatinaOrganicMath
             int s1 = s0 + n0;
             int n1 = counts[c1];
             headStart = s1 + n1;
-            table[r] = new Vector4(s0, n0, s1, n1);
+            table[r] = new Vector4(
+                BitConverter.UInt32BitsToSingle((uint)s0),
+                BitConverter.UInt32BitsToSingle((uint)n0),
+                BitConverter.UInt32BitsToSingle((uint)s1),
+                BitConverter.UInt32BitsToSingle((uint)n1));
         }
 
         for (int r = 0; r < itemRows; r++)
         {
             long baseIdx = (long)r * 4;
-            float f0 = baseIdx + 0 < totalRefs ? sortedWho[baseIdx + 0] : 0.0f;
-            float f1 = baseIdx + 1 < totalRefs ? sortedWho[baseIdx + 1] : 0.0f;
-            float f2 = baseIdx + 2 < totalRefs ? sortedWho[baseIdx + 2] : 0.0f;
-            float f3 = baseIdx + 3 < totalRefs ? sortedWho[baseIdx + 3] : 0.0f;
+            float f0 = baseIdx + 0 < totalRefs ? BitConverter.UInt32BitsToSingle((uint)sortedWho[baseIdx + 0]) : 0.0f;
+            float f1 = baseIdx + 1 < totalRefs ? BitConverter.UInt32BitsToSingle((uint)sortedWho[baseIdx + 1]) : 0.0f;
+            float f2 = baseIdx + 2 < totalRefs ? BitConverter.UInt32BitsToSingle((uint)sortedWho[baseIdx + 2]) : 0.0f;
+            float f3 = baseIdx + 3 < totalRefs ? BitConverter.UInt32BitsToSingle((uint)sortedWho[baseIdx + 3]) : 0.0f;
             table[headRows + r] = new Vector4(f0, f1, f2, f3);
         }
 

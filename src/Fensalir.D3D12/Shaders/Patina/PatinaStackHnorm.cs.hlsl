@@ -38,6 +38,7 @@ void HistMinMax(uint3 gid : SV_DispatchThreadID)
     int2 basePos = int2(gid.xy) * 16;
     float lo = 3.4e38f;
     float hi = -3.4e38f;
+    bool anyValid = false;
 
     for (int j = 0; j < 16; j++)
     {
@@ -47,23 +48,32 @@ void HistMinMax(uint3 gid : SV_DispatchThreadID)
             if (q.x < n.x && q.y < n.y)
             {
                 float4 v = srcTex.Load(int3(q, 0));
-                if (p.SrcChannels >= 1u)
+                if (p.SrcChannels >= 1u && isfinite(v.r))
                 {
                     lo = min(lo, v.r);
                     hi = max(hi, v.r);
+                    anyValid = true;
                 }
-                if (p.SrcChannels >= 2u)
+                if (p.SrcChannels >= 2u && isfinite(v.g))
                 {
                     lo = min(lo, v.g);
                     hi = max(hi, v.g);
+                    anyValid = true;
                 }
-                if (p.SrcChannels >= 3u)
+                if (p.SrcChannels >= 3u && isfinite(v.b))
                 {
                     lo = min(lo, v.b);
                     hi = max(hi, v.b);
+                    anyValid = true;
                 }
             }
         }
+    }
+
+    if (!anyValid || !isfinite(lo) || !isfinite(hi) || lo > hi)
+    {
+        lo = 0.0f;
+        hi = 1.0f;
     }
 
     RWTexture2D<float4> dstTex = ResourceDescriptorHeap[gRoot.OutputUav0];
@@ -83,6 +93,7 @@ void HistMinMaxReduce(uint3 gid : SV_DispatchThreadID)
     int2 n = patina_tex_dims(srcTex);
     float lo = 3.4e38f;
     float hi = -3.4e38f;
+    bool anyValid = false;
 
     for (int j = 0; j < 2; j++)
     {
@@ -92,10 +103,20 @@ void HistMinMaxReduce(uint3 gid : SV_DispatchThreadID)
             if (q.x < n.x && q.y < n.y)
             {
                 float4 v = srcTex.Load(int3(q, 0));
-                lo = min(lo, v.x);
-                hi = max(hi, v.y);
+                if (isfinite(v.x) && isfinite(v.y) && v.x <= v.y)
+                {
+                    lo = min(lo, v.x);
+                    hi = max(hi, v.y);
+                    anyValid = true;
+                }
             }
         }
+    }
+
+    if (!anyValid || !isfinite(lo) || !isfinite(hi) || lo > hi)
+    {
+        lo = 0.0f;
+        hi = 1.0f;
     }
 
     RWTexture2D<float4> dstTex = ResourceDescriptorHeap[gRoot.OutputUav0];
@@ -126,13 +147,21 @@ void StackHnorm(uint3 gid : SV_DispatchThreadID)
     {
         Texture2D<float4> mmTex = ResourceDescriptorHeap[gRoot.InputSrv1];
         r = mmTex.Load(int3(0, 0, 0)).xy;
+        if (!isfinite(r.x) || !isfinite(r.y) || r.x > r.y)
+        {
+            r = float2(0.0f, 1.0f);
+        }
         Texture2D<float4> hTex = ResourceDescriptorHeap[gRoot.InputSrv0];
         hVal = hTex.Load(int3(pos, 0)).r;
+        if (!isfinite(hVal))
+        {
+            hVal = r.x;
+        }
     }
 
     float d = r.y - r.x;
     float v = 0.0f;
-    if (d > 0.0f)
+    if (isfinite(d) && d > 0.0f)
     {
         v = clamp((hVal - r.x) / d, 0.0f, 1.0f);
     }

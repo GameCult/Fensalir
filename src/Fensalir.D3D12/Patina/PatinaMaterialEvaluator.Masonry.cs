@@ -126,14 +126,19 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         PooledTex? near = null;
         PooledTex? reach = null;
         PooledTex? worn = null;
-        var geo = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var h = texturePool.Acquire(Format.R32_Float, res, res);
-        var face = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var wide = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var tight = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+        PooledTex? geo = null;
+        PooledTex? h = null;
+        PooledTex? face = null;
+        PooledTex? wide = null;
+        PooledTex? tight = null;
 
         try
         {
+            geo = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            h = texturePool.Acquire(Format.R32_Float, res, res);
+            face = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            wide = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            tight = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
             if (hasId)
             {
                 (near, reach) = EmitMeasure(cmd, slice, plan.Seed, plan.Wrap, res, inId.Resource!, inId.Srv);
@@ -218,14 +223,14 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            if (worn is not null) texturePool.Release(worn);
-            if (reach is not null) texturePool.Release(reach);
-            if (near is not null) texturePool.Release(near);
-            texturePool.Release(tight);
-            texturePool.Release(wide);
-            texturePool.Release(face);
-            texturePool.Release(h);
-            texturePool.Release(geo);
+            ReleaseIfNonNull(worn);
+            ReleaseIfNonNull(reach);
+            ReleaseIfNonNull(near);
+            ReleaseIfNonNull(tight);
+            ReleaseIfNonNull(wide);
+            ReleaseIfNonNull(face);
+            ReleaseIfNonNull(h);
+            ReleaseIfNonNull(geo);
         }
     }
 
@@ -285,18 +290,27 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         PooledTex? realNear = null;
         PooledTex? near2 = null;
         PooledTex? reach2 = null;
-        var keep = texturePool.Acquire(Format.R32_Float, res, res);
-        var unusedTidy = texturePool.Acquire(Format.R32_UInt, res, res);
-        var unusedKeep = texturePool.Acquire(Format.R32_Float, res, res);
-        var tidy = texturePool.Acquire(Format.R32_UInt, res, res);
-        var raw = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var number = texturePool.Acquire(Format.R32_UInt, res, res);
-        var flat = texturePool.Acquire(Format.R32_Float, res, res);
-        var tight = texturePool.Acquire(Format.R32_Float, res, res);
-        var wide = texturePool.Acquire(Format.R32_Float, res, res);
+        PooledTex? keep = null;
+        PooledTex? unusedTidy = null;
+        PooledTex? unusedKeep = null;
+        PooledTex? tidy = null;
+        PooledTex? raw = null;
+        PooledTex? number = null;
+        PooledTex? flat = null;
+        PooledTex? tight = null;
+        PooledTex? wide = null;
 
         try
         {
+            keep = texturePool.Acquire(Format.R32_Float, res, res);
+            unusedTidy = texturePool.Acquire(Format.R32_UInt, res, res);
+            unusedKeep = texturePool.Acquire(Format.R32_Float, res, res);
+            tidy = texturePool.Acquire(Format.R32_UInt, res, res);
+            raw = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            number = texturePool.Acquire(Format.R32_UInt, res, res);
+            flat = texturePool.Acquire(Format.R32_Float, res, res);
+            tight = texturePool.Acquire(Format.R32_Float, res, res);
+            wide = texturePool.Acquire(Format.R32_Float, res, res);
             (near1, reach1) = EmitNear(cmd, slice, plan.Seed, plan.Wrap, res, inId.Resource!, inId.Srv, box: true);
             near1.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
             reach1.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
@@ -384,20 +398,20 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            if (reach2 is not null) texturePool.Release(reach2);
-            if (near2 is not null) texturePool.Release(near2);
-            if (realNear is not null) texturePool.Release(realNear);
-            if (reach1 is not null) texturePool.Release(reach1);
-            if (near1 is not null) texturePool.Release(near1);
-            texturePool.Release(wide);
-            texturePool.Release(tight);
-            texturePool.Release(flat);
-            texturePool.Release(number);
-            texturePool.Release(raw);
-            texturePool.Release(tidy);
-            texturePool.Release(unusedKeep);
-            texturePool.Release(unusedTidy);
-            texturePool.Release(keep);
+            ReleaseIfNonNull(reach2);
+            ReleaseIfNonNull(near2);
+            ReleaseIfNonNull(realNear);
+            ReleaseIfNonNull(reach1);
+            ReleaseIfNonNull(near1);
+            ReleaseIfNonNull(wide);
+            ReleaseIfNonNull(tight);
+            ReleaseIfNonNull(flat);
+            ReleaseIfNonNull(number);
+            ReleaseIfNonNull(raw);
+            ReleaseIfNonNull(tidy);
+            ReleaseIfNonNull(unusedKeep);
+            ReleaseIfNonNull(unusedTidy);
+            ReleaseIfNonNull(keep);
         }
     }
 
@@ -448,15 +462,21 @@ public sealed unsafe partial class PatinaMaterialEvaluator
 
         PooledTex? near = null;
         PooledTex? reach = null;
-        var soft = texturePool.Acquire(Format.R32_Float, res, res);
-        var dst = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var more = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var one = texturePool.Acquire(Format.R32_Float, res, res);
-        var tight = texturePool.Acquire(Format.R32_Float, res, res);
-        var wide = texturePool.Acquire(Format.R32_Float, res, res);
+        PooledTex? soft = null;
+        PooledTex? dst = null;
+        PooledTex? more = null;
+        PooledTex? one = null;
+        PooledTex? tight = null;
+        PooledTex? wide = null;
 
         try
         {
+            soft = texturePool.Acquire(Format.R32_Float, res, res);
+            dst = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            more = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            one = texturePool.Acquire(Format.R32_Float, res, res);
+            tight = texturePool.Acquire(Format.R32_Float, res, res);
+            wide = texturePool.Acquire(Format.R32_Float, res, res);
             (near, reach) = EmitNear(cmd, slice, plan.Seed, plan.Wrap, res, inPieces.Resource!, inPieces.Srv, box: false);
             EmitBlur(cmd, slice, plan.Seed, plan.Wrap, res, inStones, soft.Resource, soft.Uav, Format.R32_Float, 1u, sizeTexels / 14.0f);
 
@@ -520,14 +540,14 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            if (reach is not null) texturePool.Release(reach);
-            if (near is not null) texturePool.Release(near);
-            texturePool.Release(wide);
-            texturePool.Release(tight);
-            texturePool.Release(one);
-            texturePool.Release(more);
-            texturePool.Release(dst);
-            texturePool.Release(soft);
+            ReleaseIfNonNull(reach);
+            ReleaseIfNonNull(near);
+            ReleaseIfNonNull(wide);
+            ReleaseIfNonNull(tight);
+            ReleaseIfNonNull(one);
+            ReleaseIfNonNull(more);
+            ReleaseIfNonNull(dst);
+            ReleaseIfNonNull(soft);
         }
     }
 
@@ -582,16 +602,23 @@ public sealed unsafe partial class PatinaMaterialEvaluator
 
         PooledTex? near = null;
         PooledTex? reach = null;
-        var raw = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var more = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var grain = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var number = texturePool.Acquire(Format.R32_UInt, res, res);
-        var mask = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var wide = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var tight = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+        PooledTex? raw = null;
+        PooledTex? more = null;
+        PooledTex? grain = null;
+        PooledTex? number = null;
+        PooledTex? mask = null;
+        PooledTex? wide = null;
+        PooledTex? tight = null;
 
         try
         {
+            raw = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            more = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            grain = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            number = texturePool.Acquire(Format.R32_UInt, res, res);
+            mask = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            wide = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            tight = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
             if (hasId)
             {
                 (near, reach) = EmitNear(cmd, slice, plan.Seed, plan.Wrap, res, inId.Resource!, inId.Srv, box: true);
@@ -664,15 +691,15 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            if (reach is not null) texturePool.Release(reach);
-            if (near is not null) texturePool.Release(near);
-            texturePool.Release(tight);
-            texturePool.Release(wide);
-            texturePool.Release(mask);
-            texturePool.Release(number);
-            texturePool.Release(grain);
-            texturePool.Release(more);
-            texturePool.Release(raw);
+            ReleaseIfNonNull(reach);
+            ReleaseIfNonNull(near);
+            ReleaseIfNonNull(tight);
+            ReleaseIfNonNull(wide);
+            ReleaseIfNonNull(mask);
+            ReleaseIfNonNull(number);
+            ReleaseIfNonNull(grain);
+            ReleaseIfNonNull(more);
+            ReleaseIfNonNull(raw);
         }
     }
 
@@ -710,13 +737,17 @@ public sealed unsafe partial class PatinaMaterialEvaluator
 
         var levels = PatinaMasonryMath.AggregateSizes(sizeFrac, smallestFrac, amount, large, res);
 
-        var stateA = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var identA = texturePool.Acquire(Format.R32_UInt, res, res);
-        var stateB = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var identB = texturePool.Acquire(Format.R32_UInt, res, res);
+        PooledTex? stateA = null;
+        PooledTex? identA = null;
+        PooledTex? stateB = null;
+        PooledTex? identB = null;
 
         try
         {
+            stateA = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            identA = texturePool.Acquire(Format.R32_UInt, res, res);
+            stateB = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            identB = texturePool.Acquire(Format.R32_UInt, res, res);
             TransitionForWrite(cmd, stateA.Resource);
             TransitionForWrite(cmd, identA.Resource);
             DispatchCompute(
@@ -806,10 +837,10 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         }
         finally
         {
-            texturePool.Release(identB);
-            texturePool.Release(stateB);
-            texturePool.Release(identA);
-            texturePool.Release(stateA);
+            ReleaseIfNonNull(identB);
+            ReleaseIfNonNull(stateB);
+            ReleaseIfNonNull(identA);
+            ReleaseIfNonNull(stateA);
         }
     }
 

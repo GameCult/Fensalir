@@ -42,7 +42,8 @@ void main(uint3 gid : SV_DispatchThreadID)
     float dhdv = -g.y * size / aspect;
     float r = p.Relief;
     float3 v = float3(-r * dhdu, -r * dhdv, 1.0f);
-    v = v * rsqrt(dot(v, v));
+    float lenSq = dot(v, v);
+    v = (isfinite(lenSq) && lenSq >= 1e-12f) ? (v * rsqrt(lenSq)) : float3(0.0f, 0.0f, 1.0f);
     if (p.Convention == 1u)
     {
         v.y = -v.y;

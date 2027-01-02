@@ -32,7 +32,7 @@ void main(uint3 gid : SV_DispatchThreadID)
     RWTexture2D<float4> outTone = ResourceDescriptorHeap[gRoot.OutputUav5];
 
     int2 at = int2(gid.xy);
-    px_units = table[0];
+    px_units = max(table[0], 1e-4f);
     px_zero = table[1];
     px_texel = px_units / float(ctx.Size.x);
     px_tall = px_texel * float(ctx.Size.y);
@@ -41,14 +41,16 @@ void main(uint3 gid : SV_DispatchThreadID)
     float v_x = (float(gid.x) + 0.5f) * px_texel;
     float v_y = (float(gid.y) + 0.5f) * px_texel;
 
-    float v_cw = px_units / table[2];
-    float v_ch = px_tall / table[3];
+    float nx = max(table[2], 1e-4f);
+    float ny = max(table[3], 1e-4f);
+    float v_cw = max(px_units / nx, 1e-4f);
+    float v_ch = max(px_tall / ny, 1e-4f);
     float v_row = floor(v_y / v_ch);
     float v_sx = v_x + ((0.35f * (px_rnd(v_row, 1.0f, 1201.0f) - 0.5f)) * v_cw);
     float v_col = floor(v_sx / v_cw);
-    float v_col_w = v_col - (table[2] * floor(v_col / table[2]));
-    float v_row_w = v_row - (table[3] * floor(v_row / table[3]));
-    float v_tid = ((v_row_w * table[2]) + v_col_w) + 1.0f;
+    float v_col_w = v_col - (nx * floor(v_col / nx));
+    float v_row_w = v_row - (ny * floor(v_row / ny));
+    float v_tid = ((v_row_w * nx) + v_col_w) + 1.0f;
     float v_lx = (v_sx - (v_col * v_cw)) / v_cw;
     float v_ly = (v_y - (v_row * v_ch)) / v_ch;
     float v_tilt_x = (px_rnd(v_tid, 2.0f, 1202.0f) - 0.5f) * 0.14f;

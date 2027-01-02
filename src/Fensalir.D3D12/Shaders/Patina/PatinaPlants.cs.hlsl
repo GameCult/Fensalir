@@ -50,10 +50,22 @@ void main(uint3 gid : SV_DispatchThreadID)
     int2 pos = int2(gid.xy);
     float2 uv = texel_uv(gid.xy, ctx.Size);
     uint g = p.Cells;
+    uint tableLen = 0u;
+    uint tableStride = 0u;
+    table.GetDimensions(tableLen, tableStride);
+    if (g == 0u || tableLen == 0u)
+    {
+        return;
+    }
     uint2 c = min(uint2(uv * float(g)), uint2(g - 1u, g - 1u));
     uint cell = c.y * g + c.x;
-    float4 row = table[cell / 2u];
-    float2 head = ((cell % 2u) == 1u) ? row.zw : row.xy;
+    uint headIdx = cell / 2u;
+    if (headIdx >= tableLen)
+    {
+        return;
+    }
+    float4 row = table[headIdx];
+    uint2 headBits = ((cell % 2u) == 1u) ? asuint(row.zw) : asuint(row.xy);
 
     float rank = 0.0f;
     float height = 0.0f;
@@ -67,11 +79,25 @@ void main(uint3 gid : SV_DispatchThreadID)
     uint plant = 0u;
     float texel = 1.0f / float(ctx.Size.x);
 
-    uint kStart = uint(head.x);
-    uint kEnd = uint(head.x + head.y);
+    uint kStart = headBits.x;
+    uint kEnd = kStart + headBits.y;
+    if (kEnd < kStart)
+    {
+        kEnd = kStart;
+    }
     for (uint k = kStart; k < kEnd; k++)
     {
-        uint at = p.Parts + 6u * uint(table[p.List + k / 4u][k % 4u]);
+        uint listRow = p.List + (k >> 2u);
+        if (listRow >= tableLen)
+        {
+            break;
+        }
+        uint partIdx = asuint(table[listRow][k & 3u]);
+        uint at = p.Parts + 6u * partIdx;
+        if (at + 5u >= tableLen)
+        {
+            continue;
+        }
         float4 a = table[at];
         float4 b = table[at + 1u];
         float2 d = uv - a.xy;

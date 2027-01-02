@@ -229,9 +229,9 @@ public sealed class PatinaMipGenerator : IDisposable
         }
 
         disposed = true;
-        linearRPso.Dispose();
-        normalRgbaPso.Dispose();
-        srgbRgbaPso.Dispose();
-        linearRgbaPso.Dispose();
+        bindless.RetireResource(linearRPso);
+        bindless.RetireResource(normalRgbaPso);
+        bindless.RetireResource(srgbRgbaPso);
+        bindless.RetireResource(linearRgbaPso);
     }
 }

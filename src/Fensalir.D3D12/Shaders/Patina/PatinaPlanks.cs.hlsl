@@ -22,7 +22,8 @@ static const float PLANKS_TAU = 6.2831853f;
 
 float border_off(uint s, int k, int n, uint row, float spread)
 {
-    float hh = u01(hash2(s, uint(wrap_coord(k, n)), row));
+    int safeN = max(n, 1);
+    float hh = u01(hash2(s, uint(wrap_coord(k, safeN)), row));
     return (hh - 0.5f) * spread;
 }
 
@@ -78,8 +79,8 @@ void main(uint3 gid : SV_DispatchThreadID)
 
     uint2 gxy = (p.Transpose == 1u) ? gid.yx : gid.xy;
     float2 uv = texel_uv(gxy, ctx.Size);
-    int cx = p.Count.x;
-    int cy = p.Count.y;
+    int cx = max(p.Count.x, 1);
+    int cy = max(p.Count.y, 1);
     float sw = float(ctx.Size.x) / float(cx);
     float sh = float(ctx.Size.y) / float(cy);
     uint s = hash_seed(ctx.Seed, p.Seed);
@@ -93,7 +94,7 @@ void main(uint3 gid : SV_DispatchThreadID)
     {
         PlankSlot r = find_slot(uv.y * float(cy), cy, hash_seed(s, 5u), 0u, p.WidthVar);
         j = r.i;
-        fy = r.lo / r.span;
+        fy = r.lo / max(r.span, 1e-4f);
         dy = min(r.lo, r.hi) * sh;
         sides = float2(r.lo, r.hi) * sh;
     }
@@ -116,7 +117,7 @@ void main(uint3 gid : SV_DispatchThreadID)
         float shift = float((uint(j) * p.StaggerStep) % 1024u) / 1024.0f;
         PlankSlot b = find_slot(uv.x * float(cx) - shift, cx, hash_seed(s, 1u), uint(j), p.LengthVar);
         i = b.i;
-        fx = b.lo / b.span;
+        fx = b.lo / max(b.span, 1e-4f);
         d = min(min(b.lo, b.hi) * sw, dy);
         ends = float2(b.lo, b.hi) * sw;
         hm = 0.5f * min((1.0f - p.LengthVar) * sw, (1.0f - p.WidthVar) * sh);

@@ -95,8 +95,9 @@ float u01(uint h)
 
 int wrap_coord(int p, int n)
 {
+    int safeP = max(n, 1);
     bool neg = p < 0;
-    uint un = uint(n);
+    uint un = uint(safeP);
     uint ap = neg ? uint(-(p + 1)) : uint(p);
     uint q = ap % un;
     return int(neg ? (un - 1u - q) : q);
@@ -104,8 +105,9 @@ int wrap_coord(int p, int n)
 
 int wrap_delta(int d, int n)
 {
-    int m = wrap_coord(d, n);
-    return (m > (n / 2)) ? (m - n) : m;
+    int safeN = max(n, 1);
+    int m = wrap_coord(d, safeN);
+    return (m > (safeN / 2)) ? (m - safeN) : m;
 }
 
 int wrap_coord_y(int p, int n)
@@ -312,7 +314,12 @@ float4 gray4(float v)
 
 float PatinaSmooth(float a, float b, float x)
 {
-    float t = clamp((x - a) / (b - a), 0.0f, 1.0f);
+    float span = b - a;
+    if (abs(span) <= 1e-6f)
+    {
+        return (x >= b) ? 1.0f : 0.0f;
+    }
+    float t = clamp((x - a) / span, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
 
@@ -577,7 +584,12 @@ float noise_value_tilted(uint s, float2 c, uint fk, uint k)
 
 float fr_smooth(float lo, float hi, float x)
 {
-    float t = clamp((x - lo) / (hi - lo), 0.0f, 1.0f);
+    float span = hi - lo;
+    if (abs(span) <= 1e-6f)
+    {
+        return (x >= hi) ? 1.0f : 0.0f;
+    }
+    float t = clamp((x - lo) / span, 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
 

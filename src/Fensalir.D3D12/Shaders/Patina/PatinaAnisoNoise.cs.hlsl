@@ -16,11 +16,12 @@ struct PatinaAnisoNoiseParams
 
 float aniso_row(uint sk, uint sp, float u0, uint j, uint fx)
 {
+    uint safeFx = max(1u, fx);
     float u = u0 + u01(hash2(sp, j, 0u));
     float iu = floor(u);
     float t = fade_quintic(u - iu);
-    uint i0 = uint(iu) % fx;
-    uint i1 = (i0 + 1u) % fx;
+    uint i0 = uint(iu) % safeFx;
+    uint i1 = (i0 + 1u) % safeFx;
     float v0 = u01(hash2(sk, i0, j));
     float v1 = u01(hash2(sk, i1, j));
     return v0 + (v1 - v0) * t;
@@ -28,13 +29,15 @@ float aniso_row(uint sk, uint sp, float u0, uint j, uint fx)
 
 float aniso_streaks_at(uint sk, float2 c, uint fx, uint fy)
 {
+    uint safeFx = max(1u, fx);
+    uint safeFy = max(1u, fy);
     uint sp = hash_seed(sk, 0xa150u);
     float iv = floor(c.y);
     float ty = fade_quintic(c.y - iv);
-    uint j0 = uint(iv) % fy;
-    uint j1 = (j0 + 1u) % fy;
-    float r0 = aniso_row(sk, sp, c.x, j0, fx);
-    float r1 = aniso_row(sk, sp, c.x, j1, fx);
+    uint j0 = uint(iv) % safeFy;
+    uint j1 = (j0 + 1u) % safeFy;
+    float r0 = aniso_row(sk, sp, c.x, j0, safeFx);
+    float r1 = aniso_row(sk, sp, c.x, j1, safeFx);
     return r0 + (r1 - r0) * ty;
 }
 
@@ -63,8 +66,8 @@ void main(uint3 gid : SV_DispatchThreadID)
     RWTexture2D<float4> outDst = ResourceDescriptorHeap[gRoot.OutputUav0];
 
     uint s = hash_seed(ctx.Seed, p.Seed);
-    uint sx = uint(p.Scale.x);
-    uint sy = uint(p.Scale.y);
+    uint sx = max(1u, uint(p.Scale.x));
+    uint sy = max(1u, uint(p.Scale.y));
     float acc = 0.0f;
     float total = 0.0f;
     float a = 1.0f;
@@ -88,5 +91,5 @@ void main(uint3 gid : SV_DispatchThreadID)
         a = a * p.Gain;
     }
 
-    outDst[int2(gid.xy)] = gray4(0.5f + acc / total);
+    outDst[int2(gid.xy)] = gray4(0.5f + acc / max(total, 1e-6f));
 }

@@ -58,7 +58,7 @@ LayoutHit ly_segments(StructuredBuffer<float4> table, uint a, uint n, float2 P)
         float u = dot(q, t);
         float v = -q.x * t.y + q.y * t.x;
         float f = clamp(u / ln, 0.0f, 1.0f);
-        float halfW = r.x + (r.y - r.x) * f;
+        float halfW = max(r.x + (r.y - r.x) * f, 1e-6f);
         float d = abs(v) - halfW;
         if (e.z > 0.5f)
         {
@@ -124,10 +124,11 @@ LayoutHit ly_dots(StructuredBuffer<float4> table, uint a, float2 P)
     float k = floor(clamp(dot(P - g.xy, e) / max(dot(e, e), 1e-9f), 0.0f, 1.0f) * (c.x - 1.0f) + 0.5f);
     float2 q = P - (g.xy + e * (k / max(c.x - 1.0f, 1.0f)));
     float r = length(q);
+    float dotR = max(c.y, 1e-6f);
     LayoutHit hit;
     hit.d = r - c.y;
-    hit.across = r / c.y;
-    hit.uv = 0.5f + 0.5f * q / c.y;
+    hit.across = r / dotR;
+    hit.uv = 0.5f + 0.5f * q / dotR;
     hit.piece = k;
     return hit;
 }

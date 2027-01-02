@@ -17,6 +17,76 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
 {
     private const int DefaultUploadRingBytes = 4 * 1024 * 1024;
 
+    private static readonly HashSet<string> SupportedNodeKinds = new(StringComparer.Ordinal)
+    {
+        // Math / core
+        "const_gray", "const_color", "add", "sub", "mul", "div", "neg", "min", "max", "abs", "clamp",
+        "split_vec2", "smoothstep", "levels", "mix", "ramp", "tile_random", "fbm", "value_noise", "worley", "fine_detail",
+        "stack_height", "stack_mix", "stack_occlude", "stack_hnorm", "stack_decode_normal",
+        "blur", "warp", "normal_from_height", "ao", "weather",
+        // Filters
+        "aniso_noise", "palette", "curvature", "cavity", "water_stains", "crack_open", "layout", "planks", "broken_plates", "cast_concrete",
+        // Masonry
+        "masonry", "stone_faces", "fill_joints", "bricks", "aggregate",
+        // Organic & allowlisted pre-ported pixel nodes
+        "rocks", "colonies", "plants", OwnClayTilesType, OwnSlateLauzesType,
+    };
+
+    public static bool IsSupportedNodeKind(string kind) =>
+        !string.IsNullOrEmpty(kind) && SupportedNodeKinds.Contains(kind);
+
+    public static bool IsSupportedOwnNodeKind(string kind) =>
+        kind is OwnClayTilesType or OwnSlateLauzesType;
+
+    internal static void ValidateGraphSupported(
+        PatinaGraph graph,
+        IReadOnlyList<PatinaIrNode>? effectiveNodes = null,
+        bool checkOwnWgslHash = true)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        var nodes = effectiveNodes ?? graph.Nodes;
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            ValidateNodeSupported(graph, nodes[i], checkOwnWgslHash);
+        }
+    }
+
+    internal static void ValidateNodeSupported(PatinaGraph graph, PatinaIrNode node, bool checkOwnWgslHash = true)
+    {
+        if (!IsSupportedNodeKind(node.Type))
+        {
+            if (node.Type.StartsWith("own_", StringComparison.Ordinal))
+            {
+                throw new NotSupportedException(
+                    $"PatinaMaterialEvaluator does not support custom 'own_*' node '{node.Type}' (node '{node.Id}'); only allowlisted pre-ported own nodes [{OwnClayTilesType}, {OwnSlateLauzesType}] are supported.");
+            }
+
+            throw new NotSupportedException(
+                $"PatinaMaterialEvaluator does not yet implement node type '{node.Type}' (node '{node.Id}').");
+        }
+
+        if (node.Type == "colonies")
+        {
+            ValidateColoniesSupported(node);
+        }
+        else if (checkOwnWgslHash && node.Type == OwnClayTilesType)
+        {
+            ValidateOwnWgslHash(graph, node, OwnClayTilesSha256);
+        }
+        else if (checkOwnWgslHash && node.Type == OwnSlateLauzesType)
+        {
+            ValidateOwnWgslHash(graph, node, OwnSlateLauzesSha256);
+        }
+    }
+
+    private void ReleaseIfNonNull(PooledTex? tex)
+    {
+        if (tex is not null)
+        {
+            texturePool.Release(tex);
+        }
+    }
+
     private delegate void PatinaStepHandler(
         ID3D12GraphicsCommandList cmd,
         FrameSlice slice,
@@ -217,11 +287,13 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(instance);
+        ObjectDisposedException.ThrowIf(instance.IsDisposed, instance);
+        ObjectDisposedException.ThrowIf(instance.Outputs.IsDisposed, instance.Outputs);
         ValidateFrameSlot(frameSlotIndex);
 
         var slice = frameSlices[frameSlotIndex];
         var effectiveGraph = PrepareEffectiveGraph(instance.Graph, instance.NormalConvention, overrides?.Seed);
-        var plan = PatinaGraphPlanner.BuildPlan(
+        var plan = PatinaGraphPlanner.Plan(
             effectiveGraph,
             instance.Resolution,
             overrides?.ScalarOverrides,
@@ -248,8 +320,18 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(instance);
+        ObjectDisposedException.ThrowIf(instance.IsDisposed, instance);
+        ObjectDisposedException.ThrowIf(instance.Outputs.IsDisposed, instance.Outputs);
         ArgumentNullException.ThrowIfNull(plan);
         ValidateFrameSlot(frameSlotIndex);
+
+        ValidateGraphSupported(instance.Graph, checkOwnWgslHash: true);
+        for (var i = 0; i < plan.Steps.Count; i++)
+        {
+            ValidateNodeSupported(instance.Graph, plan.Steps[i].Node, checkOwnWgslHash: true);
+        }
+
+        var weathering = weatheringParams.Validated();
 
         var slice = frameSlices[frameSlotIndex];
         var effectiveSeed = plan.Seed;
@@ -267,19 +349,20 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         var transientSlots = instance.EnableDirtySubgraphCache
             ? null
             : new PooledTex[plan.Slots.Count];
-        if (transientSlots is not null)
-        {
-            for (var i = 0; i < plan.Slots.Count; i++)
-            {
-                transientSlots[i] = texturePool.Acquire(plan.Slots[i].DxgiFormat, plan.Resolution, plan.Resolution);
-            }
-        }
 
         var executedSteps = 0;
         var skippedCachedSteps = 0;
 
         try
         {
+            if (transientSlots is not null)
+            {
+                for (var i = 0; i < plan.Slots.Count; i++)
+                {
+                    transientSlots[i] = texturePool.Acquire(plan.Slots[i].DxgiFormat, plan.Resolution, plan.Resolution);
+                }
+            }
+
             foreach (var step in plan.Steps)
             {
                 if (instance.EnableDirtySubgraphCache &&
@@ -305,7 +388,6 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
 
             // Pack canonical material channels + optional live mesh-map weathering into mip 0 of all 5 outputs.
             var meshMaps = meshMapsOverride ?? instance.DefaultMeshMaps;
-            var weathering = weatheringParams.Validated();
             ExecutePackAndWeather(cmd, slice, instance, plan, transientSlots, meshMaps, weathering);
         }
         finally
@@ -314,7 +396,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
             {
                 for (var i = 0; i < transientSlots.Length; i++)
                 {
-                    texturePool.Release(transientSlots[i]);
+                    ReleaseIfNonNull(transientSlots[i]);
                 }
             }
         }
@@ -1407,11 +1489,13 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         if (factor > 1)
         {
             var low = resolution / factor;
-            var a = texturePool.Acquire(fmt, low, low);
-            var b = texturePool.Acquire(fmt, low, low);
+            PooledTex? a = null;
+            PooledTex? b = null;
 
             try
             {
+                a = texturePool.Acquire(fmt, low, low);
+                b = texturePool.Acquire(fmt, low, low);
                 TransitionForWrite(cmd, a.Resource);
                 var downP = new PatinaBlurParamsGpu
                 {
@@ -1467,15 +1551,16 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
             }
             finally
             {
-                texturePool.Release(a);
-                texturePool.Release(b);
+                ReleaseIfNonNull(b);
+                ReleaseIfNonNull(a);
             }
         }
         else
         {
-            var tmp = texturePool.Acquire(fmt, resolution, resolution);
+            PooledTex? tmp = null;
             try
             {
+                tmp = texturePool.Acquire(fmt, resolution, resolution);
                 TransitionForWrite(cmd, tmp.Resource);
                 var xP = new PatinaBlurParamsGpu
                 {
@@ -1507,7 +1592,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
             }
             finally
             {
-                texturePool.Release(tmp);
+                ReleaseIfNonNull(tmp);
             }
         }
     }
@@ -1632,40 +1717,12 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         var hasId = inputs.TryGetValue("id", out var inId) && !inId.IsConst;
 
         PooledTex? constHTex = null;
-        if (inH.IsConst)
-        {
-            constHTex = texturePool.Acquire(Format.R32_Float, res, res);
-            TransitionForWrite(cmd, constHTex.Resource);
-            var fillP = new PatinaMathParamsGpu
-            {
-                Op = 0u,
-                OutChannels = 1u,
-                ConstA = new Vector4(inH.ConstValue.Scalar, 0.0f, 0.0f, 1.0f),
-            };
-            DispatchCompute(
-                cmd, slice, mathPso, res, res, plan.Seed, plan.Wrap, fillP,
-                output0: constHTex.Uav.Index);
-            inH = new ResolvedInput(false, default, constHTex.Resource, constHTex.Srv, PatinaFieldType.Gray);
-        }
-
-        TransitionForRead(cmd, inH);
-        if (hasId) TransitionForRead(cmd, inId);
-
-        var amount = GetFloat(node, "amount", 0.35f);
-        var wear = GetFloat(node, "wear", 0.4f);
-        var settle = GetFloat(node, "settle", 1.0f);
-        var scaleTexels = GetFloat(node, "scale", 0.008f) * res;
-        var runLengthTexels = GetFloat(node, "run_length", 0.15f) * res;
-        var runWidthTexels = GetFloat(node, "run_width", 0.004f) * res;
-        var gravityDown = GetString(node, "gravity", "down") == "down";
-        var seed = GetSeed(node, "seed", 0u);
-
-        var b1 = texturePool.Acquire(Format.R32_Float, res, res);
-        var b2 = texturePool.Acquire(Format.R32_Float, res, res);
-        var geo = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var a = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var b = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
-        var f = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+        PooledTex? b1 = null;
+        PooledTex? b2 = null;
+        PooledTex? geo = null;
+        PooledTex? a = null;
+        PooledTex? b = null;
+        PooledTex? f = null;
         PooledTex? lv = null;
         PooledTex? mid = null;
         PooledTex? gl = null;
@@ -1673,6 +1730,40 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
 
         try
         {
+            if (inH.IsConst)
+            {
+                constHTex = texturePool.Acquire(Format.R32_Float, res, res);
+                TransitionForWrite(cmd, constHTex.Resource);
+                var fillP = new PatinaMathParamsGpu
+                {
+                    Op = 0u,
+                    OutChannels = 1u,
+                    ConstA = new Vector4(inH.ConstValue.Scalar, 0.0f, 0.0f, 1.0f),
+                };
+                DispatchCompute(
+                    cmd, slice, mathPso, res, res, plan.Seed, plan.Wrap, fillP,
+                    output0: constHTex.Uav.Index);
+                inH = new ResolvedInput(false, default, constHTex.Resource, constHTex.Srv, PatinaFieldType.Gray);
+            }
+
+            TransitionForRead(cmd, inH);
+            if (hasId) TransitionForRead(cmd, inId);
+
+            var amount = GetFloat(node, "amount", 0.35f);
+            var wear = GetFloat(node, "wear", 0.4f);
+            var settle = GetFloat(node, "settle", 1.0f);
+            var scaleTexels = GetFloat(node, "scale", 0.008f) * res;
+            var runLengthTexels = GetFloat(node, "run_length", 0.15f) * res;
+            var runWidthTexels = GetFloat(node, "run_width", 0.004f) * res;
+            var gravityDown = GetString(node, "gravity", "down") == "down";
+            var seed = GetSeed(node, "seed", 0u);
+
+            b1 = texturePool.Acquire(Format.R32_Float, res, res);
+            b2 = texturePool.Acquire(Format.R32_Float, res, res);
+            geo = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            a = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            b = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
+            f = texturePool.Acquire(Format.R32G32B32A32_Float, res, res);
             EmitBlur(cmd, slice, plan.Seed, plan.Wrap, res, inH, b1.Resource, b1.Uav, Format.R32_Float, 1u, 0.35f * scaleTexels);
             EmitBlur(cmd, slice, plan.Seed, plan.Wrap, res, inH, b2.Resource, b2.Uav, Format.R32_Float, 1u, 1.6f * scaleTexels);
 
@@ -1787,17 +1878,17 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         }
         finally
         {
-            if (constHTex is not null) texturePool.Release(constHTex);
-            if (wl is not null) texturePool.Release(wl);
-            if (gl is not null) texturePool.Release(gl);
-            if (mid is not null) texturePool.Release(mid);
-            if (lv is not null) texturePool.Release(lv);
-            texturePool.Release(f);
-            texturePool.Release(b);
-            texturePool.Release(a);
-            texturePool.Release(geo);
-            texturePool.Release(b2);
-            texturePool.Release(b1);
+            ReleaseIfNonNull(constHTex);
+            ReleaseIfNonNull(wl);
+            ReleaseIfNonNull(gl);
+            ReleaseIfNonNull(mid);
+            ReleaseIfNonNull(lv);
+            ReleaseIfNonNull(f);
+            ReleaseIfNonNull(b);
+            ReleaseIfNonNull(a);
+            ReleaseIfNonNull(geo);
+            ReleaseIfNonNull(b2);
+            ReleaseIfNonNull(b1);
         }
     }
 
@@ -2401,10 +2492,12 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         bool seedOff)
     {
         maskRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
-        var a = texturePool.Acquire(Format.R32G32_Float, resolution, resolution);
-        var b = texturePool.Acquire(Format.R32G32_Float, resolution, resolution);
+        PooledTex? a = null;
+        PooledTex? b = null;
         try
         {
+            a = texturePool.Acquire(Format.R32G32_Float, resolution, resolution);
+            b = texturePool.Acquire(Format.R32G32_Float, resolution, resolution);
             TransitionForWrite(cmd, a.Resource);
             var initP = new PatinaJfaParamsGpu { SeedOff = seedOff ? 1u : 0u };
             DispatchCompute(
@@ -2430,8 +2523,8 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         }
         finally
         {
-            if (a is not null) texturePool.Release(a);
-            texturePool.Release(b);
+            ReleaseIfNonNull(a);
+            ReleaseIfNonNull(b);
         }
     }
 
@@ -2468,12 +2561,15 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         bool box)
     {
         piecesRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
-        var mask = texturePool.Acquire(Format.R32_Float, resolution, resolution);
-        var a = texturePool.Acquire(Format.R32G32B32A32_Float, resolution, resolution);
-        var b = texturePool.Acquire(Format.R32G32B32A32_Float, resolution, resolution);
+        PooledTex? mask = null;
+        PooledTex? a = null;
+        PooledTex? b = null;
         PooledTex? near = null;
         try
         {
+            mask = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+            a = texturePool.Acquire(Format.R32G32B32A32_Float, resolution, resolution);
+            b = texturePool.Acquire(Format.R32G32B32A32_Float, resolution, resolution);
             TransitionForWrite(cmd, mask.Resource);
             TransitionForWrite(cmd, a.Resource);
             uint dummy = 0u;
@@ -2508,10 +2604,10 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         }
         finally
         {
-            if (near is not null) texturePool.Release(near);
-            if (a is not null) texturePool.Release(a);
-            texturePool.Release(b);
-            texturePool.Release(mask);
+            ReleaseIfNonNull(near);
+            ReleaseIfNonNull(a);
+            ReleaseIfNonNull(b);
+            ReleaseIfNonNull(mask);
         }
     }
 
@@ -2532,11 +2628,14 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
             throw new ArgumentException("EmitExposure requires at least one step.", nameof(steps));
         }
 
-        var around = texturePool.Acquire(Format.R32_Float, resolution, resolution);
-        var cur = texturePool.Acquire(Format.R32_Float, resolution, resolution);
-        var spare = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+        PooledTex? around = null;
+        PooledTex? cur = null;
+        PooledTex? spare = null;
         try
         {
+            around = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+            cur = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+            spare = texturePool.Acquire(Format.R32_Float, resolution, resolution);
             softRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
             var srcRes = inHeightRes;
             var srcSrv = inHeightSrv;
@@ -2574,9 +2673,9 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         }
         finally
         {
-            texturePool.Release(around);
-            if (cur is not null) texturePool.Release(cur);
-            texturePool.Release(spare);
+            ReleaseIfNonNull(around);
+            ReleaseIfNonNull(cur);
+            ReleaseIfNonNull(spare);
         }
     }
 
@@ -2653,8 +2752,11 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
     {
         if (instance.LargeTableCache.TryGetValue(cacheKey, out var cached))
         {
+            instance.TouchLargeTableKey(cacheKey);
             return cached.Srv;
         }
+
+        instance.EvictLargeTableOverflow(bindless);
 
         var data = buildData();
         if (data.Length == 0)
@@ -2720,6 +2822,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
                 Srv = srv,
                 ByteSize = byteSize,
             };
+            instance.TouchLargeTableKey(cacheKey);
             return srv;
         }
         catch
@@ -2741,7 +2844,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
         disposed = true;
         foreach (var pso in psos)
         {
-            pso.Dispose();
+            bindless.RetireResource(pso);
         }
         psos.Clear();
 

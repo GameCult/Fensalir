@@ -121,6 +121,27 @@ public static class PatinaGraphPlanner
         resolution <= MaxResolution &&
         (resolution & (resolution - 1)) == 0;
 
+    public static PatinaPlan Plan(
+        PatinaGraph graph,
+        int resolution,
+        IReadOnlyDictionary<string, float>? scalarOverrides = null,
+        IReadOnlyDictionary<string, Vector3>? colorOverrides = null,
+        IReadOnlyDictionary<string, uint>? seedOverrides = null)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        if (!IsValidResolution(resolution))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(resolution),
+                resolution,
+                $"Resolution must be a power of two in [{MinResolution}, {MaxResolution}].");
+        }
+
+        var effectiveNodes = ApplyOverrides(graph, scalarOverrides, colorOverrides, seedOverrides);
+        PatinaMaterialEvaluator.ValidateGraphSupported(graph, effectiveNodes, checkOwnWgslHash: true);
+        return BuildPlanFromEffectiveNodes(graph, resolution, effectiveNodes);
+    }
+
     public static PatinaPlan BuildPlan(
         PatinaGraph graph,
         int resolution,
@@ -138,6 +159,14 @@ public static class PatinaGraphPlanner
         }
 
         var effectiveNodes = ApplyOverrides(graph, scalarOverrides, colorOverrides, seedOverrides);
+        return BuildPlanFromEffectiveNodes(graph, resolution, effectiveNodes);
+    }
+
+    private static PatinaPlan BuildPlanFromEffectiveNodes(
+        PatinaGraph graph,
+        int resolution,
+        IReadOnlyList<PatinaIrNode> effectiveNodes)
+    {
         var effectiveDoc = graph.ExpandedDocument with { Nodes = effectiveNodes };
 
         // 1. Dead-node elimination: backward reachability from graph.Outputs.
@@ -473,7 +502,7 @@ public static class PatinaGraphPlanner
                     throw new ArgumentException(
                         $"Binding '{name}' targets Seed parameter '{resolved.ParamName}', which must use seedOverrides / SetSeed(paramName, uint) instead of float scalarOverrides.");
                 }
-                if (resolved.ParamType is "ColorParam" or "Vec2Param" or "Vec3Param" or "IntVec2Param" or "Enum" or "Bool")
+                if (resolved.ParamType is not ("Float" or "Length" or "Int"))
                 {
                     throw new ArgumentException(
                         $"Binding '{name}' targets parameter '{resolved.ParamName}' of type '{resolved.ParamType}', which cannot take a scalar float override.");
@@ -502,16 +531,23 @@ public static class PatinaGraphPlanner
                 object boxed;
                 if (resolved.ParamType == "Int")
                 {
-                    var rounded = (long)Math.Round(val);
-                    if ((pDecl.Min.HasValue && rounded < pDecl.Min.Value) ||
-                        (pDecl.Max.HasValue && rounded > pDecl.Max.Value))
+                    var roundedDouble = Math.Round((double)val);
+                    if ((pDecl.Min.HasValue && roundedDouble < pDecl.Min.Value) ||
+                        (pDecl.Max.HasValue && roundedDouble > pDecl.Max.Value))
                     {
                         throw new ArgumentOutOfRangeException(
                             nameof(scalarOverrides),
                             val,
-                            $"Override '{name}' = {rounded} is outside parameter '{pDecl.Name}' range [{pDecl.Min}, {pDecl.Max}].");
+                            $"Override '{name}' = {roundedDouble} is outside parameter '{pDecl.Name}' range [{pDecl.Min}, {pDecl.Max}].");
                     }
-                    boxed = rounded;
+                    if (roundedDouble < int.MinValue || roundedDouble > int.MaxValue)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(scalarOverrides),
+                            val,
+                            $"Override '{name}' = {roundedDouble} overflows 32-bit integer range.");
+                    }
+                    boxed = (long)roundedDouble;
                 }
                 else
                 {
@@ -687,7 +723,7 @@ public static class PatinaGraphPlanner
 
         if (node.Type == "const_gray")
         {
-            var v = (float)PatinaGraph.AsFiniteDouble(
+            var v = PatinaGraph.AsFiniteFloat(
                 node.Params.GetValueOrDefault("value", 0.0d),
                 node.Id,
                 node.Type,
@@ -699,9 +735,9 @@ public static class PatinaGraphPlanner
         if (node.Type == "const_color")
         {
             var arr = (IReadOnlyList<object?>)node.Params["value"]!;
-            var r = (float)PatinaGraph.AsFiniteDouble(arr[0], node.Id, node.Type, "value[0]");
-            var g = (float)PatinaGraph.AsFiniteDouble(arr[1], node.Id, node.Type, "value[1]");
-            var b = (float)PatinaGraph.AsFiniteDouble(arr[2], node.Id, node.Type, "value[2]");
+            var r = PatinaGraph.AsFiniteFloat(arr[0], node.Id, node.Type, "value[0]");
+            var g = PatinaGraph.AsFiniteFloat(arr[1], node.Id, node.Type, "value[1]");
+            var b = PatinaGraph.AsFiniteFloat(arr[2], node.Id, node.Type, "value[2]");
             value = PatinaConstantValue.FromColor(new Vector3(r, g, b));
             return true;
         }

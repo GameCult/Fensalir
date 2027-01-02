@@ -213,6 +213,7 @@ public sealed class PatinaMaterialOutputs : IDisposable
     public int Resolution { get; }
     public uint MipCount { get; }
     public ulong Version { get; internal set; }
+    public bool IsDisposed => disposed;
 
     internal PatinaOutputChannel AlbedoChannel => albedo;
     internal PatinaOutputChannel NormalChannel => normal;
@@ -350,9 +351,13 @@ internal sealed class PatinaOutputChannel
 
 public sealed class PatinaMaterialInstance : IDisposable
 {
+    internal const int MaxLargeTableCacheEntries = 64;
+
     private readonly BindlessHeap bindless;
     internal readonly Dictionary<PatinaNodeRef, CachedSlot> CachedOutputs = new();
     internal readonly Dictionary<string, CachedLargeTable> LargeTableCache = new(StringComparer.Ordinal);
+    internal readonly LinkedList<string> LargeTableCacheLru = new();
+    internal readonly Dictionary<string, LinkedListNode<string>> LargeTableCacheNodes = new(StringComparer.Ordinal);
     private bool disposed;
 
     internal sealed class CachedSlot
@@ -395,9 +400,41 @@ public sealed class PatinaMaterialInstance : IDisposable
     public PatinaMeshMapInputs DefaultMeshMaps { get; }
     public bool EnableDirtySubgraphCache { get; }
     public PatinaMaterialOutputs Outputs { get; }
+    public bool IsDisposed => disposed;
 
     internal PatinaPlan? LastPlan { get; set; }
     internal uint? LastEffectiveSeed { get; set; }
+
+    internal void TouchLargeTableKey(string key)
+    {
+        if (LargeTableCacheNodes.TryGetValue(key, out var node))
+        {
+            if (node != LargeTableCacheLru.Last)
+            {
+                LargeTableCacheLru.Remove(node);
+                LargeTableCacheLru.AddLast(node);
+            }
+            return;
+        }
+
+        var added = LargeTableCacheLru.AddLast(key);
+        LargeTableCacheNodes[key] = added;
+    }
+
+    internal void EvictLargeTableOverflow(BindlessHeap heap)
+    {
+        while (LargeTableCache.Count >= MaxLargeTableCacheEntries && LargeTableCacheLru.First is { } oldest)
+        {
+            var oldKey = oldest.Value;
+            LargeTableCacheLru.RemoveFirst();
+            LargeTableCacheNodes.Remove(oldKey);
+            if (LargeTableCache.Remove(oldKey, out var evicted))
+            {
+                heap.Retire(evicted.Srv);
+                heap.RetireResource(evicted.Resource);
+            }
+        }
+    }
 
     public void InvalidateCache()
     {
@@ -430,6 +467,8 @@ public sealed class PatinaMaterialInstance : IDisposable
             bindless.RetireResource(table.Resource);
         }
         LargeTableCache.Clear();
+        LargeTableCacheLru.Clear();
+        LargeTableCacheNodes.Clear();
         Outputs.Dispose();
     }
 }

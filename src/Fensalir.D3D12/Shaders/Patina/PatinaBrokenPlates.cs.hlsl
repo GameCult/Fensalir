@@ -223,16 +223,24 @@ void Size(uint3 gid : SV_DispatchThreadID)
 
     float4 resOut = float4(was.xy, room, was.w);
     down = min(down, 0.9f * stock);
-    slit = slit * (1.0f - fr_smooth(0.0f, 0.08f * p.Thick, up));
+    float safeThick = max(p.Thick, 1e-6f);
+    if (p.Thick > 1e-6f)
+    {
+        slit = slit * (1.0f - fr_smooth(0.0f, 0.08f * p.Thick, up));
+    }
+    else if (up > 0.0f)
+    {
+        slit = 0.0f;
+    }
     uint id = under;
     float rest = stock;
     if (up > 0.0f)
     {
-        float open = 1.0f - fr_smooth(0.0f, 0.3f * p.Thick, up);
+        float open = (p.Thick > 1e-6f) ? (1.0f - fr_smooth(0.0f, 0.3f * p.Thick, up)) : 0.0f;
         resOut = float4(
             was.x + up - open * (down + 0.35f * slit),
             upLip,
-            min(was.z, min(upRoom, (up - upNext) / p.Thick * r)),
+            min(was.z, min(upRoom, (up - upNext) / safeThick * r)),
             0.0f);
         id = upId;
         rest = up;
@@ -245,7 +253,7 @@ void Size(uint3 gid : SV_DispatchThreadID)
             resOut = float4(
                 was.x - down,
                 2.0f + downLip,
-                min(room, min(downRoom, (down - downNext) / p.Thick * r)),
+                min(room, min(downRoom, (down - downNext) / safeThick * r)),
                 was.w);
             id = downId;
             rest = stock - down;

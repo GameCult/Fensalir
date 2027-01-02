@@ -184,7 +184,7 @@ public sealed class CutP1bPatinaGpuTests
         var json = GetBuilding00CrepisPlasterIrJson();
         var graph = PatinaGraph.LoadIrJson(
             json,
-            [new PatinaParamBinding("wear", "w.wear", 0.0f, 1.0f)]);
+            [new PatinaParamBinding("amount", "w.amount", 0.0f, 1.0f)]);
 
         using var device = FensalirDevice.CreateHeadless((uint)res, (uint)res, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
@@ -267,8 +267,8 @@ public sealed class CutP1bPatinaGpuTests
             Assert.InRange(MathF.Abs(evalLum - refLum), 0.0f, 0.06f);
         }
 
-        // 2. Dynamic parameter override ('wear' = 0.55f) -> dirty-subgraph cache skips clean upstream nodes!
-        var overridesWorn = new PatinaOverrides().Set("wear", 0.55f);
+        // 2. Dynamic parameter override ('amount' = 0.85f) -> dirty-subgraph cache skips clean upstream nodes!
+        var overridesWorn = new PatinaOverrides().Set("amount", 0.85f);
         var slot1 = frameRing.BeginFrame();
         evaluator.BeginFrame(slot1.Index);
         PatinaEvalStats statsWorn;
@@ -287,7 +287,7 @@ public sealed class CutP1bPatinaGpuTests
 
         var albedoWorn = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
         var wornDelta = ComputeMeanAbsDiffRgba(albedo0, albedoWorn);
-        Assert.True(wornDelta > 0.01f, $"Expected wear override to change output pixels, delta={wornDelta:F5}");
+        Assert.True(wornDelta > 0.01f, $"Expected amount override to change output pixels, delta={wornDelta:F5}");
 
         // 3. Live weathering with patterned mesh maps (top half high curvature + upward normal; bottom half zero curvature + downward normal).
         var curvBytes = new byte[res * res * 4];
@@ -327,7 +327,7 @@ public sealed class CutP1bPatinaGpuTests
         {
             var meshMaps = new PatinaMeshMapInputs(AoSrv: aoSrv, CurvatureSrv: curvSrv, ObjectNormalSrv: objNSrv);
             var weatheredOverrides = new PatinaOverrides()
-                .Set("wear", 0.55f)
+                .Set("amount", 0.85f)
                 .SetWeathering(new PatinaWeatheringParams(Scorch: 0.7f, Wetness: 0.8f, Seed: 13u));
 
             var slot2 = frameRing.BeginFrame();

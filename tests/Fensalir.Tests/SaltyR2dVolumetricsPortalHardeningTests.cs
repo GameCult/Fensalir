@@ -574,9 +574,9 @@ public sealed class SaltyR2dVolumetricsPortalHardeningTests
             Assert.True(float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) && float.IsFinite(v.W));
             // FluidExportFlowCache writes ambient wind + gentle gust (up to ~0.35 m/s) and shockP == 0
             // when indirTex is cleared; verify the pre-reset high-velocity jet is gone and shockP is 0.
-            Assert.InRange(v.X - pausedParams.AmbientWindX, -0.5f, 0.5f);
-            Assert.InRange(v.Y - pausedParams.AmbientWindY, -0.5f, 0.5f);
-            Assert.InRange(v.Z - pausedParams.AmbientWindZ, -0.5f, 0.5f);
+            Assert.InRange(v.X - pausedParams.WindX, -0.5f, 0.5f);
+            Assert.InRange(v.Y - pausedParams.WindY, -0.5f, 0.5f);
+            Assert.InRange(v.Z - pausedParams.WindZ, -0.5f, 0.5f);
             Assert.Equal(0f, v.W, 3);
         }
     }

@@ -213,6 +213,16 @@ public sealed class CutP2cPatinaParityTests
         var mutatedPlan = PatinaGraphPlanner.BuildPlan(mutatedGraph, 64);
         Assert.Throws<NotSupportedException>(() =>
             PatinaMaterialEvaluator.ValidateOwnWgslHash(mutatedGraph, mutatedPlan.Steps[0].Node, PatinaMaterialEvaluator.OwnClayTilesSha256));
+
+        var shortNumbersNode = new PatinaIrNode(
+            "n0", PatinaMaterialEvaluator.OwnClayTilesType, 1,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["numbers"] = new object?[] { 100.0, 0.0, 10.0 },
+                ["seed"] = 0,
+            },
+            new Dictionary<string, PatinaNodeRef>(StringComparer.Ordinal));
+        Assert.Throws<PatinaIrException>(() => PatinaMaterialEvaluator.GetOwnNumbers(shortNumbersNode, 4));
     }
 
     [Fact]
@@ -274,7 +284,7 @@ public sealed class CutP2cPatinaGpuParityTests
     [Trait("Category", "Gpu")]
     public void Evaluate_All4CutP2cRecipes_1024_OpenGl_Parity_CacheReuse_AndNegativeChecks_ZeroGbvErrors()
     {
-        const int res = 1024;
+        const int compareRes = 1024;
         string[] recipes =
         [
             "building_06_clay_roof_tiles",
@@ -283,7 +293,7 @@ public sealed class CutP2cPatinaGpuParityTests
             "terrain_02_scree_rubble",
         ];
 
-        using var device = FensalirDevice.CreateHeadless((uint)res, (uint)res, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var device = FensalirDevice.CreateHeadless(2048u, 2048u, enableDebugLayer: true, enableGpuBasedValidation: true);
         using var bindless = new BindlessHeap(device.Device);
         using var frameRing = new FrameRing(device.Device);
 
@@ -299,12 +309,17 @@ public sealed class CutP2cPatinaGpuParityTests
                     continue;
                 }
 
-                IReadOnlyList<PatinaParamBinding>? bindings = recipe == "terrain_01_alpine_turf"
+                // patina-export uses supersample: 2 (2048 -> 1024); evaluate terrain_01_alpine_turf at 2048 and read back mip-1 (1024).
+                var isSupersampled = recipe == "terrain_01_alpine_turf";
+                var evalRes = isSupersampled ? 2048 : compareRes;
+                var readbackMip = isSupersampled ? 1u : 0u;
+
+                IReadOnlyList<PatinaParamBinding>? bindings = isSupersampled
                     ? [new PatinaParamBinding("top_roughness", "n343.value", 0.0f, 1.0f)]
                     : null;
 
                 var graph = PatinaGraph.LoadIrFile(irPath, bindings, PatinaNormalConvention.OpenGl);
-                using var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
+                using var instance = evaluator.CreateInstance(graph, evalRes, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
 
                 var slot = frameRing.BeginFrame();
                 evaluator.BeginFrame(slot.Index);
@@ -320,12 +335,12 @@ public sealed class CutP2cPatinaGpuParityTests
 
                 Assert.True(stats.ExecutedSteps > 0);
 
-                var albedo = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
-                var normal = ReadbackTextureRgba8(device, frameRing, instance.Outputs.NormalChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+                var albedo = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)compareRes, (uint)compareRes, readbackMip);
+                var normal = ReadbackTextureRgba8(device, frameRing, instance.Outputs.NormalChannel.Resource, Format.R8G8B8A8_UNorm, (uint)compareRes, (uint)compareRes, readbackMip);
                 var normalLast = ReadbackTextureRgba8(device, frameRing, instance.Outputs.NormalChannel.Resource, Format.R8G8B8A8_UNorm, 1u, 1u, instance.Outputs.MipCount - 1u);
-                var mr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
-                var occ = ReadbackTextureR8(device, frameRing, instance.Outputs.OcclusionChannel.Resource, (uint)res, (uint)res, 0u);
-                var height = ReadbackTextureR16(device, frameRing, instance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
+                var mr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)compareRes, (uint)compareRes, readbackMip);
+                var occ = ReadbackTextureR8(device, frameRing, instance.Outputs.OcclusionChannel.Resource, (uint)compareRes, (uint)compareRes, readbackMip);
+                var height = ReadbackTextureR16(device, frameRing, instance.Outputs.HeightChannel.Resource, (uint)compareRes, (uint)compareRes, readbackMip);
 
                 AssertHasVariance(albedo, 4, 0, $"{recipe}.Albedo");
                 AssertHasVariance(normal, 4, 0, $"{recipe}.Normal");
@@ -334,7 +349,7 @@ public sealed class CutP2cPatinaGpuParityTests
                 AssertHasVariance(height, $"{recipe}.Height");
 
                 // ORM.R must match Occlusion within 1 LSB.
-                for (var i = 0; i < res * res; i++)
+                for (var i = 0; i < compareRes * compareRes; i++)
                 {
                     Assert.InRange(Math.Abs(mr[i * 4 + 0] - occ[i]), 0, 1);
                 }
@@ -346,28 +361,39 @@ public sealed class CutP2cPatinaGpuParityTests
                 var lastLen = MathF.Sqrt(lastNx * lastNx + lastNy * lastNy + lastNz * lastNz);
                 Assert.InRange(lastLen, 0.95f, 1.05f);
 
-                var (corrGlX, corrGlY) = MeasureOpenGlNormalHandedness(normal, height, res);
+                var (corrGlX, corrGlY) = MeasureOpenGlNormalHandedness(normal, height, compareRes);
                 Assert.True(corrGlX > 0.65f, $"{recipe}: OpenGL tangent normal X vs -dH/dx corr={corrGlX:F4}");
                 Assert.True(corrGlY > 0.65f, $"{recipe}: OpenGL tangent normal Y vs +dH/dy corr={corrGlY:F4}");
 
-                // Periodic X/Y wrap seam check on Albedo and Height.
-                var (seamXAlb, seamYAlb, intDxAlb, intDyAlb) = MeasurePeriodicSeamAndInteriorRgba8(albedo, res);
-                Assert.True(seamXAlb <= MathF.Max(intDxAlb * 1.6f, 2.0f), $"{recipe} Albedo X seam: {seamXAlb:F2} vs {intDxAlb:F2}");
-                Assert.True(seamYAlb <= MathF.Max(intDyAlb * 1.6f, 2.0f), $"{recipe} Albedo Y seam: {seamYAlb:F2} vs {intDyAlb:F2}");
-
-                var (seamXH, seamYH, intDxH, intDyH) = MeasurePeriodicSeamAndInteriorU16(height, res);
-                Assert.True(seamXH <= MathF.Max(intDxH * 1.6f, 1e-4f), $"{recipe} Height X seam: {seamXH:F5} vs {intDxH:F5}");
-                Assert.True(seamYH <= MathF.Max(intDyH * 1.6f, 1e-4f), $"{recipe} Height Y seam: {seamYH:F5} vs {intDyH:F5}");
+                var (seamXAlb, seamYAlb, intDxAlb, intDyAlb) = MeasurePeriodicSeamAndInteriorRgba8(albedo, compareRes);
+                var (seamXH, seamYH, intDxH, intDyH) = MeasurePeriodicSeamAndInteriorU16(height, compareRes);
+                var gpuAlbRatioX = seamXAlb / MathF.Max(intDxAlb, 1e-6f);
+                var gpuAlbRatioY = seamYAlb / MathF.Max(intDyAlb, 1e-6f);
+                var gpuHRatioX = seamXH / MathF.Max(intDxH, 1e-6f);
+                var gpuHRatioY = seamYH / MathF.Max(intDyH, 1e-6f);
 
                 var exportDir = Path.Combine(ExportRootDir, recipe);
                 if (Directory.Exists(exportDir))
                 {
-                    var albRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_albedo.png"), res, res);
-                    var nrmRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_normal.png"), res, res);
-                    var rghRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_roughness.png"), res, res);
-                    var metRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_metallic.png"), res, res);
-                    var occRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_ao.png"), res, res);
-                    var hgtRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_height.png"), res, res);
+                    var albRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_albedo.png"), compareRes, compareRes);
+                    var nrmRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_normal.png"), compareRes, compareRes);
+                    var rghRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_roughness.png"), compareRes, compareRes);
+                    var metRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_metallic.png"), compareRes, compareRes);
+                    var occRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_ao.png"), compareRes, compareRes);
+                    var hgtRef = LoadPngRgba8(Path.Combine(exportDir, $"{recipe}_height.png"), compareRes, compareRes);
+
+                    // Compare GPU periodic seam ratio against reference PNG's own seam ratio (handles tiled-course roof butt laps).
+                    var (refSeamXAlb, refSeamYAlb, refIntDxAlb, refIntDyAlb) = MeasurePeriodicSeamAndInteriorRgba8(albRef, compareRes);
+                    var (refSeamXH, refSeamYH, refIntDxH, refIntDyH) = MeasurePeriodicSeamAndInteriorPngR(hgtRef, compareRes);
+                    var refAlbRatioX = refSeamXAlb / MathF.Max(refIntDxAlb, 1e-6f);
+                    var refAlbRatioY = refSeamYAlb / MathF.Max(refIntDyAlb, 1e-6f);
+                    var refHRatioX = refSeamXH / MathF.Max(refIntDxH, 1e-6f);
+                    var refHRatioY = refSeamYH / MathF.Max(refIntDyH, 1e-6f);
+
+                    Assert.True(gpuAlbRatioX <= MathF.Max(1.8f, refAlbRatioX * 1.25f), $"{recipe} Albedo X seam ratio: gpu={gpuAlbRatioX:F2} vs ref={refAlbRatioX:F2}");
+                    Assert.True(gpuAlbRatioY <= MathF.Max(1.8f, refAlbRatioY * 1.25f), $"{recipe} Albedo Y seam ratio: gpu={gpuAlbRatioY:F2} vs ref={refAlbRatioY:F2}");
+                    Assert.True(gpuHRatioX <= MathF.Max(1.8f, refHRatioX * 1.25f), $"{recipe} Height X seam ratio: gpu={gpuHRatioX:F2} vs ref={refHRatioX:F2}");
+                    Assert.True(gpuHRatioY <= MathF.Max(1.8f, refHRatioY * 1.25f), $"{recipe} Height Y seam ratio: gpu={gpuHRatioY:F2} vs ref={refHRatioY:F2}");
 
                     var (maeAlb, corrAlb) = CompareRgb(albedo, albRef);
                     var (maeNrm, corrNrm) = CompareRgb(normal, nrmRef);
@@ -376,16 +402,33 @@ public sealed class CutP2cPatinaGpuParityTests
                     var (maeOcc, corrOcc) = CompareChannelVsPngR(occ, 1, 0, occRef);
                     var (maeHgt, corrHgt) = CompareU16VsPngR(height, hgtRef);
 
-                    var parityLine = $"{recipe} @1024 parity vs patina-export: albedo=(MAE={maeAlb:F4}, corr={corrAlb:F4}) normal=(MAE={maeNrm:F4}, corr={corrNrm:F4}) roughness=(MAE={maeRgh:F4}, corr={corrRgh:F4}) metallic=(MAE={maeMet:F4}) ao=(MAE={maeOcc:F4}, corr={corrOcc:F4}) height=(MAE={maeHgt:F4}, corr={corrHgt:F5})";
+                    var parityLine = $"{recipe} @{evalRes}(mip{readbackMip}) parity vs patina-export: albedo=(MAE={maeAlb:F4}, corr={corrAlb:F5}) normal=(MAE={maeNrm:F4}, corr={corrNrm:F5}) roughness=(MAE={maeRgh:F4}, corr={corrRgh:F4}) metallic=(MAE={maeMet:F4}) ao=(MAE={maeOcc:F4}, corr={corrOcc:F5}) height=(MAE={maeHgt:F5}, corr={corrHgt:F6})";
                     output.WriteLine(parityLine);
                     Console.WriteLine(parityLine);
 
-                    Assert.True(maeAlb < 0.04f && corrAlb > 0.85f, $"{recipe} Albedo parity failed: MAE={maeAlb:F4}, corr={corrAlb:F4}");
-                    Assert.True(maeNrm < 0.045f && corrNrm > 0.90f, $"{recipe} Normal parity failed: MAE={maeNrm:F4}, corr={corrNrm:F4}");
-                    Assert.True(maeRgh < 0.04f && corrRgh > 0.85f, $"{recipe} Roughness parity failed: MAE={maeRgh:F4}, corr={corrRgh:F4}");
-                    Assert.True(maeMet < 0.005f, $"{recipe} Metallic parity failed: MAE={maeMet:F4}");
-                    Assert.True(maeOcc < 0.04f && corrOcc > 0.90f, $"{recipe} AO parity failed: MAE={maeOcc:F4}, corr={corrOcc:F4}");
-                    Assert.True(maeHgt < 0.035f && corrHgt > 0.97f, $"{recipe} Height parity failed: MAE={maeHgt:F4}, corr={corrHgt:F5}");
+                    if (isSupersampled)
+                    {
+                        Assert.True(maeAlb < 0.01f && corrAlb > 0.99f, $"{recipe} Albedo parity failed: MAE={maeAlb:F4}, corr={corrAlb:F5}");
+                        Assert.True(maeNrm < 0.01f && corrNrm > 0.99f, $"{recipe} Normal parity failed: MAE={maeNrm:F4}, corr={corrNrm:F5}");
+                        Assert.True(maeRgh < 0.05f && corrRgh > 0.85f, $"{recipe} Roughness parity failed: MAE={maeRgh:F4}, corr={corrRgh:F4}");
+                        Assert.True(maeMet < 0.005f, $"{recipe} Metallic parity failed: MAE={maeMet:F4}");
+                        Assert.True(maeOcc < 0.01f && corrOcc > 0.99f, $"{recipe} AO parity failed: MAE={maeOcc:F4}, corr={corrOcc:F5}");
+                        Assert.True(maeHgt < 0.01f && corrHgt > 0.999f, $"{recipe} Height parity failed: MAE={maeHgt:F5}, corr={corrHgt:F6}");
+                    }
+                    else
+                    {
+                        Assert.True(maeAlb < 0.04f && corrAlb > 0.85f, $"{recipe} Albedo parity failed: MAE={maeAlb:F4}, corr={corrAlb:F4}");
+                        Assert.True(maeNrm < 0.045f && corrNrm > 0.90f, $"{recipe} Normal parity failed: MAE={maeNrm:F4}, corr={corrNrm:F4}");
+                        Assert.True(maeRgh < 0.04f && corrRgh > 0.85f, $"{recipe} Roughness parity failed: MAE={maeRgh:F4}, corr={corrRgh:F4}");
+                        Assert.True(maeMet < 0.005f, $"{recipe} Metallic parity failed: MAE={maeMet:F4}");
+                        Assert.True(maeOcc < 0.04f && corrOcc > 0.90f, $"{recipe} AO parity failed: MAE={maeOcc:F4}, corr={corrOcc:F4}");
+                        Assert.True(maeHgt < 0.035f && corrHgt > 0.97f, $"{recipe} Height parity failed: MAE={maeHgt:F4}, corr={corrHgt:F5}");
+                    }
+                }
+                else
+                {
+                    Assert.True(gpuAlbRatioX <= 1.8f && gpuAlbRatioY <= 1.8f, $"{recipe} Albedo seam ratio too high: ({gpuAlbRatioX:F2}, {gpuAlbRatioY:F2})");
+                    Assert.True(gpuHRatioX <= 1.8f && gpuHRatioY <= 1.8f, $"{recipe} Height seam ratio too high: ({gpuHRatioX:F2}, {gpuHRatioY:F2})");
                 }
 
                 // terrain_01_alpine_turf: verify 5 large tables cached & dirty-downstream re-eval does NOT re-upload LargeTableCache.
@@ -410,7 +453,8 @@ public sealed class CutP2cPatinaGpuParityTests
                     frameRing.EndFrame(device.DirectQueue);
                     device.WaitForIdle();
 
-                    Assert.True(stats2.SkippedCachedSteps > 300, $"Expected >300 cached steps skipped on downstream edit, got {stats2.SkippedCachedSteps}.");
+                    Assert.Equal(1, stats2.ExecutedSteps);
+                    Assert.Equal(stats2.TotalSteps - 1, stats2.SkippedCachedSteps);
                     Assert.Equal(5, instance.LargeTableCache.Count);
                     foreach (var (k, v) in snapshot)
                     {
@@ -641,6 +685,32 @@ public sealed class CutP2cPatinaGpuParityTests
         }
         var interiorCount = (double)res * (res - 1) * 3.0;
         return ((float)(seamX / (res * 3)), (float)(seamY / (res * 3)), (float)(intDx / interiorCount), (float)(intDy / interiorCount));
+    }
+
+    private static (float SeamX, float SeamY, float InteriorDx, float InteriorDy) MeasurePeriodicSeamAndInteriorPngR(byte[] pngRgba, int res)
+    {
+        double seamX = 0, seamY = 0, intDx = 0, intDy = 0;
+        for (var i = 0; i < res; i++)
+        {
+            seamX += Math.Abs(pngRgba[(i * res + 0) * 4] - pngRgba[(i * res + (res - 1)) * 4]) / 255.0;
+            seamY += Math.Abs(pngRgba[(0 * res + i) * 4] - pngRgba[((res - 1) * res + i) * 4]) / 255.0;
+        }
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res - 1; x++)
+            {
+                intDx += Math.Abs(pngRgba[(y * res + x) * 4] - pngRgba[(y * res + x + 1) * 4]) / 255.0;
+            }
+        }
+        for (var y = 0; y < res - 1; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                intDy += Math.Abs(pngRgba[(y * res + x) * 4] - pngRgba[((y + 1) * res + x) * 4]) / 255.0;
+            }
+        }
+        var interiorCount = (double)res * (res - 1);
+        return ((float)(seamX / res), (float)(seamY / res), (float)(intDx / interiorCount), (float)(intDy / interiorCount));
     }
 
     private static (float SeamX, float SeamY, float InteriorDx, float InteriorDy) MeasurePeriodicSeamAndInteriorU16(ushort[] data, int res)

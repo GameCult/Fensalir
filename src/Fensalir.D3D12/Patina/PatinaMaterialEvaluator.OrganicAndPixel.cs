@@ -400,7 +400,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         Dictionary<string, ResolvedOutput> outputs)
     {
         ValidateOwnWgslHash(instance.Graph, node, OwnClayTilesSha256);
-        var numbers = GetFloatArray(node, "numbers");
+        var numbers = GetOwnNumbers(node, 4);
         var tableSrv = slice.WriteStructuredTable<float>(numbers);
 
         var outHeight = outputs["height"];
@@ -439,7 +439,7 @@ public sealed unsafe partial class PatinaMaterialEvaluator
         Dictionary<string, ResolvedOutput> outputs)
     {
         ValidateOwnWgslHash(instance.Graph, node, OwnSlateLauzesSha256);
-        var numbers = GetFloatArray(node, "numbers");
+        var numbers = GetOwnNumbers(node, 4);
         var tableSrv = slice.WriteStructuredTable<float>(numbers);
 
         var outHeight = outputs["height"];
@@ -501,16 +501,19 @@ public sealed unsafe partial class PatinaMaterialEvaluator
             (float)PatinaGraph.AsFiniteDouble(arr[1], node.Id, node.Type, $"{name}[1]"));
     }
 
-    private static float[] GetFloatArray(PatinaIrNode node, string name)
+    internal static float[] GetOwnNumbers(PatinaIrNode node, int expectedLength = 4)
     {
-        if (!node.Params.TryGetValue(name, out var val) || val is not IReadOnlyList<object?> arr || arr.Count == 0)
+        if (!node.Params.TryGetValue("numbers", out var val) ||
+            val is not IReadOnlyList<object?> arr ||
+            arr.Count != expectedLength)
         {
-            throw new PatinaIrException($"Node '{node.Id}' (type '{node.Type}'): '{name}' must be a non-empty float array.");
+            throw new PatinaIrException(
+                $"Node '{node.Id}' (type '{node.Type}'): 'numbers' must be a float array of length {expectedLength}.");
         }
         var result = new float[arr.Count];
         for (var i = 0; i < arr.Count; i++)
         {
-            result[i] = (float)PatinaGraph.AsFiniteDouble(arr[i], node.Id, node.Type, $"{name}[{i}]");
+            result[i] = (float)PatinaGraph.AsFiniteDouble(arr[i], node.Id, node.Type, $"numbers[{i}]");
         }
         return result;
     }

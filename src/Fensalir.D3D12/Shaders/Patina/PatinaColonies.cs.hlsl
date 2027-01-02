@@ -61,12 +61,13 @@ static const float COL_GAIN = 0.7f;
 static const float COL_SQRT2 = 1.4142135f;
 static const uint COL_COARSE = 3u;
 
-float cc_dens(Texture2D<float4> densityTex, int2 g, int2 span, uint2 dims, uint hasConst, float constDens)
+float cc_dens(int2 g, int2 span, uint2 dims, uint hasConst, float constDens)
 {
     if (hasConst != 0u)
     {
         return clamp(constDens, 0.0f, 1.0f);
     }
+    Texture2D<float4> densityTex = ResourceDescriptorHeap[gRoot.InputSrv0];
     uint gx = uint(wrap_coord(g.x, span.x));
     uint gy = uint(wrap_coord(g.y, span.y));
     uint tx = (gx * dims.x) / uint(span.x);
@@ -124,11 +125,11 @@ void Centres(uint3 gid : SV_DispatchThreadID)
 
     uint cx = gid.x;
     uint cy = gid.y - y0;
-    Texture2D<float4> densityTex = ResourceDescriptorHeap[gRoot.InputSrv0];
     uint dimsX = 1u;
     uint dimsY = 1u;
     if (p.HasConstDensity == 0u)
     {
+        Texture2D<float4> densityTex = ResourceDescriptorHeap[gRoot.InputSrv0];
         densityTex.GetDimensions(dimsX, dimsY);
     }
     uint2 dims = uint2(dimsX, dimsY);
@@ -150,7 +151,7 @@ void Centres(uint3 gid : SV_DispatchThreadID)
         uint px = (j % 16u) * 16u + (hj & 15u);
         uint py = (j / 16u) * 16u + ((hj >> 4u) & 15u);
         float e = table[(hj >> 8u) & 255u];
-        float d = cc_dens(densityTex, g0 + int2(int(px), int(py)), span, dims, p.HasConstDensity, p.ConstDensity);
+        float d = cc_dens(g0 + int2(int(px), int(py)), span, dims, p.HasConstDensity, p.ConstDensity);
         tot = tot + d;
         if (d * be > bd * e)
         {
@@ -175,7 +176,7 @@ void Centres(uint3 gid : SV_DispatchThreadID)
     {
         int2 o = int2(int(table[256u + 3u * k]), int(table[257u + 3u * k]));
         int2 off = (int2(ri, ri) * (o + int2(1024, 1024))) / int2(1024, 1024) - int2(ri, ri);
-        float d = cc_dens(densityTex, gc + off, span, dims, p.HasConstDensity, p.ConstDensity);
+        float d = cc_dens(gc + off, span, dims, p.HasConstDensity, p.ConstDensity);
         if (p.Follow * (1.0f - d) < table[258u + 3u * k])
         {
             hitCount = hitCount + 1u;
@@ -369,9 +370,6 @@ void Field(uint3 gid : SV_DispatchThreadID)
     uint baseId = 0u;
     uint row0 = 0u;
 
-    Texture2D<float4> densityTex = ResourceDescriptorHeap[gRoot.InputSrv0];
-    Texture2D<float4> centresTex = ResourceDescriptorHeap[gRoot.InputSrv1];
-
     for (uint L = 0u; L < uint(p.Levels); L++)
     {
         uint nL = n0 << L;
@@ -413,6 +411,7 @@ void Field(uint3 gid : SV_DispatchThreadID)
                 bool kept;
                 if (p.HasDensity == 1u)
                 {
+                    Texture2D<float4> centresTex = ResourceDescriptorHeap[gRoot.InputSrv1];
                     float4 cent = centresTex.Load(int3(int(cx), int(row0 + cy), 0));
                     qx = uint(cent.x);
                     qy = uint(cent.y);
@@ -475,7 +474,12 @@ void Field(uint3 gid : SV_DispatchThreadID)
     float t = p.T0;
     if (p.HasDensity == 1u)
     {
-        float rawDens = (p.HasConstDensity != 0u) ? p.ConstDensity : densityTex.Load(int3(pos, 0)).r;
+        float rawDens = p.ConstDensity;
+        if (p.HasConstDensity == 0u)
+        {
+            Texture2D<float4> densityTex = ResourceDescriptorHeap[gRoot.InputSrv0];
+            rawDens = densityTex.Load(int3(pos, 0)).r;
+        }
         float dp = clamp(rawDens, 0.0f, 1.0f);
         t = p.T0 + p.Follow * (1.0f - dp) * (1.0f - p.T0);
     }

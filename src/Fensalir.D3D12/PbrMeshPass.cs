@@ -64,6 +64,17 @@ public struct FrameLightingDataGpu
 
     public FrameLightingDataGpu()
     {
+        IrradianceSrv = BindlessSrv.InvalidIndex;
+        PmremSrv = BindlessSrv.InvalidIndex;
+        BrdfLutSrv = BindlessSrv.InvalidIndex;
+        ShadowDataSrv = BindlessSrv.InvalidIndex;
+        AoSrv = BindlessSrv.InvalidIndex;
+        ContactShadowSrv = BindlessSrv.InvalidIndex;
+        LightBufferSrv = BindlessSrv.InvalidIndex;
+        TileLightHeaderSrv = BindlessSrv.InvalidIndex;
+        TileLightIndicesSrv = BindlessSrv.InvalidIndex;
+        SkyVisSrv = BindlessSrv.InvalidIndex;
+        HeightOccSrv = BindlessSrv.InvalidIndex;
         ZoneTintSrv = BindlessSrv.InvalidIndex;
         ZoneSkyBoost = 1.0f;
     }

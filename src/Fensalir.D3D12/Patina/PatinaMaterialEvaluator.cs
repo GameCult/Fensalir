@@ -194,6 +194,30 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             overrides?.ScalarOverrides,
             overrides?.ColorOverrides);
 
+        return EvaluatePlan(
+            cmd,
+            frameSlotIndex,
+            instance,
+            plan,
+            overrides?.Weathering ?? PatinaWeatheringParams.None,
+            meshMapsOverride ?? instance.DefaultMeshMaps);
+    }
+
+    internal PatinaEvalStats EvaluatePlan(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlotIndex,
+        PatinaMaterialInstance instance,
+        PatinaPlan plan,
+        PatinaWeatheringParams weatheringParams = default,
+        PatinaMeshMapInputs? meshMapsOverride = null)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(cmd);
+        ArgumentNullException.ThrowIfNull(instance);
+        ArgumentNullException.ThrowIfNull(plan);
+        ValidateFrameSlot(frameSlotIndex);
+
+        var slice = frameSlices[frameSlotIndex];
         var effectiveSeed = plan.Seed;
         IReadOnlySet<string>? dirtyNodes = null;
         if (instance.EnableDirtySubgraphCache &&
@@ -247,7 +271,7 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
 
             // Pack canonical material channels + optional live mesh-map weathering into mip 0 of all 5 outputs.
             var meshMaps = meshMapsOverride ?? instance.DefaultMeshMaps;
-            var weathering = (overrides?.Weathering ?? PatinaWeatheringParams.None).Validated();
+            var weathering = weatheringParams.Validated();
             ExecutePackAndWeather(cmd, slice, instance, plan, transientSlots, meshMaps, weathering);
         }
         finally
@@ -394,8 +418,11 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             case "max":
             case "abs":
             case "clamp":
-            case "split_vec2":
                 DispatchMath(cmd, slice, plan, node, inputsByPort, outputsByPort);
+                break;
+
+            case "split_vec2":
+                DispatchSplitVec2(cmd, slice, plan, inputsByPort, outputsByPort);
                 break;
 
             case "smoothstep":
@@ -627,6 +654,74 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             input0: hasA && !inA.IsConst ? inA.Srv.Index : BindlessSrv.InvalidIndex,
             input1: hasB && !inB.IsConst ? inB.Srv.Index : BindlessSrv.InvalidIndex,
             output0: out0.Uav.Index);
+    }
+
+    private void DispatchSplitVec2(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        PatinaPlan plan,
+        Dictionary<string, ResolvedInput> inputs,
+        Dictionary<string, ResolvedOutput> outputs)
+    {
+        var inV = inputs["v"];
+        TransitionForRead(cmd, inV);
+
+        PooledTex? scratchX = null;
+        PooledTex? scratchY = null;
+        try
+        {
+            D3D12TrackedResource resX;
+            BindlessUav uavX;
+            if (outputs.TryGetValue("x", out var outX))
+            {
+                resX = outX.Resource;
+                uavX = outX.Uav;
+            }
+            else
+            {
+                scratchX = texturePool.Acquire(Format.R32_Float, plan.Resolution, plan.Resolution);
+                resX = scratchX.Resource;
+                uavX = scratchX.Uav;
+            }
+
+            D3D12TrackedResource resY;
+            BindlessUav uavY;
+            if (outputs.TryGetValue("y", out var outY))
+            {
+                resY = outY.Resource;
+                uavY = outY.Uav;
+            }
+            else
+            {
+                scratchY = texturePool.Acquire(Format.R32_Float, plan.Resolution, plan.Resolution);
+                resY = scratchY.Resource;
+                uavY = scratchY.Uav;
+            }
+
+            TransitionForWrite(cmd, resX);
+            TransitionForWrite(cmd, resY);
+
+            var p = new PatinaMathParamsGpu
+            {
+                Op = 11u,
+                OutChannels = 1u,
+                InputAChannels = 2u,
+                InputBChannels = 1u,
+                HasConstA = inV.IsConst ? 1u : 0u,
+                ConstA = inV.IsConst ? inV.ConstValue.Value : Vector4.Zero,
+            };
+
+            DispatchCompute(
+                cmd, slice, mathPso, plan.Resolution, plan.Resolution, plan.Seed, plan.Wrap, p,
+                input0: inV.IsConst ? BindlessSrv.InvalidIndex : inV.Srv.Index,
+                output0: uavX.Index,
+                output1: uavY.Index);
+        }
+        finally
+        {
+            if (scratchY is not null) texturePool.Release(scratchY);
+            if (scratchX is not null) texturePool.Release(scratchX);
+        }
     }
 
     private void DispatchSmoothstep(
@@ -1147,40 +1242,44 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
 
         TransitionForRead(cmd, inH);
         var mm = ReduceMinMax(cmd, slice, plan, inH.Resource!, inH.Srv, 1u);
-
-        // Copy/reduce into outRange (1x1) or pass mm to StackHnorm; note outRange is Resolution x Resolution Vec2 slot.
-        mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
-        TransitionForWrite(cmd, outH.Resource);
-
-        var p = new PatinaStackHnormParamsGpu
+        try
         {
-            HasConstH = 0u,
-            ConstH = 0.0f,
-        };
+            // Copy/reduce into outRange (1x1) or pass mm to StackHnorm; note outRange is Resolution x Resolution Vec2 slot.
+            mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            TransitionForWrite(cmd, outH.Resource);
 
-        DispatchCompute(
-            cmd, slice, stackHnormPso, plan.Resolution, plan.Resolution, plan.Seed, plan.Wrap, p,
-            input0: inH.Srv.Index,
-            input1: mm.Srv.Index,
-            output0: outH.Uav.Index);
+            var p = new PatinaStackHnormParamsGpu
+            {
+                HasConstH = 0u,
+                ConstH = 0.0f,
+            };
 
-        // Also populate outRange (first texel carries min/max) so any downstream consumer reading outRange works.
-        TransitionForWrite(cmd, outRange.Resource);
-        var copyParams = new PatinaMathParamsGpu
+            DispatchCompute(
+                cmd, slice, stackHnormPso, plan.Resolution, plan.Resolution, plan.Seed, plan.Wrap, p,
+                input0: inH.Srv.Index,
+                input1: mm.Srv.Index,
+                output0: outH.Uav.Index);
+
+            // Also populate outRange (first texel carries min/max) so any downstream consumer reading outRange works.
+            TransitionForWrite(cmd, outRange.Resource);
+            var copyParams = new PatinaMathParamsGpu
+            {
+                Op = 2u, // add 0
+                OutChannels = 2u,
+                InputAChannels = 2u,
+                InputBChannels = 2u,
+                HasConstB = 1u,
+                ConstB = Vector4.Zero,
+            };
+            DispatchCompute(
+                cmd, slice, mathPso, 1, 1, plan.Seed, plan.Wrap, copyParams,
+                input0: mm.Srv.Index,
+                output0: outRange.Uav.Index);
+        }
+        finally
         {
-            Op = 2u, // add 0
-            OutChannels = 2u,
-            InputAChannels = 2u,
-            InputBChannels = 2u,
-            HasConstB = 1u,
-            ConstB = Vector4.Zero,
-        };
-        DispatchCompute(
-            cmd, slice, mathPso, 1, 1, plan.Seed, plan.Wrap, copyParams,
-            input0: mm.Srv.Index,
-            output0: outRange.Uav.Index);
-
-        texturePool.Release(mm);
+            texturePool.Release(mm);
+        }
     }
 
     private void DispatchStackDecodeNormal(
@@ -1711,33 +1810,56 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
         var nbX = (plan.Resolution + 15) / 16;
         var nbY = (plan.Resolution + 15) / 16;
         var mm = texturePool.Acquire(Format.R32G32_Float, nbX, nbY);
-        TransitionForWrite(cmd, mm.Resource);
-
-        var mmP = new PatinaHistMinMaxParamsGpu { SrcChannels = srcChannels };
-        DispatchCompute(
-            cmd, slice, histMinMaxPso, nbX, nbY, plan.Seed, plan.Wrap, mmP,
-            input0: srcSrv.Index,
-            output0: mm.Uav.Index);
-
-        while (mm.Width != 1 || mm.Height != 1)
+        try
         {
-            var nx = (mm.Width + 1) / 2;
-            var ny = (mm.Height + 1) / 2;
-            var nxt = texturePool.Acquire(Format.R32G32_Float, nx, ny);
-            mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
-            TransitionForWrite(cmd, nxt.Resource);
+            TransitionForWrite(cmd, mm.Resource);
 
-            uint dummy = 0u;
+            var mmP = new PatinaHistMinMaxParamsGpu { SrcChannels = srcChannels };
             DispatchCompute(
-                cmd, slice, histMinMaxReducePso, nx, ny, plan.Seed, plan.Wrap, dummy,
-                input0: mm.Srv.Index,
-                output0: nxt.Uav.Index);
+                cmd, slice, histMinMaxPso, nbX, nbY, plan.Seed, plan.Wrap, mmP,
+                input0: srcSrv.Index,
+                output0: mm.Uav.Index);
 
-            texturePool.Release(mm);
-            mm = nxt;
+            while (mm.Width != 1 || mm.Height != 1)
+            {
+                var nx = (mm.Width + 1) / 2;
+                var ny = (mm.Height + 1) / 2;
+                var nxt = texturePool.Acquire(Format.R32G32_Float, nx, ny);
+                try
+                {
+                    mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                    TransitionForWrite(cmd, nxt.Resource);
+
+                    uint dummy = 0u;
+                    DispatchCompute(
+                        cmd, slice, histMinMaxReducePso, nx, ny, plan.Seed, plan.Wrap, dummy,
+                        input0: mm.Srv.Index,
+                        output0: nxt.Uav.Index);
+
+                    texturePool.Release(mm);
+                    mm = nxt;
+                    nxt = null;
+                }
+                finally
+                {
+                    if (nxt is not null)
+                    {
+                        texturePool.Release(nxt);
+                    }
+                }
+            }
+
+            var result = mm;
+            mm = null;
+            return result;
         }
-
-        return mm;
+        finally
+        {
+            if (mm is not null)
+            {
+                texturePool.Release(mm);
+            }
+        }
     }
 
     private PooledTex RecordHistogramLevels(
@@ -1755,10 +1877,11 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
         var mm = ReduceMinMax(cmd, slice, plan, srcRes, srcSrv, srcChannels);
         var nbX = (width + 15) / 16;
         var nbY = (height + 15) / 16;
-        var hist = texturePool.Acquire(Format.R32_UInt, nbX * 16, nbY * 16);
+        PooledTex? hist = null;
 
         try
         {
+            hist = texturePool.Acquire(Format.R32_UInt, nbX * 16, nbY * 16);
             srcRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
             mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
             TransitionForWrite(cmd, hist.Resource);
@@ -1777,36 +1900,62 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
                 bx = (bx + 1) / 2;
                 by = (by + 1) / 2;
                 var nxt = texturePool.Acquire(Format.R32_UInt, bx * 16, by * 16);
-                hist.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
-                TransitionForWrite(cmd, nxt.Resource);
+                try
+                {
+                    hist.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                    TransitionForWrite(cmd, nxt.Resource);
 
-                uint dummy = 0u;
-                DispatchCompute(
-                    cmd, slice, histReducePso, bx * 16, by * 16, plan.Seed, plan.Wrap, dummy,
-                    input0: hist.Srv.Index,
-                    output0: nxt.Uav.Index);
+                    uint dummy = 0u;
+                    DispatchCompute(
+                        cmd, slice, histReducePso, bx * 16, by * 16, plan.Seed, plan.Wrap, dummy,
+                        input0: hist.Srv.Index,
+                        output0: nxt.Uav.Index);
 
-                texturePool.Release(hist);
-                hist = nxt;
+                    texturePool.Release(hist);
+                    hist = nxt;
+                    nxt = null;
+                }
+                finally
+                {
+                    if (nxt is not null)
+                    {
+                        texturePool.Release(nxt);
+                    }
+                }
             }
 
             var lv = texturePool.Acquire(Format.R32G32B32A32_Float, 1, 1);
-            hist.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
-            mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
-            TransitionForWrite(cmd, lv.Resource);
+            try
+            {
+                hist.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                mm.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                TransitionForWrite(cmd, lv.Resource);
 
-            var lvlP = new PatinaWeatherPassParamsGpu { PLo = pLo, PHi = pHi };
-            DispatchCompute(
-                cmd, slice, histLevelPso, 1, 1, plan.Seed, plan.Wrap, lvlP,
-                input0: hist.Srv.Index,
-                input1: mm.Srv.Index,
-                output0: lv.Uav.Index);
+                var lvlP = new PatinaWeatherPassParamsGpu { PLo = pLo, PHi = pHi };
+                DispatchCompute(
+                    cmd, slice, histLevelPso, 1, 1, plan.Seed, plan.Wrap, lvlP,
+                    input0: hist.Srv.Index,
+                    input1: mm.Srv.Index,
+                    output0: lv.Uav.Index);
 
-            return lv;
+                var result = lv;
+                lv = null;
+                return result;
+            }
+            finally
+            {
+                if (lv is not null)
+                {
+                    texturePool.Release(lv);
+                }
+            }
         }
         finally
         {
-            texturePool.Release(hist);
+            if (hist is not null)
+            {
+                texturePool.Release(hist);
+            }
             texturePool.Release(mm);
         }
     }
@@ -1872,6 +2021,18 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
         if (inHeight.IsConst) constFlags |= 32u;
         if (!inNormal.IsConst && inNormal.FieldType == PatinaFieldType.Color) constFlags |= 64u;
 
+        var constNormalVec = new Vector4(0.0f, 0.0f, 1.0f, 0.0f);
+        if (inNormal.IsConst)
+        {
+            constNormalVec = inNormal.FieldType == PatinaFieldType.Color
+                ? new Vector4(
+                    inNormal.ConstValue.Value.X * 2.0f - 1.0f,
+                    inNormal.ConstValue.Value.Y * 2.0f - 1.0f,
+                    inNormal.ConstValue.Value.Z * 2.0f - 1.0f,
+                    0.0f)
+                : inNormal.ConstValue.Value;
+        }
+
         var packP = new PatinaPackParamsGpu
         {
             ConstFlags = constFlags,
@@ -1890,7 +2051,7 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             ConstAo = inAo.IsConst ? inAo.ConstValue.Scalar : 1.0f,
             ConstHeight = inHeight.IsConst ? inHeight.ConstValue.Scalar : 0.5f,
             ConstAlbedo = inAlbedo.IsConst ? inAlbedo.ConstValue.Value : new Vector4(0.5f, 0.5f, 0.5f, 1.0f),
-            ConstNormal = inNormal.IsConst ? inNormal.ConstValue.Value : new Vector4(0.0f, 0.0f, 1.0f, 0.0f),
+            ConstNormal = constNormalVec,
         };
 
         DispatchCompute(

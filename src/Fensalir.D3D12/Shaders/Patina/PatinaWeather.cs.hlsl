@@ -39,7 +39,12 @@ float wt_pit(Texture2D<float4> b1Tex, Texture2D<float4> midTex, Texture2D<float4
     float low = min(lowA, lowB);
     float front = midTex.Load(int3(0, 0, 0)).x;
     float top = max(lvTex.Load(int3(0, 0, 0)).y, 1e-6f);
-    return fr_smooth(0.20f, 0.50f, (front - low) / top);
+    float ratio = (front - low) / top;
+    if (!isfinite(ratio))
+    {
+        return 0.0f;
+    }
+    return fr_smooth(0.20f, 0.50f, ratio);
 }
 
 [numthreads(8, 8, 1)]

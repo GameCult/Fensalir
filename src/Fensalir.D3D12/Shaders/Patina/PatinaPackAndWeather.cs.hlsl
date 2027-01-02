@@ -181,7 +181,10 @@ void main(uint3 gid : SV_DispatchThreadID)
         {
             Texture2D<float4> posTex = ResourceDescriptorHeap[p.MeshPositionSrv];
             float3 worldOrObjPos = bilinear_clamp(posTex, uv).xyz;
-            posVar = 0.1f * sin(dot(worldOrObjPos, float3(3.1f, 5.7f, 4.3f)));
+            if (!any(isnan(worldOrObjPos)) && !any(isinf(worldOrObjPos)))
+            {
+                posVar = 0.1f * sin(dot(worldOrObjPos, float3(3.1f, 5.7f, 4.3f)));
+            }
         }
 
         float thinEdge = 0.0f;

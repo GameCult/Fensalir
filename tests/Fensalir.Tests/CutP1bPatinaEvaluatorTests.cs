@@ -123,7 +123,7 @@ public sealed class CutP1bPatinaGpuTests
         var shaderDir = Path.Combine(AppContext.BaseDirectory, "Shaders", "Patina");
         Assert.True(Directory.Exists(shaderDir), $"Patina shader directory not found at '{shaderDir}'.");
 
-        var expectedEntries = new (string FileName, string[] EntryPoints)[]
+        var expectedCutP1bEntries = new (string FileName, string[] EntryPoints)[]
         {
             ("PatinaBlur.cs.hlsl", ["BlurAxis", "BlurDown", "BlurUp"]),
             ("PatinaWarp.cs.hlsl", ["main"]),
@@ -133,8 +133,38 @@ public sealed class CutP1bPatinaGpuTests
             ("PatinaPackAndWeather.cs.hlsl", ["main"]),
         };
 
+        // Exact directory inventory across Cut P1a + Cut P1b: zero orphaned .cs.hlsl files.
+        string[] allExpectedPatinaShaders =
+        [
+            "PatinaAo.cs.hlsl",
+            "PatinaBlur.cs.hlsl",
+            "PatinaFbm.cs.hlsl",
+            "PatinaFineDetail.cs.hlsl",
+            "PatinaMath.cs.hlsl",
+            "PatinaMip.cs.hlsl",
+            "PatinaNormalFromHeight.cs.hlsl",
+            "PatinaPackAndWeather.cs.hlsl",
+            "PatinaRamp.cs.hlsl",
+            "PatinaStackDecodeNormal.cs.hlsl",
+            "PatinaStackHeight.cs.hlsl",
+            "PatinaStackHnorm.cs.hlsl",
+            "PatinaStackMix.cs.hlsl",
+            "PatinaStackOcclude.cs.hlsl",
+            "PatinaTileRandom.cs.hlsl",
+            "PatinaTone.cs.hlsl",
+            "PatinaValueNoise.cs.hlsl",
+            "PatinaWarp.cs.hlsl",
+            "PatinaWeather.cs.hlsl",
+            "PatinaWorley.cs.hlsl",
+        ];
+        var actualFiles = Directory.GetFiles(shaderDir, "*.cs.hlsl")
+            .Select(p => Path.GetFileName(p)!)
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(allExpectedPatinaShaders, actualFiles);
+
         var compiler = new DxcShaderCompiler();
-        foreach (var (fileName, entryPoints) in expectedEntries)
+        foreach (var (fileName, entryPoints) in expectedCutP1bEntries)
         {
             var fullPath = Path.Combine(shaderDir, fileName);
             Assert.True(File.Exists(fullPath), $"Missing Cut P1b shader '{fullPath}'.");
@@ -210,14 +240,22 @@ public sealed class CutP1bPatinaGpuTests
         var nLen = MathF.Sqrt(nx * nx + ny * ny + nz * nz);
         Assert.InRange(nLen, 0.96f, 1.04f);
 
-        // Periodic seamless wrap across X and Y seams on Albedo & Height.
-        var (seamXAlb, seamYAlb) = MeasurePeriodicSeamRgba8(albedo0, res);
-        Assert.True(seamXAlb < 14.0f, $"Albedo X seam discontinuity too high: {seamXAlb:F2}");
-        Assert.True(seamYAlb < 14.0f, $"Albedo Y seam discontinuity too high: {seamYAlb:F2}");
+        // Periodic seamless wrap across X and Y seams on Albedo & Height (relative to interior texel step).
+        var (seamXAlb, seamYAlb, interiorDxAlb, interiorDyAlb) = MeasurePeriodicSeamAndInteriorRgba8(albedo0, res);
+        Assert.True(
+            seamXAlb <= MathF.Max(interiorDxAlb * 1.5f, 2.0f),
+            $"Albedo X seam discontinuity exceeds 1.5x interior step: seamX={seamXAlb:F2}, interiorDx={interiorDxAlb:F2}");
+        Assert.True(
+            seamYAlb <= MathF.Max(interiorDyAlb * 1.5f, 2.0f),
+            $"Albedo Y seam discontinuity exceeds 1.5x interior step: seamY={seamYAlb:F2}, interiorDy={interiorDyAlb:F2}");
 
-        var (seamXH, seamYH) = MeasurePeriodicSeamU16(height0, res);
-        Assert.True(seamXH < 0.05f, $"Height X seam discontinuity too high: {seamXH:F4}");
-        Assert.True(seamYH < 0.05f, $"Height Y seam discontinuity too high: {seamYH:F4}");
+        var (seamXH, seamYH, interiorDxH, interiorDyH) = MeasurePeriodicSeamAndInteriorU16(height0, res);
+        Assert.True(
+            seamXH <= MathF.Max(interiorDxH * 1.5f, 1e-4f),
+            $"Height X seam discontinuity exceeds 1.5x interior step: seamX={seamXH:F5}, interiorDx={interiorDxH:F5}");
+        Assert.True(
+            seamYH <= MathF.Max(interiorDyH * 1.5f, 1e-4f),
+            $"Height Y seam discontinuity exceeds 1.5x interior step: seamY={seamYH:F5}, interiorDy={interiorDyH:F5}");
 
         // Optional parity check vs pre-baked patina.exe PNG on disk.
         if (File.Exists(ReferenceAlbedoPngPath))
@@ -316,6 +354,334 @@ public sealed class CutP1bPatinaGpuTests
             bindless.Free(aoSrv);
             bindless.Free(objNSrv);
         }
+
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void Evaluate_BlurPyramid_WarpBy_WeatherId_SplitVec2_AndAllWeatheringChannels_ZeroGbvErrors()
+    {
+        const int res = 256;
+
+        // Exercises:
+        // - blur with sigma=0.08 at 256 (factor=4 -> BlurDown + BlurUp)
+        // - stack_hnorm + split_vec2 consuming stack_hnorm.range
+        // - tile_random consuming worley.id
+        // - warp with BOTH by (Vec2) and by_slope (Gray)
+        const string graphIr = """
+            {
+              "patina_ir": 1,
+              "kind": "material",
+              "seed": 17,
+              "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "fbm", "version": 2, "params": { "basis": "perlin", "freq": 4, "octaves": 4, "gain": 0.5, "mode": "fbm", "seed": 10 }, "inputs": {} },
+                { "id": "n1", "type": "worley", "version": 4, "params": { "scale": 4, "jitter": 0.8, "metric": "euclid", "seed": 20 }, "inputs": {} },
+                { "id": "n2", "type": "tile_random", "version": 2, "params": { "seed": 30 }, "inputs": { "id": "n1.id" } },
+                { "id": "n3", "type": "blur", "version": 1, "params": { "sigma": 0.08 }, "inputs": { "x": "n1.f1" } },
+                { "id": "n4", "type": "stack_hnorm", "version": 1, "params": {}, "inputs": { "h": "n3.out" } },
+                { "id": "n5", "type": "split_vec2", "version": 1, "params": {}, "inputs": { "v": "n4.range" } },
+                { "id": "n6", "type": "warp", "version": 1, "params": { "amount": 0.04, "freq": 4, "octaves": 2, "seed": 40 }, "inputs": { "x": "n2.color", "by": "n4.range", "by_slope": "n0.out" } },
+                { "id": "n7", "type": "sub", "version": 1, "params": {}, "inputs": { "a": "n5.y", "b": "n5.x" } },
+                { "id": "n8", "type": "const_gray", "version": 1, "params": { "value": 0.1 }, "inputs": {} },
+                { "id": "n9", "type": "mul", "version": 1, "params": {}, "inputs": { "a": "n7.out", "b": "n8.out" } },
+                { "id": "n10", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n4.out", "b": "n9.out" } },
+                { "id": "n11", "type": "clamp", "version": 1, "params": { "lo": 0.0, "hi": 1.0 }, "inputs": { "x": "n10.out" } },
+                { "id": "n12", "type": "const_gray", "version": 1, "params": { "value": 0.6 }, "inputs": {} },
+                { "id": "n13", "type": "const_gray", "version": 1, "params": { "value": 0.4 }, "inputs": {} },
+                { "id": "n14", "type": "surface", "version": 1, "params": {}, "inputs": { "albedo": "n6.out", "roughness": "n12.out", "metallic": "n13.out", "height": "n11.out" } },
+                { "id": "n15", "type": "material", "version": 1, "params": { "relief": 0.04, "wrap": true, "ao_radius": 0.05 }, "inputs": { "stack": "n14.out" } }
+              ],
+              "outputs": {}
+            }
+            """;
+
+        var graph = PatinaGraph.LoadIrJson(graphIr);
+        using var device = FensalirDevice.CreateHeadless((uint)res, (uint)res, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var evaluator = new PatinaMaterialEvaluator(device, bindless, frameCount: frameRing.FrameCount);
+        using var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
+
+        // 1. Baseline identity pack.
+        var slot0 = frameRing.BeginFrame();
+        evaluator.BeginFrame(slot0.Index);
+        PatinaEvalStats stats;
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot0.DirectAllocator))
+        {
+            stats = evaluator.Evaluate(cmd, slot0.Index, instance);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        Assert.True(stats.ExecutedSteps > 0);
+        var baseAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+        var baseMr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+        var baseH = ReadbackTextureR16(device, frameRing, instance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
+        AssertHasVariance(baseAlb, 4, 0, "WarpedTileColor.R");
+        AssertHasVariance(baseH, "SplitVec2BlurHeight");
+
+        // 2. All 5 mesh-map SRVs + Scorch/Rust/Wetness.
+        var uniformBytes = new byte[res * res * 4];
+        var downNormBytes = new byte[res * res * 4];
+        for (var i = 0; i < res * res; i++)
+        {
+            var idx = i * 4;
+            uniformBytes[idx + 0] = 200;
+            uniformBytes[idx + 1] = 160;
+            uniformBytes[idx + 2] = 120;
+            uniformBytes[idx + 3] = 255;
+
+            // Downward normal (0, -1, 0) packed [0, 1] -> (128, 0, 128).
+            downNormBytes[idx + 0] = 128;
+            downNormBytes[idx + 1] = 0;
+            downNormBytes[idx + 2] = 128;
+            downNormBytes[idx + 3] = 255;
+        }
+
+        using var meshAo = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshAo", out var meshAoSrv);
+        using var meshCurv = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshCurv", out var meshCurvSrv);
+        using var meshPos = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshPos", out var meshPosSrv);
+        using var meshThick = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshThick", out var meshThickSrv);
+        using var meshObjDown = UploadRgba8Texture(device, frameRing, bindless, downNormBytes, (uint)res, "PatinaP1b.MeshObjDown", out var meshObjDownSrv);
+
+        try
+        {
+            var allMaps = new PatinaMeshMapInputs(
+                AoSrv: meshAoSrv,
+                CurvatureSrv: meshCurvSrv,
+                ObjectNormalSrv: meshObjDownSrv,
+                PositionSrv: meshPosSrv,
+                ThicknessSrv: meshThickSrv);
+
+            var srwOverrides = new PatinaOverrides()
+                .SetWeathering(new PatinaWeatheringParams(Scorch: 0.5f, Rust: 0.6f, Wetness: 0.7f, Snow: 0.0f, Seed: 42u));
+
+            var slot1 = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot1.Index);
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot1.DirectAllocator))
+            {
+                _ = evaluator.Evaluate(cmd, slot1.Index, instance, srwOverrides, allMaps);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var srwAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            var srwMr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            Assert.True(ComputeMeanAbsDiffRgba(baseAlb, srwAlb) > 0.02f, "Expected Scorch+Rust+Wetness to alter albedo.");
+            Assert.True(ComputeMeanAbsDiffRgba(baseMr, srwMr) > 0.02f, "Expected Scorch+Rust+Wetness to alter ORM.");
+
+            // 3. Snow with ObjectNormalSrv = null (defaults upward (0,1,0)) vs downward ObjectNormalSrv = (0,-1,0).
+            var snowUpOverrides = new PatinaOverrides()
+                .SetWeathering(new PatinaWeatheringParams(Snow: 0.9f, Seed: 99u));
+            var slot2 = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot2.Index);
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot2.DirectAllocator))
+            {
+                _ = evaluator.Evaluate(cmd, slot2.Index, instance, snowUpOverrides, PatinaMeshMapInputs.None);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+            var snowUpAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+
+            var downOnlyMaps = new PatinaMeshMapInputs(ObjectNormalSrv: meshObjDownSrv);
+            var slot3 = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot3.Index);
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot3.DirectAllocator))
+            {
+                _ = evaluator.Evaluate(cmd, slot3.Index, instance, snowUpOverrides, downOnlyMaps);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+            var snowDownAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+
+            var lumBase = ComputeMeanLinearLuminance(baseAlb);
+            var lumSnowUp = ComputeMeanLinearLuminance(snowUpAlb);
+            var lumSnowDown = ComputeMeanLinearLuminance(snowDownAlb);
+            Assert.True(lumSnowUp > lumBase + 0.15f, $"Expected Snow with null ObjectNormalSrv to accumulate bright snow (base={lumBase:F3}, snowUp={lumSnowUp:F3}).");
+            Assert.True(lumSnowUp > lumSnowDown + 0.15f, $"Expected downward ObjectNormalSrv to suppress snow (snowUp={lumSnowUp:F3}, snowDown={lumSnowDown:F3}).");
+            Assert.InRange(MathF.Abs(lumSnowDown - lumBase), 0.0f, 0.005f);
+        }
+        finally
+        {
+            bindless.Free(meshAoSrv);
+            bindless.Free(meshCurvSrv);
+            bindless.Free(meshPosSrv);
+            bindless.Free(meshThickSrv);
+            bindless.Free(meshObjDownSrv);
+        }
+
+        // 4. Weather node with an explicit R32_UInt (Texture2D<uint>) id field (exercising WeatherMix HasId=1 path).
+        var idData = new uint[res * res];
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                idData[y * res + x] = (uint)((y / 64) * 4 + (x / 64) + 1);
+            }
+        }
+
+        const string weatherBaseIr = """
+            {
+              "patina_ir": 1,
+              "kind": "material",
+              "seed": 5,
+              "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "fbm", "version": 2, "params": { "basis": "perlin", "freq": 6, "octaves": 4, "gain": 0.5, "mode": "fbm", "seed": 7 }, "inputs": {} }
+              ],
+              "outputs": { "height": "n0.out" }
+            }
+            """;
+        var weatherBaseGraph = PatinaGraph.LoadIrJson(weatherBaseIr);
+        using var weatherIdInstance = evaluator.CreateInstance(weatherBaseGraph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
+
+        var idTexRes = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R32_UInt, (uint)res, (uint)res, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.CopyDest);
+        var idTracked = new D3D12TrackedResource(idTexRes, ResourceStates.CopyDest, "PatinaTest.WeatherIdU32");
+        var idRowPitch = ((uint)res * 4u + 255u) & ~255u;
+        var idTotalBytes = (ulong)idRowPitch * (uint)res;
+        using var idUpload = device.Device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(idTotalBytes), ResourceStates.GenericRead);
+        var idMapped = idUpload.Map<byte>(0, (int)idTotalBytes);
+        try
+        {
+            for (var y = 0; y < res; y++)
+            {
+                MemoryMarshal.AsBytes(idData.AsSpan(y * res, res)).CopyTo(idMapped.Slice(y * (int)idRowPitch, res * 4));
+            }
+        }
+        finally { idUpload.Unmap(0, null); }
+
+        var idFp = new PlacedSubresourceFootPrint { Offset = 0, Footprint = new SubresourceFootPrint(Format.R32_UInt, (uint)res, (uint)res, 1, idRowPitch) };
+        var slotUp = frameRing.BeginFrame();
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slotUp.DirectAllocator))
+        {
+            cmd.CopyTextureRegion(new TextureCopyLocation(idTexRes, 0), 0, 0, 0, new TextureCopyLocation(idUpload, idFp), null);
+            idTracked.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var idSrv = bindless.AllocateSrv(idTexRes, new ShaderResourceViewDescription
+        {
+            Format = Format.R32_UInt,
+            ViewDimension = ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
+        });
+        var idUav = bindless.AllocateUav(idTexRes, null, new UnorderedAccessViewDescription
+        {
+            Format = Format.R32_UInt,
+            ViewDimension = UnorderedAccessViewDimension.Texture2D,
+            Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
+        });
+
+        var idRef = new PatinaNodeRef("id_src", "id");
+        weatherIdInstance.CachedOutputs[idRef] = new PatinaMaterialInstance.CachedSlot
+        {
+            Resource = idTracked,
+            Srv = idSrv,
+            Uav = idUav,
+            Format = Format.R32_UInt,
+            NodeKey = "id-src-fixed",
+        };
+
+        var fbmNode = weatherBaseGraph.Nodes[0];
+        var weatherNode = new PatinaIrNode(
+            "w_id",
+            "weather",
+            5,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["amount"] = 0.35d,
+                ["wear"] = 0.40d,
+                ["settle"] = 1.0d,
+                ["scale"] = 0.008d,
+                ["run_length"] = 0.15d,
+                ["run_width"] = 0.004d,
+                ["gravity"] = "down",
+                ["seed"] = 77L,
+            },
+            new Dictionary<string, PatinaNodeRef>(StringComparer.Ordinal)
+            {
+                ["height"] = new("n0", "out"),
+                ["id"] = idRef,
+            });
+
+        var weatherPlan = new PatinaPlan(
+            res,
+            5u,
+            true,
+            "xy",
+            PatinaNormalConvention.OpenGl,
+            [
+                new PatinaScheduledStep(
+                    0,
+                    fbmNode,
+                    "fbm-step",
+                    [],
+                    [new PatinaStepOutput("out", new("n0", "out"), PatinaFieldType.Gray, 0, Format.R32_Float)]),
+                new PatinaScheduledStep(
+                    1,
+                    weatherNode,
+                    "weather-id-step",
+                    [
+                        new PatinaStepInput("height", new("n0", "out"), PatinaFieldType.Gray, 0, null),
+                        new PatinaStepInput("id", idRef, PatinaFieldType.Id, 1, null),
+                    ],
+                    [
+                        new PatinaStepOutput("grime", new("w_id", "grime"), PatinaFieldType.Gray, 2, Format.R32_Float),
+                        new PatinaStepOutput("runs", new("w_id", "runs"), PatinaFieldType.Gray, 3, Format.R32_Float),
+                        new PatinaStepOutput("worn", new("w_id", "worn"), PatinaFieldType.Gray, 4, Format.R32_Float),
+                        new PatinaStepOutput("drift", new("w_id", "drift"), PatinaFieldType.Gray, 5, Format.R32_Float),
+                    ]),
+            ],
+            [],
+            new Dictionary<PatinaNodeRef, PatinaConstantValue>(),
+            new Dictionary<string, PatinaOutputBinding>(StringComparer.Ordinal)
+            {
+                ["height"] = new("height", new("w_id", "grime"), PatinaFieldType.Gray, 2, Format.R32_Float, null),
+                ["roughness"] = new("roughness", new("w_id", "runs"), PatinaFieldType.Gray, 3, Format.R32_Float, null),
+                ["ao"] = new("ao", new("w_id", "worn"), PatinaFieldType.Gray, 4, Format.R32_Float, null),
+            },
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["n0"] = "fbm-step",
+                ["w_id"] = "weather-id-step",
+            },
+            [],
+            new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal));
+
+        var slot4 = frameRing.BeginFrame();
+        evaluator.BeginFrame(slot4.Index);
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot4.DirectAllocator))
+        {
+            var weatherStats = evaluator.EvaluatePlan(cmd, slot4.Index, weatherIdInstance, weatherPlan);
+            Assert.Equal(2, weatherStats.ExecutedSteps);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var grimeHeight = ReadbackTextureR16(device, frameRing, weatherIdInstance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
+        var wornAo = ReadbackTextureR8(device, frameRing, weatherIdInstance.Outputs.OcclusionChannel.Resource, (uint)res, (uint)res, 0u);
+        AssertHasVariance(grimeHeight, "WeatherIdGrime");
+        AssertHasVariance(wornAo, 1, 0, "WeatherIdWorn");
 
         var errors = device.DrainValidationErrors();
         Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
@@ -454,6 +820,334 @@ public sealed class CutP1bPatinaGpuTests
         {
             bindless.Free(shadowSrv);
         }
+
+        var errors = device.DrainValidationErrors();
+        Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void Evaluate_BlurPyramid_WarpBy_WeatherId_SplitVec2_AndAllWeatheringChannels_ZeroGbvErrors()
+    {
+        const int res = 256;
+
+        // Exercises:
+        // - blur with sigma=0.08 at 256 (factor=4 -> BlurDown + BlurUp)
+        // - stack_hnorm + split_vec2 consuming stack_hnorm.range
+        // - tile_random consuming worley.id
+        // - warp with BOTH by (Vec2) and by_slope (Gray)
+        const string graphIr = """
+            {
+              "patina_ir": 1,
+              "kind": "material",
+              "seed": 17,
+              "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "fbm", "version": 2, "params": { "basis": "perlin", "freq": 4, "octaves": 4, "gain": 0.5, "mode": "fbm", "seed": 10 }, "inputs": {} },
+                { "id": "n1", "type": "worley", "version": 4, "params": { "scale": 4, "jitter": 0.8, "metric": "euclid", "seed": 20 }, "inputs": {} },
+                { "id": "n2", "type": "tile_random", "version": 2, "params": { "seed": 30 }, "inputs": { "id": "n1.id" } },
+                { "id": "n3", "type": "blur", "version": 1, "params": { "sigma": 0.08 }, "inputs": { "x": "n1.f1" } },
+                { "id": "n4", "type": "stack_hnorm", "version": 1, "params": {}, "inputs": { "h": "n3.out" } },
+                { "id": "n5", "type": "split_vec2", "version": 1, "params": {}, "inputs": { "v": "n4.range" } },
+                { "id": "n6", "type": "warp", "version": 1, "params": { "amount": 0.04, "freq": 4, "octaves": 2, "seed": 40 }, "inputs": { "x": "n2.color", "by": "n4.range", "by_slope": "n0.out" } },
+                { "id": "n7", "type": "sub", "version": 1, "params": {}, "inputs": { "a": "n5.y", "b": "n5.x" } },
+                { "id": "n8", "type": "const_gray", "version": 1, "params": { "value": 0.1 }, "inputs": {} },
+                { "id": "n9", "type": "mul", "version": 1, "params": {}, "inputs": { "a": "n7.out", "b": "n8.out" } },
+                { "id": "n10", "type": "add", "version": 1, "params": {}, "inputs": { "a": "n4.out", "b": "n9.out" } },
+                { "id": "n11", "type": "clamp", "version": 1, "params": { "lo": 0.0, "hi": 1.0 }, "inputs": { "x": "n10.out" } },
+                { "id": "n12", "type": "const_gray", "version": 1, "params": { "value": 0.6 }, "inputs": {} },
+                { "id": "n13", "type": "const_gray", "version": 1, "params": { "value": 0.4 }, "inputs": {} },
+                { "id": "n14", "type": "surface", "version": 1, "params": {}, "inputs": { "albedo": "n6.out", "roughness": "n12.out", "metallic": "n13.out", "height": "n11.out" } },
+                { "id": "n15", "type": "material", "version": 1, "params": { "relief": 0.04, "wrap": true, "ao_radius": 0.05 }, "inputs": { "stack": "n14.out" } }
+              ],
+              "outputs": {}
+            }
+            """;
+
+        var graph = PatinaGraph.LoadIrJson(graphIr);
+        using var device = FensalirDevice.CreateHeadless((uint)res, (uint)res, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var evaluator = new PatinaMaterialEvaluator(device, bindless, frameCount: frameRing.FrameCount);
+        using var instance = evaluator.CreateInstance(graph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
+
+        // 1. Baseline identity pack.
+        var slot0 = frameRing.BeginFrame();
+        evaluator.BeginFrame(slot0.Index);
+        PatinaEvalStats stats;
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot0.DirectAllocator))
+        {
+            stats = evaluator.Evaluate(cmd, slot0.Index, instance);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        Assert.True(stats.ExecutedSteps > 0);
+        var baseAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+        var baseMr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+        var baseH = ReadbackTextureR16(device, frameRing, instance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
+        AssertHasVariance(baseAlb, 4, 0, "WarpedTileColor.R");
+        AssertHasVariance(baseH, "SplitVec2BlurHeight");
+
+        // 2. All 5 mesh-map SRVs + Scorch/Rust/Wetness.
+        var uniformBytes = new byte[res * res * 4];
+        var downNormBytes = new byte[res * res * 4];
+        for (var i = 0; i < res * res; i++)
+        {
+            var idx = i * 4;
+            uniformBytes[idx + 0] = 200;
+            uniformBytes[idx + 1] = 160;
+            uniformBytes[idx + 2] = 120;
+            uniformBytes[idx + 3] = 255;
+
+            // Downward normal (0, -1, 0) packed [0, 1] -> (128, 0, 128).
+            downNormBytes[idx + 0] = 128;
+            downNormBytes[idx + 1] = 0;
+            downNormBytes[idx + 2] = 128;
+            downNormBytes[idx + 3] = 255;
+        }
+
+        using var meshAo = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshAo", out var meshAoSrv);
+        using var meshCurv = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshCurv", out var meshCurvSrv);
+        using var meshPos = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshPos", out var meshPosSrv);
+        using var meshThick = UploadRgba8Texture(device, frameRing, bindless, uniformBytes, (uint)res, "PatinaP1b.MeshThick", out var meshThickSrv);
+        using var meshObjDown = UploadRgba8Texture(device, frameRing, bindless, downNormBytes, (uint)res, "PatinaP1b.MeshObjDown", out var meshObjDownSrv);
+
+        try
+        {
+            var allMaps = new PatinaMeshMapInputs(
+                AoSrv: meshAoSrv,
+                CurvatureSrv: meshCurvSrv,
+                ObjectNormalSrv: meshObjDownSrv,
+                PositionSrv: meshPosSrv,
+                ThicknessSrv: meshThickSrv);
+
+            var srwOverrides = new PatinaOverrides()
+                .SetWeathering(new PatinaWeatheringParams(Scorch: 0.5f, Rust: 0.6f, Wetness: 0.7f, Snow: 0.0f, Seed: 42u));
+
+            var slot1 = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot1.Index);
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot1.DirectAllocator))
+            {
+                _ = evaluator.Evaluate(cmd, slot1.Index, instance, srwOverrides, allMaps);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+
+            var srwAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            var srwMr = ReadbackTextureRgba8(device, frameRing, instance.Outputs.MetallicRoughnessChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+            Assert.True(ComputeMeanAbsDiffRgba(baseAlb, srwAlb) > 0.02f, "Expected Scorch+Rust+Wetness to alter albedo.");
+            Assert.True(ComputeMeanAbsDiffRgba(baseMr, srwMr) > 0.02f, "Expected Scorch+Rust+Wetness to alter ORM.");
+
+            // 3. Snow with ObjectNormalSrv = null (defaults upward (0,1,0)) vs downward ObjectNormalSrv = (0,-1,0).
+            var snowUpOverrides = new PatinaOverrides()
+                .SetWeathering(new PatinaWeatheringParams(Snow: 0.9f, Seed: 99u));
+            var slot2 = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot2.Index);
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot2.DirectAllocator))
+            {
+                _ = evaluator.Evaluate(cmd, slot2.Index, instance, snowUpOverrides, PatinaMeshMapInputs.None);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+            var snowUpAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+
+            var downOnlyMaps = new PatinaMeshMapInputs(ObjectNormalSrv: meshObjDownSrv);
+            var slot3 = frameRing.BeginFrame();
+            evaluator.BeginFrame(slot3.Index);
+            using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot3.DirectAllocator))
+            {
+                _ = evaluator.Evaluate(cmd, slot3.Index, instance, snowUpOverrides, downOnlyMaps);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+            }
+            frameRing.EndFrame(device.DirectQueue);
+            device.WaitForIdle();
+            var snowDownAlb = ReadbackTextureRgba8(device, frameRing, instance.Outputs.AlbedoChannel.Resource, Format.R8G8B8A8_UNorm, (uint)res, (uint)res, 0u);
+
+            var lumBase = ComputeMeanLinearLuminance(baseAlb);
+            var lumSnowUp = ComputeMeanLinearLuminance(snowUpAlb);
+            var lumSnowDown = ComputeMeanLinearLuminance(snowDownAlb);
+            Assert.True(lumSnowUp > lumBase + 0.15f, $"Expected Snow with null ObjectNormalSrv to accumulate bright snow (base={lumBase:F3}, snowUp={lumSnowUp:F3}).");
+            Assert.True(lumSnowUp > lumSnowDown + 0.15f, $"Expected downward ObjectNormalSrv to suppress snow (snowUp={lumSnowUp:F3}, snowDown={lumSnowDown:F3}).");
+            Assert.InRange(MathF.Abs(lumSnowDown - lumBase), 0.0f, 0.005f);
+        }
+        finally
+        {
+            bindless.Free(meshAoSrv);
+            bindless.Free(meshCurvSrv);
+            bindless.Free(meshPosSrv);
+            bindless.Free(meshThickSrv);
+            bindless.Free(meshObjDownSrv);
+        }
+
+        // 4. Weather node with an explicit R32_UInt (Texture2D<uint>) id field (exercising WeatherMix HasId=1 path).
+        var idData = new uint[res * res];
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                idData[y * res + x] = (uint)((y / 64) * 4 + (x / 64) + 1);
+            }
+        }
+
+        const string weatherBaseIr = """
+            {
+              "patina_ir": 1,
+              "kind": "material",
+              "seed": 5,
+              "wrap": true,
+              "nodes": [
+                { "id": "n0", "type": "fbm", "version": 2, "params": { "basis": "perlin", "freq": 6, "octaves": 4, "gain": 0.5, "mode": "fbm", "seed": 7 }, "inputs": {} }
+              ],
+              "outputs": { "height": "n0.out" }
+            }
+            """;
+        var weatherBaseGraph = PatinaGraph.LoadIrJson(weatherBaseIr);
+        using var weatherIdInstance = evaluator.CreateInstance(weatherBaseGraph, res, PatinaNormalConvention.OpenGl, enableDirtySubgraphCache: true);
+
+        var idTexRes = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(Format.R32_UInt, (uint)res, (uint)res, 1, 1, 1, 0, ResourceFlags.AllowUnorderedAccess),
+            ResourceStates.CopyDest);
+        var idTracked = new D3D12TrackedResource(idTexRes, ResourceStates.CopyDest, "PatinaTest.WeatherIdU32");
+        var idRowPitch = ((uint)res * 4u + 255u) & ~255u;
+        var idTotalBytes = (ulong)idRowPitch * (uint)res;
+        using var idUpload = device.Device.CreateCommittedResource(HeapType.Upload, ResourceDescription.Buffer(idTotalBytes), ResourceStates.GenericRead);
+        var idMapped = idUpload.Map<byte>(0, (int)idTotalBytes);
+        try
+        {
+            for (var y = 0; y < res; y++)
+            {
+                MemoryMarshal.AsBytes(idData.AsSpan(y * res, res)).CopyTo(idMapped.Slice(y * (int)idRowPitch, res * 4));
+            }
+        }
+        finally { idUpload.Unmap(0, null); }
+
+        var idFp = new PlacedSubresourceFootPrint { Offset = 0, Footprint = new SubresourceFootPrint(Format.R32_UInt, (uint)res, (uint)res, 1, idRowPitch) };
+        var slotUp = frameRing.BeginFrame();
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slotUp.DirectAllocator))
+        {
+            cmd.CopyTextureRegion(new TextureCopyLocation(idTexRes, 0), 0, 0, 0, new TextureCopyLocation(idUpload, idFp), null);
+            idTracked.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var idSrv = bindless.AllocateSrv(idTexRes, new ShaderResourceViewDescription
+        {
+            Format = Format.R32_UInt,
+            ViewDimension = ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MostDetailedMip = 0, MipLevels = 1 },
+        });
+        var idUav = bindless.AllocateUav(idTexRes, null, new UnorderedAccessViewDescription
+        {
+            Format = Format.R32_UInt,
+            ViewDimension = UnorderedAccessViewDimension.Texture2D,
+            Texture2D = new Texture2DUnorderedAccessView { MipSlice = 0 },
+        });
+
+        var idRef = new PatinaNodeRef("id_src", "id");
+        weatherIdInstance.CachedOutputs[idRef] = new PatinaMaterialInstance.CachedSlot
+        {
+            Resource = idTracked,
+            Srv = idSrv,
+            Uav = idUav,
+            Format = Format.R32_UInt,
+            NodeKey = "id-src-fixed",
+        };
+
+        var fbmNode = weatherBaseGraph.Nodes[0];
+        var weatherNode = new PatinaIrNode(
+            "w_id",
+            "weather",
+            5,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["amount"] = 0.35d,
+                ["wear"] = 0.40d,
+                ["settle"] = 1.0d,
+                ["scale"] = 0.008d,
+                ["run_length"] = 0.15d,
+                ["run_width"] = 0.004d,
+                ["gravity"] = "down",
+                ["seed"] = 77L,
+            },
+            new Dictionary<string, PatinaNodeRef>(StringComparer.Ordinal)
+            {
+                ["height"] = new("n0", "out"),
+                ["id"] = idRef,
+            });
+
+        var weatherPlan = new PatinaPlan(
+            res,
+            5u,
+            true,
+            "xy",
+            PatinaNormalConvention.OpenGl,
+            [
+                new PatinaScheduledStep(
+                    0,
+                    fbmNode,
+                    "fbm-step",
+                    [],
+                    [new PatinaStepOutput("out", new("n0", "out"), PatinaFieldType.Gray, 0, Format.R32_Float)]),
+                new PatinaScheduledStep(
+                    1,
+                    weatherNode,
+                    "weather-id-step",
+                    [
+                        new PatinaStepInput("height", new("n0", "out"), PatinaFieldType.Gray, 0, null),
+                        new PatinaStepInput("id", idRef, PatinaFieldType.Id, 1, null),
+                    ],
+                    [
+                        new PatinaStepOutput("grime", new("w_id", "grime"), PatinaFieldType.Gray, 2, Format.R32_Float),
+                        new PatinaStepOutput("runs", new("w_id", "runs"), PatinaFieldType.Gray, 3, Format.R32_Float),
+                        new PatinaStepOutput("worn", new("w_id", "worn"), PatinaFieldType.Gray, 4, Format.R32_Float),
+                        new PatinaStepOutput("drift", new("w_id", "drift"), PatinaFieldType.Gray, 5, Format.R32_Float),
+                    ]),
+            ],
+            [],
+            new Dictionary<PatinaNodeRef, PatinaConstantValue>(),
+            new Dictionary<string, PatinaOutputBinding>(StringComparer.Ordinal)
+            {
+                ["height"] = new("height", new("w_id", "grime"), PatinaFieldType.Gray, 2, Format.R32_Float, null),
+                ["roughness"] = new("roughness", new("w_id", "runs"), PatinaFieldType.Gray, 3, Format.R32_Float, null),
+                ["ao"] = new("ao", new("w_id", "worn"), PatinaFieldType.Gray, 4, Format.R32_Float, null),
+            },
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["n0"] = "fbm-step",
+                ["w_id"] = "weather-id-step",
+            },
+            [],
+            new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal));
+
+        var slot4 = frameRing.BeginFrame();
+        evaluator.BeginFrame(slot4.Index);
+        using (var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot4.DirectAllocator))
+        {
+            var weatherStats = evaluator.EvaluatePlan(cmd, slot4.Index, weatherIdInstance, weatherPlan);
+            Assert.Equal(2, weatherStats.ExecutedSteps);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+        }
+        frameRing.EndFrame(device.DirectQueue);
+        device.WaitForIdle();
+
+        var grimeHeight = ReadbackTextureR16(device, frameRing, weatherIdInstance.Outputs.HeightChannel.Resource, (uint)res, (uint)res, 0u);
+        var wornAo = ReadbackTextureR8(device, frameRing, weatherIdInstance.Outputs.OcclusionChannel.Resource, (uint)res, (uint)res, 0u);
+        AssertHasVariance(grimeHeight, "WeatherIdGrime");
+        AssertHasVariance(wornAo, 1, 0, "WeatherIdWorn");
 
         var errors = device.DrainValidationErrors();
         Assert.True(errors.Count == 0, $"Expected 0 D3D12 GBV errors, got {errors.Count}:\n{string.Join("\n", errors)}");
@@ -788,33 +1482,77 @@ public sealed class CutP1bPatinaGpuTests
         Assert.True(max > min, $"Expected non-constant {name} channel (min={min}, max={max}).");
     }
 
-    private static (float SeamX, float SeamY) MeasurePeriodicSeamRgba8(byte[] data, int res)
+    private static (float SeamX, float SeamY, float InteriorDx, float InteriorDy) MeasurePeriodicSeamAndInteriorRgba8(byte[] data, int res)
     {
-        double sumX = 0;
-        double sumY = 0;
+        double seamX = 0;
+        double seamY = 0;
+        double intDx = 0;
+        double intDy = 0;
         for (var i = 0; i < res; i++)
         {
             var left = (i * res + 0) * 4;
             var right = (i * res + (res - 1)) * 4;
-            sumX += Math.Abs(data[left] - data[right]) + Math.Abs(data[left + 1] - data[right + 1]) + Math.Abs(data[left + 2] - data[right + 2]);
+            seamX += Math.Abs(data[left] - data[right]) + Math.Abs(data[left + 1] - data[right + 1]) + Math.Abs(data[left + 2] - data[right + 2]);
 
             var top = (0 * res + i) * 4;
             var bot = ((res - 1) * res + i) * 4;
-            sumY += Math.Abs(data[top] - data[bot]) + Math.Abs(data[top + 1] - data[bot + 1]) + Math.Abs(data[top + 2] - data[bot + 2]);
+            seamY += Math.Abs(data[top] - data[bot]) + Math.Abs(data[top + 1] - data[bot + 1]) + Math.Abs(data[top + 2] - data[bot + 2]);
         }
-        return ((float)(sumX / (res * 3)), (float)(sumY / (res * 3)));
+
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res - 1; x++)
+            {
+                var a = (y * res + x) * 4;
+                var b = (y * res + x + 1) * 4;
+                intDx += Math.Abs(data[a] - data[b]) + Math.Abs(data[a + 1] - data[b + 1]) + Math.Abs(data[a + 2] - data[b + 2]);
+            }
+        }
+
+        for (var y = 0; y < res - 1; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                var a = (y * res + x) * 4;
+                var b = ((y + 1) * res + x) * 4;
+                intDy += Math.Abs(data[a] - data[b]) + Math.Abs(data[a + 1] - data[b + 1]) + Math.Abs(data[a + 2] - data[b + 2]);
+            }
+        }
+
+        var interiorCount = (double)res * (res - 1) * 3.0;
+        return ((float)(seamX / (res * 3)), (float)(seamY / (res * 3)), (float)(intDx / interiorCount), (float)(intDy / interiorCount));
     }
 
-    private static (float SeamX, float SeamY) MeasurePeriodicSeamU16(ushort[] data, int res)
+    private static (float SeamX, float SeamY, float InteriorDx, float InteriorDy) MeasurePeriodicSeamAndInteriorU16(ushort[] data, int res)
     {
-        double sumX = 0;
-        double sumY = 0;
+        double seamX = 0;
+        double seamY = 0;
+        double intDx = 0;
+        double intDy = 0;
         for (var i = 0; i < res; i++)
         {
-            sumX += Math.Abs(data[i * res + 0] - data[i * res + (res - 1)]) / 65535.0;
-            sumY += Math.Abs(data[0 * res + i] - data[(res - 1) * res + i]) / 65535.0;
+            seamX += Math.Abs(data[i * res + 0] - data[i * res + (res - 1)]) / 65535.0;
+            seamY += Math.Abs(data[0 * res + i] - data[(res - 1) * res + i]) / 65535.0;
         }
-        return ((float)(sumX / res), (float)(sumY / res));
+
+        for (var y = 0; y < res; y++)
+        {
+            for (var x = 0; x < res - 1; x++)
+            {
+                intDx += Math.Abs(data[y * res + x] - data[y * res + x + 1]) / 65535.0;
+            }
+        }
+
+        for (var y = 0; y < res - 1; y++)
+        {
+            for (var x = 0; x < res; x++)
+            {
+                intDy += Math.Abs(data[y * res + x] - data[(y + 1) * res + x]) / 65535.0;
+            }
+        }
+
+        var interiorCount = (double)res * (res - 1);
+        return ((float)(seamX / res), (float)(seamY / res), (float)(intDx / interiorCount), (float)(intDy / interiorCount));
     }
 
     private static float ComputeMeanAbsDiffRgba(byte[] a, byte[] b)

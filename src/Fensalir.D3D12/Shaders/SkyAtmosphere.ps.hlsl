@@ -53,5 +53,5 @@ float4 main(PsIn input) : SV_Target0
         sky += gRoot.SunColor * sunTrans * (sunDisc * gRoot.SunIntensity);
     }
 
-    return float4(sky * gRoot.SkyExposure, 1.0f);
+    return float4(SanitizeFp16Rgb(sky * gRoot.SkyExposure), 1.0f);
 }

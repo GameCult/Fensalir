@@ -667,7 +667,8 @@ float EvalNebulaDisplacementY(float3 pos, HeightFogParams fog, float heightFade)
 
         float3 samplePos = (pos + fl * ((phase - 0.5f) * fog.FlowPeriod * periodMul)) * (invScale * freqMul);
         float n = max(Tri3DFogScalar(samplePos, fog.NoiseSpeed, fog.NoiseTime) + 0.001f, 1e-4f);
-        disp += pow(n, fog.NoiseExponent) * weight * signAmp;
+        float noiseExp = isfinite(fog.NoiseExponent) ? clamp(fog.NoiseExponent, 0.1f, 16.0f) : 1.0f;
+        disp += pow(n, noiseExp) * weight * signAmp;
     }
 
     return disp * heightFade * fog.NoiseAmplitude;

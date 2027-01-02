@@ -135,6 +135,8 @@ public sealed unsafe class VolumetricPass : IDisposable
     private readonly int[] resolvedSlotPerFrame;
     private readonly int[] emitterCountPerFrame;
     private readonly bool[] hasFluidPerFrame;
+    private readonly bool[] slotHasMarchOutput;
+    private readonly VolumetricEmitterGpu[] sanitizedEmitters;
     private int prevHistorySlot;
     private bool hasMarchHistory;
 
@@ -230,6 +232,8 @@ public sealed unsafe class VolumetricPass : IDisposable
         resolvedSlotPerFrame = new int[frameCount];
         emitterCountPerFrame = new int[frameCount];
         hasFluidPerFrame = new bool[frameCount];
+        slotHasMarchOutput = new bool[frameCount];
+        sanitizedEmitters = new VolumetricEmitterGpu[maxEmitters];
 
         for (var i = 0; i < frameCount; i++)
         {
@@ -552,7 +556,77 @@ public sealed unsafe class VolumetricPass : IDisposable
         AllocateViewportTargets();
         hasMarchHistory = false;
         prevHistorySlot = 0;
+        Array.Clear(resolvedSlotPerFrame);
+        Array.Clear(emitterCountPerFrame);
+        Array.Clear(hasFluidPerFrame);
+        Array.Clear(slotHasMarchOutput);
     }
+
+    internal static void SanitizeEmittersAndComputeBounds(
+        ReadOnlySpan<VolumetricEmitterGpu> emitters,
+        Span<VolumetricEmitterGpu> dst,
+        out int validCount,
+        out Vector3 activeMin,
+        out Vector3 activeMax)
+    {
+        validCount = 0;
+        var hasActiveBounds = false;
+        activeMin = new Vector3(float.MaxValue);
+        activeMax = new Vector3(float.MinValue);
+
+        for (var i = 0; i < emitters.Length && validCount < dst.Length; i++)
+        {
+            ref readonly var e = ref emitters[i];
+            if (!float.IsFinite(e.Density) || e.Density <= 1e-5f ||
+                !IsFiniteVec3(e.PosA) || !IsFiniteVec3(e.PosB) ||
+                !float.IsFinite(e.RadiusA) || !float.IsFinite(e.RadiusB))
+            {
+                continue;
+            }
+
+            var safeRadiusA = Math.Clamp(e.RadiusA, 0f, 1e5f);
+            var safeRadiusB = Math.Clamp(e.RadiusB, 0f, 1e5f);
+            var safeDensity = Math.Clamp(e.Density, 0f, 65504f);
+            var safeTempK = float.IsFinite(e.TempK) ? Math.Clamp(e.TempK, 0f, 65504f) : 0f;
+            var safePhaseG = float.IsFinite(e.PhaseG) ? Math.Clamp(e.PhaseG, -0.999f, 0.999f) : 0f;
+            var safeBoost = float.IsFinite(e.EmissiveBoost) ? Math.Clamp(e.EmissiveBoost, 0f, 65504f) : 0f;
+            var safeTint = new Vector3(
+                float.IsFinite(e.Tint.X) ? Math.Clamp(e.Tint.X, 0f, 65504f) : 0f,
+                float.IsFinite(e.Tint.Y) ? Math.Clamp(e.Tint.Y, 0f, 65504f) : 0f,
+                float.IsFinite(e.Tint.Z) ? Math.Clamp(e.Tint.Z, 0f, 65504f) : 0f);
+
+            dst[validCount++] = new VolumetricEmitterGpu
+            {
+                PosA = e.PosA,
+                RadiusA = safeRadiusA,
+                PosB = e.PosB,
+                TempK = safeTempK,
+                Density = safeDensity,
+                RadiusB = safeRadiusB,
+                PhaseG = safePhaseG,
+                TypeAndFlags = e.TypeAndFlags,
+                Tint = safeTint,
+                EmissiveBoost = safeBoost,
+            };
+
+            var maxR = MathF.Max(safeRadiusA, safeRadiusB);
+            var pad = MathF.Max(maxR * 2.2f, 0.64f);
+            var eMin = Vector3.Min(e.PosA, e.PosB) - new Vector3(pad);
+            var eMax = Vector3.Max(e.PosA, e.PosB) + new Vector3(pad);
+            activeMin = Vector3.Min(activeMin, eMin);
+            activeMax = Vector3.Max(activeMax, eMax);
+            hasActiveBounds = true;
+        }
+
+        if (!hasActiveBounds)
+        {
+            activeMin = Vector3.One;
+            activeMax = -Vector3.One;
+        }
+    }
+
+    private static bool IsFiniteVec3(Vector3 v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
     /// <summary>
     /// Runs cloud noise bake (once), weather map update, sparse brickmap clear + emitter injection,
@@ -590,7 +664,6 @@ public sealed unsafe class VolumetricPass : IDisposable
         var clampedZFar = ValidateAndClampZFar(zFar);
 
         var cfg = brickmapConfig ?? VolumetricBrickmapConfig.Default;
-        var emitterCount = Math.Min(emitters.Length, maxEmitters);
         var cloudsEnabled = clouds.Enabled != 0u;
 
         // Wire internal noise/weather SRVs into cloud params only when clouds are enabled.
@@ -598,30 +671,13 @@ public sealed unsafe class VolumetricPass : IDisposable
         clouds.DetailNoiseSrv = cloudsEnabled ? detailNoiseSrv.Index : BindlessSrv.InvalidIndex;
         clouds.WeatherMapSrv = cloudsEnabled ? weatherMapSrv.Index : BindlessSrv.InvalidIndex;
 
-        // Compute tight world-space bounding box enclosing all active emitters for empty-space ray skipping.
-        var hasActiveBounds = false;
-        var activeMin = new Vector3(float.MaxValue);
-        var activeMax = new Vector3(float.MinValue);
-        for (var i = 0; i < emitterCount; i++)
-        {
-            ref readonly var e = ref emitters[i];
-            if (e.Density <= 1e-5f)
-            {
-                continue;
-            }
-            var maxR = MathF.Max(e.RadiusA, e.RadiusB);
-            var pad = MathF.Max(maxR * 2.2f, 0.64f);
-            var eMin = Vector3.Min(e.PosA, e.PosB) - new Vector3(pad);
-            var eMax = Vector3.Max(e.PosA, e.PosB) + new Vector3(pad);
-            activeMin = Vector3.Min(activeMin, eMin);
-            activeMax = Vector3.Max(activeMax, eMax);
-            hasActiveBounds = true;
-        }
-        if (!hasActiveBounds)
-        {
-            activeMin = Vector3.One;
-            activeMax = -Vector3.One;
-        }
+        // Validate/sanitize emitters and compute tight world-space bounding box for empty-space ray skipping.
+        SanitizeEmittersAndComputeBounds(
+            emitters,
+            sanitizedEmitters,
+            out var emitterCount,
+            out var activeMin,
+            out var activeMax);
 
         var currHistory = frameSlotIndex;
         var useHistory = hasMarchHistory && prevHistorySlot != currHistory;
@@ -672,7 +728,7 @@ public sealed unsafe class VolumetricPass : IDisposable
             EmitterCount = (uint)emitterCount,
             BrickAllocListUav = brickAllocListUav[frameSlotIndex].Index,
             BrickIndirectArgsUav = brickIndirectArgsUav[frameSlotIndex].Index,
-            SunDir = Vector3.Normalize(sunDir),
+            SunDir = AtmospherePass.SafeNormalizeDirection(sunDir),
             SunIntensity = sunIntensity,
             SunColor = sunColor ?? new Vector3(1.0f, 0.97f, 0.92f),
             TimeSeconds = timeSeconds,
@@ -701,7 +757,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         {
             void* eMapped = null;
             emitterBuffers[frameSlotIndex]!.Map(0, null, &eMapped);
-            fixed (VolumetricEmitterGpu* src = emitters)
+            fixed (VolumetricEmitterGpu* src = sanitizedEmitters)
             {
                 Buffer.MemoryCopy(
                     src,
@@ -922,6 +978,7 @@ public sealed unsafe class VolumetricPass : IDisposable
         resolvedSlotPerFrame[frameSlotIndex] = currHistory;
         emitterCountPerFrame[frameSlotIndex] = emitterCount;
         hasFluidPerFrame[frameSlotIndex] = hasFluid;
+        slotHasMarchOutput[frameSlotIndex] = true;
         prevHistorySlot = currHistory;
         hasMarchHistory = true;
 
@@ -1023,6 +1080,16 @@ public sealed unsafe class VolumetricPass : IDisposable
         }
 
         var useExternalSrc = srcHdrResource is not null;
+        if (!slotHasMarchOutput[frameSlotIndex])
+        {
+            pbrPass.HdrColor.Transition(
+                commandList,
+                useExternalSrc
+                    ? (ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource)
+                    : ResourceStates.NonPixelShaderResource);
+            return;
+        }
+
         var resolvedSlot = resolvedSlotPerFrame[frameSlotIndex];
         var fullResBricks = MarchScale != VolumetricMarchScale.Full && emitterCountPerFrame[frameSlotIndex] > 0;
         var resolveFluidInHalf = MarchScale != VolumetricMarchScale.Full && hasFluidPerFrame[frameSlotIndex];
@@ -1312,129 +1379,96 @@ public sealed unsafe class VolumetricPass : IDisposable
         }
         disposed = true;
 
-        for (var h = 0; h < frameCount; h++)
-        {
-            if (marchDepthUavs[h].IsValid) { bindless.Free(marchDepthUavs[h]); marchDepthUavs[h] = BindlessUav.Invalid; }
-            if (marchDepthSrvs[h].IsValid) { bindless.Free(marchDepthSrvs[h]); marchDepthSrvs[h] = BindlessSrv.Invalid; }
-            marchDepthTex[h]?.Dispose();
-            marchDepthTex[h] = null;
+        RetireViewportTargets();
 
-            if (marchHistoryUavs[h].IsValid) { bindless.Free(marchHistoryUavs[h]); marchHistoryUavs[h] = BindlessUav.Invalid; }
-            if (marchHistorySrvs[h].IsValid) { bindless.Free(marchHistorySrvs[h]); marchHistorySrvs[h] = BindlessSrv.Invalid; }
-            marchHistoryTex[h]?.Dispose();
-            marchHistoryTex[h] = null;
-        }
-
-        zeroIndirectArgsUpload?.Dispose();
-        zeroCounterUpload?.Dispose();
+        bindless.RetireResource(zeroIndirectArgsUpload);
+        bindless.RetireResource(zeroCounterUpload);
 
         for (var i = 0; i < frameCount; i++)
         {
-            if (emitterSrvs[i].IsValid) { bindless.Free(emitterSrvs[i]); emitterSrvs[i] = BindlessSrv.Invalid; }
-            emitterBuffers[i]?.Dispose();
-            emitterBuffers[i] = null;
+            if (emitterSrvs[i].IsValid) { bindless.Retire(emitterSrvs[i]); emitterSrvs[i] = BindlessSrv.Invalid; }
+            if (emitterBuffers[i] is not null) { bindless.RetireResource(emitterBuffers[i]); emitterBuffers[i] = null; }
 
-            if (paramsSrvs[i].IsValid) { bindless.Free(paramsSrvs[i]); paramsSrvs[i] = BindlessSrv.Invalid; }
-            paramsBuffers[i]?.Dispose();
-            paramsBuffers[i] = null;
+            if (paramsSrvs[i].IsValid) { bindless.Retire(paramsSrvs[i]); paramsSrvs[i] = BindlessSrv.Invalid; }
+            if (paramsBuffers[i] is not null) { bindless.RetireResource(paramsBuffers[i]); paramsBuffers[i] = null; }
 
-            if (marchResultUav[i].IsValid) { bindless.Free(marchResultUav[i]); marchResultUav[i] = BindlessUav.Invalid; }
-            if (marchResultSrv[i].IsValid) { bindless.Free(marchResultSrv[i]); marchResultSrv[i] = BindlessSrv.Invalid; }
-            marchResultTex[i]?.Dispose();
-            marchResultTex[i] = null;
+            if (brickIndirectArgsUav[i].IsValid) { bindless.Retire(brickIndirectArgsUav[i]); brickIndirectArgsUav[i] = BindlessUav.Invalid; }
+            if (brickIndirectArgs[i] is not null) { bindless.RetireResource(brickIndirectArgs[i]); brickIndirectArgs[i] = null; }
 
-            if (fluidSpanUav[i].IsValid) { bindless.Free(fluidSpanUav[i]); fluidSpanUav[i] = BindlessUav.Invalid; }
-            if (fluidSpanSrv[i].IsValid) { bindless.Free(fluidSpanSrv[i]); fluidSpanSrv[i] = BindlessSrv.Invalid; }
-            fluidSpanTex[i]?.Dispose();
-            fluidSpanTex[i] = null;
+            if (brickAllocListUav[i].IsValid) { bindless.Retire(brickAllocListUav[i]); brickAllocListUav[i] = BindlessUav.Invalid; }
+            if (brickAllocList[i] is not null) { bindless.RetireResource(brickAllocList[i]); brickAllocList[i] = null; }
 
-            if (fluidScatterUav[i].IsValid) { bindless.Free(fluidScatterUav[i]); fluidScatterUav[i] = BindlessUav.Invalid; }
-            if (fluidScatterSrv[i].IsValid) { bindless.Free(fluidScatterSrv[i]); fluidScatterSrv[i] = BindlessSrv.Invalid; }
-            fluidScatterTex[i]?.Dispose();
-            fluidScatterTex[i] = null;
+            if (brickAllocUav[i].IsValid) { bindless.Retire(brickAllocUav[i]); brickAllocUav[i] = BindlessUav.Invalid; }
+            if (brickAllocSrv[i].IsValid) { bindless.Retire(brickAllocSrv[i]); brickAllocSrv[i] = BindlessSrv.Invalid; }
+            if (brickAllocCounter[i] is not null) { bindless.RetireResource(brickAllocCounter[i]); brickAllocCounter[i] = null; }
 
-            if (brickIndirectArgsUav[i].IsValid) { bindless.Free(brickIndirectArgsUav[i]); brickIndirectArgsUav[i] = BindlessUav.Invalid; }
-            brickIndirectArgs[i]?.Dispose();
-            brickIndirectArgs[i] = null;
+            if (brickColorUav[i].IsValid) { bindless.Retire(brickColorUav[i]); brickColorUav[i] = BindlessUav.Invalid; }
+            if (brickColorSrv[i].IsValid) { bindless.Retire(brickColorSrv[i]); brickColorSrv[i] = BindlessSrv.Invalid; }
+            if (brickColorAtlas[i] is not null) { bindless.RetireResource(brickColorAtlas[i]); brickColorAtlas[i] = null; }
 
-            if (brickAllocListUav[i].IsValid) { bindless.Free(brickAllocListUav[i]); brickAllocListUav[i] = BindlessUav.Invalid; }
-            brickAllocList[i]?.Dispose();
-            brickAllocList[i] = null;
+            if (brickDensityUav[i].IsValid) { bindless.Retire(brickDensityUav[i]); brickDensityUav[i] = BindlessUav.Invalid; }
+            if (brickDensitySrv[i].IsValid) { bindless.Retire(brickDensitySrv[i]); brickDensitySrv[i] = BindlessSrv.Invalid; }
+            if (brickDensityAtlas[i] is not null) { bindless.RetireResource(brickDensityAtlas[i]); brickDensityAtlas[i] = null; }
 
-            if (brickAllocUav[i].IsValid) { bindless.Free(brickAllocUav[i]); brickAllocUav[i] = BindlessUav.Invalid; }
-            if (brickAllocSrv[i].IsValid) { bindless.Free(brickAllocSrv[i]); brickAllocSrv[i] = BindlessSrv.Invalid; }
-            brickAllocCounter[i]?.Dispose();
-            brickAllocCounter[i] = null;
+            if (coarseColorUav[i].IsValid) { bindless.Retire(coarseColorUav[i]); coarseColorUav[i] = BindlessUav.Invalid; }
+            if (coarseColorSrv[i].IsValid) { bindless.Retire(coarseColorSrv[i]); coarseColorSrv[i] = BindlessSrv.Invalid; }
+            if (coarseColorTex[i] is not null) { bindless.RetireResource(coarseColorTex[i]); coarseColorTex[i] = null; }
 
-            if (brickColorUav[i].IsValid) { bindless.Free(brickColorUav[i]); brickColorUav[i] = BindlessUav.Invalid; }
-            if (brickColorSrv[i].IsValid) { bindless.Free(brickColorSrv[i]); brickColorSrv[i] = BindlessSrv.Invalid; }
-            brickColorAtlas[i]?.Dispose();
-            brickColorAtlas[i] = null;
-
-            if (brickDensityUav[i].IsValid) { bindless.Free(brickDensityUav[i]); brickDensityUav[i] = BindlessUav.Invalid; }
-            if (brickDensitySrv[i].IsValid) { bindless.Free(brickDensitySrv[i]); brickDensitySrv[i] = BindlessSrv.Invalid; }
-            brickDensityAtlas[i]?.Dispose();
-            brickDensityAtlas[i] = null;
-
-            if (coarseColorUav[i].IsValid) { bindless.Free(coarseColorUav[i]); coarseColorUav[i] = BindlessUav.Invalid; }
-            if (coarseColorSrv[i].IsValid) { bindless.Free(coarseColorSrv[i]); coarseColorSrv[i] = BindlessSrv.Invalid; }
-            coarseColorTex[i]?.Dispose();
-            coarseColorTex[i] = null;
-
-            if (coarseDensityUav[i].IsValid) { bindless.Free(coarseDensityUav[i]); coarseDensityUav[i] = BindlessUav.Invalid; }
-            if (coarseDensitySrv[i].IsValid) { bindless.Free(coarseDensitySrv[i]); coarseDensitySrv[i] = BindlessSrv.Invalid; }
-            coarseDensityTex[i]?.Dispose();
-            coarseDensityTex[i] = null;
+            if (coarseDensityUav[i].IsValid) { bindless.Retire(coarseDensityUav[i]); coarseDensityUav[i] = BindlessUav.Invalid; }
+            if (coarseDensitySrv[i].IsValid) { bindless.Retire(coarseDensitySrv[i]); coarseDensitySrv[i] = BindlessSrv.Invalid; }
+            if (coarseDensityTex[i] is not null) { bindless.RetireResource(coarseDensityTex[i]); coarseDensityTex[i] = null; }
 
             for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
             {
-                if (indirectionUavs[i, c].IsValid) { bindless.Free(indirectionUavs[i, c]); indirectionUavs[i, c] = BindlessUav.Invalid; }
-                if (indirectionSrvs[i, c].IsValid) { bindless.Free(indirectionSrvs[i, c]); indirectionSrvs[i, c] = BindlessSrv.Invalid; }
-                indirectionGrids[i, c]?.Dispose();
-                indirectionGrids[i, c] = null;
+                if (indirectionUavs[i, c].IsValid) { bindless.Retire(indirectionUavs[i, c]); indirectionUavs[i, c] = BindlessUav.Invalid; }
+                if (indirectionSrvs[i, c].IsValid) { bindless.Retire(indirectionSrvs[i, c]); indirectionSrvs[i, c] = BindlessSrv.Invalid; }
+                if (indirectionGrids[i, c] is not null) { bindless.RetireResource(indirectionGrids[i, c]); indirectionGrids[i, c] = null; }
             }
         }
 
-        if (weatherMapUav.IsValid) { bindless.Free(weatherMapUav); weatherMapUav = BindlessUav.Invalid; }
-        if (weatherMapSrv.IsValid) { bindless.Free(weatherMapSrv); weatherMapSrv = BindlessSrv.Invalid; }
-        weatherMapTex?.Dispose();
-        weatherMapTex = null;
+        if (weatherMapUav.IsValid) { bindless.Retire(weatherMapUav); weatherMapUav = BindlessUav.Invalid; }
+        if (weatherMapSrv.IsValid) { bindless.Retire(weatherMapSrv); weatherMapSrv = BindlessSrv.Invalid; }
+        if (weatherMapTex is not null) { bindless.RetireResource(weatherMapTex); weatherMapTex = null; }
 
-        if (detailNoiseUav.IsValid) { bindless.Free(detailNoiseUav); detailNoiseUav = BindlessUav.Invalid; }
-        if (detailNoiseSrv.IsValid) { bindless.Free(detailNoiseSrv); detailNoiseSrv = BindlessSrv.Invalid; }
-        detailNoiseTex?.Dispose();
-        detailNoiseTex = null;
+        if (detailNoiseUav.IsValid) { bindless.Retire(detailNoiseUav); detailNoiseUav = BindlessUav.Invalid; }
+        if (detailNoiseSrv.IsValid) { bindless.Retire(detailNoiseSrv); detailNoiseSrv = BindlessSrv.Invalid; }
+        if (detailNoiseTex is not null) { bindless.RetireResource(detailNoiseTex); detailNoiseTex = null; }
 
-        if (shapeNoiseUav.IsValid) { bindless.Free(shapeNoiseUav); shapeNoiseUav = BindlessUav.Invalid; }
-        if (shapeNoiseSrv.IsValid) { bindless.Free(shapeNoiseSrv); shapeNoiseSrv = BindlessSrv.Invalid; }
-        shapeNoiseTex?.Dispose();
-        shapeNoiseTex = null;
+        if (shapeNoiseUav.IsValid) { bindless.Retire(shapeNoiseUav); shapeNoiseUav = BindlessUav.Invalid; }
+        if (shapeNoiseSrv.IsValid) { bindless.Retire(shapeNoiseSrv); shapeNoiseSrv = BindlessSrv.Invalid; }
+        if (shapeNoiseTex is not null) { bindless.RetireResource(shapeNoiseTex); shapeNoiseTex = null; }
 
-        if (wrapSampler.IsValid) { bindless.Free(wrapSampler); wrapSampler = BindlessSampler.Invalid; }
-        if (clampSampler.IsValid) { bindless.Free(clampSampler); clampSampler = BindlessSampler.Invalid; }
+        if (wrapSampler.IsValid) { bindless.Retire(wrapSampler); wrapSampler = BindlessSampler.Invalid; }
+        if (clampSampler.IsValid) { bindless.Retire(clampSampler); clampSampler = BindlessSampler.Invalid; }
 
-        dispatchIndirectSig?.Dispose();
+        bindless.RetireResource(dispatchIndirectSig);
         lock (resolveBricksPsoLock)
         {
-            resolveBricksPso?.Dispose();
-            resolveBricksPso = null;
+            if (resolveBricksPso is not null)
+            {
+                bindless.RetireResource(resolveBricksPso);
+                resolveBricksPso = null;
+            }
         }
-        resolveNoBricksPso?.Dispose();
-        temporalPso?.Dispose();
+        bindless.RetireResource(resolveNoBricksPso);
+        bindless.RetireResource(temporalPso);
         lock (marchBricksPsoLock)
         {
-            marchBricksPso?.Dispose();
-            marchBricksPso = null;
+            if (marchBricksPso is not null)
+            {
+                bindless.RetireResource(marchBricksPso);
+                marchBricksPso = null;
+            }
         }
-        marchNoBricksPso?.Dispose();
-        fluidMarchPso?.Dispose();
-        fillAllocatedBricksPso?.Dispose();
-        allocateBricksPso?.Dispose();
-        clearIndirectionPso?.Dispose();
-        weatherMapPso?.Dispose();
-        cloudNoisePso?.Dispose();
+        bindless.RetireResource(marchNoBricksPso);
+        bindless.RetireResource(fluidMarchPso);
+        bindless.RetireResource(fillAllocatedBricksPso);
+        bindless.RetireResource(allocateBricksPso);
+        bindless.RetireResource(clearIndirectionPso);
+        bindless.RetireResource(weatherMapPso);
+        bindless.RetireResource(cloudNoisePso);
 
-        ownedBlueNoise?.Dispose();
+        bindless.RetireResource(ownedBlueNoise);
     }
 
     [StructLayout(LayoutKind.Sequential)]

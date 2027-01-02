@@ -336,7 +336,7 @@ public sealed class VersePortalTests
         var clippedSpot = SampleHdr(hdrPixels, w, 166, 110);
         Assert.True(clippedSpot.Z > clippedSpot.Y && clippedSpot.Y < 0.25f, $"Expected front-of-portal Verse 1 geometry clipped, got {clippedSpot}");
 
-        // (6) Straddling camera (camPos.z = 0.10 < nearPlane = 0.25) produces valid VerseId=1 NearCap=255 frame with zero flash.
+        // (6) Straddling camera (camPos.z = 0.10 < nearPlane = 0.25) produces valid VerseId=1 PortalSlot=1 frame with zero flash.
         var straddleCamPos = new Vector3(0f, 0f, 0.10f);
         var straddleView = Matrix4x4.CreateLookAt(straddleCamPos, new Vector3(0f, 0f, -5f), Vector3.UnitY);
         var straddleViewProj = straddleView * proj;
@@ -348,7 +348,7 @@ public sealed class VersePortalTests
         var straddleHdr = ReadRgba16F(straddleHdrReadback, hdrFootprint, (int)w, (int)h);
         var straddleVerse = ReadRg8UInt(straddleVerseReadback, verseFootprint, (int)w, (int)h);
         var straddleCenterVerse = SampleVerse(straddleVerse, w, 128, 128);
-        Assert.Equal((1, 255), straddleCenterVerse);
+        Assert.Equal((1, 1), straddleCenterVerse);
         var straddleCenterColor = SampleHdr(straddleHdr, w, 128, 128);
         Assert.True(float.IsFinite(straddleCenterColor.X) && straddleCenterColor.Length() > 0.02f, $"Expected valid non-blank straddling pixel, got {straddleCenterColor}");
 
@@ -386,7 +386,7 @@ public sealed class VersePortalTests
         var deepOccColor = SampleHdr(straddleNearHdr, w, 68, 128);
         Assert.True(deepOccColor.X > deepOccColor.Y * 2.0f && deepOccColor.X > deepOccColor.Z * 2.0f,
             $"Expected near-plane Verse 0 occluder to survive NearCapPs at (68,128), got {deepOccColor}");
-        Assert.Equal((1, 255), SampleVerse(straddleNearVerse, w, 180, 128));
+        Assert.Equal((1, 1), SampleVerse(straddleNearVerse, w, 180, 128));
 
         // (6d) Exact plane crossing (camPos.z == 0.0, dot == 0) produces zero flash.
         var zeroPlaneCamPos = Vector3.Zero;
@@ -397,7 +397,7 @@ public sealed class VersePortalTests
         RenderFrame(0u, zeroPlaneCamPos, zeroPlaneViewProj, zeroPlaneInvViewProj, [portal], 0u, runVolumetrics: false, straddleZeroHdrReadback, straddleZeroVerseReadback);
         var straddleZeroHdr = ReadRgba16F(straddleZeroHdrReadback, hdrFootprint, (int)w, (int)h);
         var straddleZeroVerse = ReadRg8UInt(straddleZeroVerseReadback, verseFootprint, (int)w, (int)h);
-        Assert.Equal((1, 255), SampleVerse(straddleZeroVerse, w, 128, 128));
+        Assert.Equal((1, 1), SampleVerse(straddleZeroVerse, w, 128, 128));
         var zeroPlaneColor = SampleHdr(straddleZeroHdr, w, 128, 128);
         Assert.True(float.IsFinite(zeroPlaneColor.X) && zeroPlaneColor.Length() > 0.02f,
             $"Expected valid non-blank pixel right on portal plane (dot==0), got {zeroPlaneColor}");
@@ -714,7 +714,7 @@ public sealed class VersePortalTests
         Assert.True(clippedColor.Z > clippedColor.X && clippedColor.Y < 0.25f,
             $"Expected Verse 2 yellow front blocker clipped to violet sky at (128,112), got {clippedColor}");
 
-        // (2) Hop-1 straddling camera (camPos.z = 0.10): Portal B cleanly cuts through (1, 255) to center (2, 2) violet.
+        // (2) Hop-1 straddling camera (camPos.z = 0.10): Portal B cleanly cuts through (1, 1) to center (2, 2) violet.
         var straddleCamPos = new Vector3(0f, 0f, 0.10f);
         var straddleView = Matrix4x4.CreateLookAt(straddleCamPos, new Vector3(0f, 0f, -5f), Vector3.UnitY);
         var straddleViewProj = straddleView * proj;
@@ -729,7 +729,7 @@ public sealed class VersePortalTests
         RenderTwoHopFrame(straddleCamPos, straddleViewProj, straddleInvViewProj, [portalA, portalB], straddleHdrReadback, straddleVerseReadback, straddleItems);
         var straddleHdr = ReadRgba16F(straddleHdrReadback, hdrFootprint, (int)w, (int)h);
         var straddleVerse = ReadRg8UInt(straddleVerseReadback, verseFootprint, (int)w, (int)h);
-        Assert.Equal((1, 255), SampleVerse(straddleVerse, w, 32, 32));
+        Assert.Equal((1, 1), SampleVerse(straddleVerse, w, 32, 32));
         Assert.Equal((2, 2), SampleVerse(straddleVerse, w, 128, 128));
         var straddleCenterColor = SampleHdr(straddleHdr, w, 128, 128);
         Assert.True(straddleCenterColor.Z > straddleCenterColor.X && straddleCenterColor.X > straddleCenterColor.Y * 2.0f,

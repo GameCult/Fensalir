@@ -23,6 +23,7 @@ namespace Fensalir.D3D12;
 public sealed unsafe class SparseFluidPass : IDisposable
 {
     public const uint DefaultMaxVpls = 256;
+    public const int MaxInjectors = SparseFluidConstants.MaxInjectors;
     private const int MaxIndirPatchUpload = SparseFluidConstants.MaxBrickCap * 4;
     private const int MaxMacroPatchUpload = SparseFluidConstants.MaxBrickCap * 4;
 
@@ -31,17 +32,17 @@ public sealed unsafe class SparseFluidPass : IDisposable
     private readonly int frameCount;
     private readonly uint maxVpls;
 
-    private readonly ID3D12PipelineState? patchIndirPso;
-    private readonly ID3D12PipelineState? clearGridUintPso;
-    private readonly ID3D12PipelineState? clearBrickPso;
-    private readonly ID3D12PipelineState? solidVoxelizePso;
-    private readonly ID3D12PipelineState? injectPso;
-    private readonly ID3D12PipelineState? advectForcesPso;
-    private readonly ID3D12PipelineState? divergencePso;
-    private readonly ID3D12PipelineState? jacobiPso;
-    private readonly ID3D12PipelineState? projectPso;
-    private readonly ID3D12PipelineState? apronSyncPso;
-    private readonly ID3D12PipelineState? exportFlowCachePso;
+    private ID3D12PipelineState? patchIndirPso;
+    private ID3D12PipelineState? clearGridUintPso;
+    private ID3D12PipelineState? clearBrickPso;
+    private ID3D12PipelineState? solidVoxelizePso;
+    private ID3D12PipelineState? injectPso;
+    private ID3D12PipelineState? advectForcesPso;
+    private ID3D12PipelineState? divergencePso;
+    private ID3D12PipelineState? jacobiPso;
+    private ID3D12PipelineState? projectPso;
+    private ID3D12PipelineState? apronSyncPso;
+    private ID3D12PipelineState? exportFlowCachePso;
 
     private BindlessSampler linearClampSampler = BindlessSampler.Invalid;
 
@@ -88,8 +89,8 @@ public sealed unsafe class SparseFluidPass : IDisposable
     private D3D12TrackedResource? vplCountBuffer;
     private BindlessSrv vplCountSrv = BindlessSrv.Invalid;
     private BindlessUav vplCountUav = BindlessUav.Invalid;
-    private readonly ID3D12Resource? zeroCountUpload;
-    private readonly ID3D12Resource? zeroActivityUpload;
+    private ID3D12Resource? zeroCountUpload;
+    private ID3D12Resource? zeroActivityUpload;
 
     // Per-frame-slot upload buffers & SRVs
     private readonly ID3D12Resource?[] paramsBuffers;
@@ -123,6 +124,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
     private bool hasObservedResetEpoch;
     private uint lastResetEpoch;
     private bool flowCacheHasFluid = true;
+    private bool flowCacheNeedsClear = true;
     private uint lastActiveBrickCount;
     private bool disposed;
 
@@ -364,13 +366,14 @@ public sealed unsafe class SparseFluidPass : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         var sanitized = SparseFluidQualityBudgets.Sanitize(tier);
-        FreeTierAtlases();
+        RetireTierAtlases();
         AllocateTierAtlases(sanitized);
         Array.Clear(activityValidInSlot);
         Array.Clear(activityCountInSlot);
         lastActiveBrickCount = 0u;
         needsGpuReset = true;
         flowCacheHasFluid = true;
+        flowCacheNeedsClear = true;
     }
 
     /// <summary>
@@ -515,6 +518,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
             lastResetEpoch = manager.ResetEpoch;
             hasObservedResetEpoch = true;
             needsGpuReset = true;
+            flowCacheNeedsClear = true;
         }
         else if (manager.ResetEpoch != lastResetEpoch)
         {
@@ -523,6 +527,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
             Array.Clear(activityCountInSlot);
             needsGpuReset = true;
             flowCacheHasFluid = true;
+            flowCacheNeedsClear = true;
         }
 
         var indirPatches = manager.IndirectionPatches;
@@ -680,14 +685,13 @@ public sealed unsafe class SparseFluidPass : IDisposable
         // Early out when empty or paused (simDt <= 1e-5)
         if (!willSolve)
         {
-            var shouldFlushFlow = activeBricks <= 0
-                && flowCacheHasFluid
-                && float.IsFinite(simDt)
-                && simDt > 1e-5f;
+            var shouldFlushFlow = flowCacheNeedsClear
+                || (activeBricks <= 0 && flowCacheHasFluid && float.IsFinite(simDt) && simDt > 1e-5f);
             if (shouldFlushFlow)
             {
                 RecordExportFlowCache(commandList, frameSlotIndex);
                 flowCacheHasFluid = false;
+                flowCacheNeedsClear = false;
             }
 
             RestoreAllToCommon(commandList, frameSlotIndex);
@@ -882,6 +886,7 @@ public sealed unsafe class SparseFluidPass : IDisposable
         // Pass 10: FluidExportFlowCache (projects vel[0] -> 64x24x64 flow cache)
         RecordExportFlowCache(commandList, frameSlotIndex);
         flowCacheHasFluid = true;
+        flowCacheNeedsClear = false;
 
         // Copy activity buffer into this FrameRing slot's readback buffer (non-stalling; consumed on next wrap)
         activityBuffers[frameSlotIndex]!.Transition(commandList, ResourceStates.CopySource);
@@ -989,15 +994,15 @@ public sealed unsafe class SparseFluidPass : IDisposable
         pressureReadIdx = 0;
     }
 
-    private void FreeTierAtlases()
+    private void RetireTierAtlases()
     {
         for (var i = 0; i < 2; i++)
         {
-            FreeTex3D(ref scalarTex[i], ref scalarSrvs[i], ref scalarUavs[i]);
-            FreeTex3D(ref velTex[i], ref velSrvs[i], ref velUavs[i]);
-            FreeTex3D(ref pressureTex[i], ref pressureSrvs[i], ref pressureUavs[i]);
+            RetireTex3D(ref scalarTex[i], ref scalarSrvs[i], ref scalarUavs[i]);
+            RetireTex3D(ref velTex[i], ref velSrvs[i], ref velUavs[i]);
+            RetireTex3D(ref pressureTex[i], ref pressureSrvs[i], ref pressureUavs[i]);
         }
-        FreeTex3D(ref divSolidTex, ref divSolidSrv, ref divSolidUav);
+        RetireTex3D(ref divSolidTex, ref divSolidSrv, ref divSolidUav);
     }
 
     private ID3D12PipelineState CreateComputePso(
@@ -1095,21 +1100,19 @@ public sealed unsafe class SparseFluidPass : IDisposable
         }
     }
 
-    private void FreeTex3D(ref D3D12TrackedResource? tex, ref BindlessSrv srv, ref BindlessUav uav)
+    private void RetireTex3D(ref D3D12TrackedResource? tex, ref BindlessSrv srv, ref BindlessUav uav)
     {
-        if (uav.IsValid) { bindless.Free(uav); uav = BindlessUav.Invalid; }
-        if (srv.IsValid) { bindless.Free(srv); srv = BindlessSrv.Invalid; }
-        tex?.Dispose();
-        tex = null;
+        if (uav.IsValid) { bindless.Retire(uav); uav = BindlessUav.Invalid; }
+        if (srv.IsValid) { bindless.Retire(srv); srv = BindlessSrv.Invalid; }
+        if (tex is not null) { bindless.RetireResource(tex); tex = null; }
     }
 
-    private void FreeUploadArray(ID3D12Resource?[] bufs, BindlessSrv[] srvs)
+    private void RetireUploadArray(ID3D12Resource?[] bufs, BindlessSrv[] srvs)
     {
         for (var i = 0; i < frameCount; i++)
         {
-            if (srvs[i].IsValid) { bindless.Free(srvs[i]); srvs[i] = BindlessSrv.Invalid; }
-            bufs[i]?.Dispose();
-            bufs[i] = null;
+            if (srvs[i].IsValid) { bindless.Retire(srvs[i]); srvs[i] = BindlessSrv.Invalid; }
+            if (bufs[i] is not null) { bindless.RetireResource(bufs[i]); bufs[i] = null; }
         }
     }
 
@@ -1121,60 +1124,56 @@ public sealed unsafe class SparseFluidPass : IDisposable
         }
         disposed = true;
 
-        FreeTierAtlases();
+        RetireTierAtlases();
 
         for (var lod = 0; lod < SparseFluidConstants.LodCount; lod++)
         {
-            FreeTex3D(ref indirTex[lod], ref indirSrvs[lod], ref indirUavs[lod]);
+            RetireTex3D(ref indirTex[lod], ref indirSrvs[lod], ref indirUavs[lod]);
         }
-        FreeTex3D(ref macroMaskTex, ref macroMaskSrv, ref macroMaskUav);
-        FreeTex3D(ref flowCacheTex, ref flowCacheSrv, ref flowCacheUav);
+        RetireTex3D(ref macroMaskTex, ref macroMaskSrv, ref macroMaskUav);
+        RetireTex3D(ref flowCacheTex, ref flowCacheSrv, ref flowCacheUav);
 
-        if (vplUav.IsValid) { bindless.Free(vplUav); vplUav = BindlessUav.Invalid; }
-        if (vplSrv.IsValid) { bindless.Free(vplSrv); vplSrv = BindlessSrv.Invalid; }
-        vplBuffer?.Dispose();
-        vplBuffer = null;
+        if (vplUav.IsValid) { bindless.Retire(vplUav); vplUav = BindlessUav.Invalid; }
+        if (vplSrv.IsValid) { bindless.Retire(vplSrv); vplSrv = BindlessSrv.Invalid; }
+        if (vplBuffer is not null) { bindless.RetireResource(vplBuffer); vplBuffer = null; }
 
-        if (vplCountUav.IsValid) { bindless.Free(vplCountUav); vplCountUav = BindlessUav.Invalid; }
-        if (vplCountSrv.IsValid) { bindless.Free(vplCountSrv); vplCountSrv = BindlessSrv.Invalid; }
-        vplCountBuffer?.Dispose();
-        vplCountBuffer = null;
+        if (vplCountUav.IsValid) { bindless.Retire(vplCountUav); vplCountUav = BindlessUav.Invalid; }
+        if (vplCountSrv.IsValid) { bindless.Retire(vplCountSrv); vplCountSrv = BindlessSrv.Invalid; }
+        if (vplCountBuffer is not null) { bindless.RetireResource(vplCountBuffer); vplCountBuffer = null; }
 
-        zeroCountUpload?.Dispose();
-        zeroActivityUpload?.Dispose();
+        if (zeroCountUpload is not null) { bindless.RetireResource(zeroCountUpload); zeroCountUpload = null; }
+        if (zeroActivityUpload is not null) { bindless.RetireResource(zeroActivityUpload); zeroActivityUpload = null; }
 
-        FreeUploadArray(paramsBuffers, paramsSrvs);
-        FreeUploadArray(brickMetaBuffers, brickMetaSrvs);
-        FreeUploadArray(activeBrickBuffers, activeBrickSrvs);
-        FreeUploadArray(dirtySolidBuffers, dirtySolidSrvs);
-        FreeUploadArray(newClearBuffers, newClearSrvs);
-        FreeUploadArray(injectorBuffers, injectorSrvs);
-        FreeUploadArray(solidObbBuffers, solidObbSrvs);
-        FreeUploadArray(indirPatchBuffers, indirPatchSrvs);
-        FreeUploadArray(macroPatchBuffers, macroPatchSrvs);
+        RetireUploadArray(paramsBuffers, paramsSrvs);
+        RetireUploadArray(brickMetaBuffers, brickMetaSrvs);
+        RetireUploadArray(activeBrickBuffers, activeBrickSrvs);
+        RetireUploadArray(dirtySolidBuffers, dirtySolidSrvs);
+        RetireUploadArray(newClearBuffers, newClearSrvs);
+        RetireUploadArray(injectorBuffers, injectorSrvs);
+        RetireUploadArray(solidObbBuffers, solidObbSrvs);
+        RetireUploadArray(indirPatchBuffers, indirPatchSrvs);
+        RetireUploadArray(macroPatchBuffers, macroPatchSrvs);
 
         for (var i = 0; i < frameCount; i++)
         {
-            if (activityUavs[i].IsValid) { bindless.Free(activityUavs[i]); activityUavs[i] = BindlessUav.Invalid; }
-            activityBuffers[i]?.Dispose();
-            activityBuffers[i] = null;
-            activityReadbackBuffers[i]?.Dispose();
-            activityReadbackBuffers[i] = null;
+            if (activityUavs[i].IsValid) { bindless.Retire(activityUavs[i]); activityUavs[i] = BindlessUav.Invalid; }
+            if (activityBuffers[i] is not null) { bindless.RetireResource(activityBuffers[i]); activityBuffers[i] = null; }
+            if (activityReadbackBuffers[i] is not null) { bindless.RetireResource(activityReadbackBuffers[i]); activityReadbackBuffers[i] = null; }
         }
 
-        if (linearClampSampler.IsValid) { bindless.Free(linearClampSampler); linearClampSampler = BindlessSampler.Invalid; }
+        if (linearClampSampler.IsValid) { bindless.Retire(linearClampSampler); linearClampSampler = BindlessSampler.Invalid; }
 
-        exportFlowCachePso?.Dispose();
-        apronSyncPso?.Dispose();
-        projectPso?.Dispose();
-        jacobiPso?.Dispose();
-        divergencePso?.Dispose();
-        advectForcesPso?.Dispose();
-        injectPso?.Dispose();
-        solidVoxelizePso?.Dispose();
-        clearBrickPso?.Dispose();
-        clearGridUintPso?.Dispose();
-        patchIndirPso?.Dispose();
+        if (exportFlowCachePso is not null) { bindless.RetireResource(exportFlowCachePso); exportFlowCachePso = null; }
+        if (apronSyncPso is not null) { bindless.RetireResource(apronSyncPso); apronSyncPso = null; }
+        if (projectPso is not null) { bindless.RetireResource(projectPso); projectPso = null; }
+        if (jacobiPso is not null) { bindless.RetireResource(jacobiPso); jacobiPso = null; }
+        if (divergencePso is not null) { bindless.RetireResource(divergencePso); divergencePso = null; }
+        if (advectForcesPso is not null) { bindless.RetireResource(advectForcesPso); advectForcesPso = null; }
+        if (injectPso is not null) { bindless.RetireResource(injectPso); injectPso = null; }
+        if (solidVoxelizePso is not null) { bindless.RetireResource(solidVoxelizePso); solidVoxelizePso = null; }
+        if (clearBrickPso is not null) { bindless.RetireResource(clearBrickPso); clearBrickPso = null; }
+        if (clearGridUintPso is not null) { bindless.RetireResource(clearGridUintPso); clearGridUintPso = null; }
+        if (patchIndirPso is not null) { bindless.RetireResource(patchIndirPso); patchIndirPso = null; }
     }
 
     [StructLayout(LayoutKind.Sequential)]

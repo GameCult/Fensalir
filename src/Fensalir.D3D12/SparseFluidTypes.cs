@@ -322,13 +322,16 @@ public struct SparseFluidInjectorGpu
         byte priority = 128,
         byte flags = 0)
     {
-        var dir = velDir.LengthSquared() > 1e-8f ? Vector3.Normalize(velDir) : Vector3.Zero;
+        var dir = SafeNormalizeDirection(velDir);
+        var safeRadius = (float.IsFinite(radius) && radius > 0f)
+            ? Math.Clamp(radius, 0.15f, 256.0f)
+            : 0f;
         return new SparseFluidInjectorGpu
         {
             PosAX = FiniteOrZero(posA.X),
             PosAY = FiniteOrZero(posA.Y),
             PosAZ = FiniteOrZero(posA.Z),
-            Radius = MathF.Max(0.15f, FiniteOrZero(radius)),
+            Radius = safeRadius,
             PosBX = FiniteOrZero(posB.X),
             PosBY = FiniteOrZero(posB.Y),
             PosBZ = FiniteOrZero(posB.Z),
@@ -349,6 +352,22 @@ public struct SparseFluidInjectorGpu
     }
 
     private static float FiniteOrZero(float v) => float.IsFinite(v) ? v : 0f;
+
+    private static Vector3 SafeNormalizeDirection(Vector3 v)
+    {
+        if (!float.IsFinite(v.X) || !float.IsFinite(v.Y) || !float.IsFinite(v.Z))
+        {
+            return Vector3.Zero;
+        }
+        var maxComp = MathF.Max(MathF.Abs(v.X), MathF.Max(MathF.Abs(v.Y), MathF.Abs(v.Z)));
+        if (maxComp <= 0f)
+        {
+            return Vector3.Zero;
+        }
+        var scaled = v / maxComp;
+        var lenSq = scaled.LengthSquared();
+        return (lenSq > 1e-12f && float.IsFinite(lenSq)) ? (scaled / MathF.Sqrt(lenSq)) : Vector3.Zero;
+    }
 }
 
 /// <summary>

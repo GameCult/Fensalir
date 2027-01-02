@@ -132,18 +132,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint tid : SV_G
         float pPZ = FetchNeighborPressure(meta, metas, pressureTex, atlasOrigin, local, int3(0, 0, 1), 5u, (mask7 & 32u) != 0u, pC);
 
         float3 gradP = 0.5f * invDx * float3(pPX - pNX, pPY - pNY, pPZ - pNZ);
-        float3 vProj = vIn.xyz - gradP;
-
-        if (any(isnan(vProj)) || any(isinf(vProj)))
-        {
-            vProj = float3(0.0f, 0.0f, 0.0f);
-        }
-
-        float vLen = length(vProj);
-        if (vLen > 120.0f)
-        {
-            vProj *= 120.0f / vLen;
-        }
+        float3 vProj = FluidSanitizeVelocity(vIn.xyz - gradP);
         velOut[texel] = float4(vProj, 0.0f);
 
         // Workgroup activity reduction + fused hot-sub-brick VPL centroid accumulation

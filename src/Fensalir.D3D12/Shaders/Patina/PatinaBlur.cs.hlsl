@@ -8,7 +8,7 @@ struct PatinaBlurParams
     int2 Axis;
     int Radius;
     int Factor;
-    uint OutChannels; // 1=Gray, 3=Color
+    uint OutChannels; // 1=Gray, 3=Color, 4=Color+Alpha
     uint HasConstSrc;
     float2 Pad0;
     float4 ConstSrc;
@@ -19,6 +19,10 @@ void PatinaBlurStoreDst(RWTexture2D<float4> dstTex, int2 pos, float4 v, uint out
     if (outCh == 1u)
     {
         dstTex[pos] = gray4(v.r);
+    }
+    else if (outCh == 4u)
+    {
+        dstTex[pos] = v;
     }
     else
     {

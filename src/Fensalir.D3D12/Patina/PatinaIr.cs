@@ -68,6 +68,13 @@ public sealed record PatinaIrNode(
     IReadOnlyDictionary<string, PatinaNodeRef> Inputs,
     int[]? Src = null);
 
+public sealed record PatinaOwnNodeDef(
+    string Name,
+    IReadOnlyDictionary<string, string> Inputs,
+    IReadOnlyDictionary<string, string> Outputs,
+    string Wgsl,
+    string WgslSha256);
+
 public sealed record PatinaIrDocument(
     int PatinaIrVersion,
     string Kind,
@@ -78,7 +85,8 @@ public sealed record PatinaIrDocument(
     IReadOnlyDictionary<string, PatinaNodeRef> Outputs,
     IReadOnlyDictionary<string, PatinaNodeRef> Names,
     IReadOnlyList<string>? AtlasFeeds = null,
-    bool AtlasFill = true);
+    bool AtlasFill = true,
+    IReadOnlyDictionary<string, PatinaOwnNodeDef>? Own = null);
 
 public sealed record PatinaLayerInfo(
     string Name,
@@ -115,6 +123,9 @@ public sealed record PatinaResolvedBinding(
 
 public sealed class PatinaGraph
 {
+    private static readonly IReadOnlyDictionary<string, PatinaOwnNodeDef> EmptyOwnNodes =
+        new Dictionary<string, PatinaOwnNodeDef>(StringComparer.Ordinal);
+
     public static readonly string[] CanonicalMaterialOutputs =
         ["albedo", "normal", "roughness", "metallic", "ao", "height"];
 
@@ -144,6 +155,7 @@ public sealed class PatinaGraph
     public IReadOnlyList<PatinaIrNode> Nodes => ExpandedDocument.Nodes;
     public IReadOnlyDictionary<string, PatinaNodeRef> Outputs => ExpandedDocument.Outputs;
     public IReadOnlyDictionary<string, PatinaNodeRef> Names => ExpandedDocument.Names;
+    public IReadOnlyDictionary<string, PatinaOwnNodeDef> OwnNodes => ExpandedDocument.Own ?? EmptyOwnNodes;
     public IReadOnlyDictionary<PatinaNodeRef, PatinaFieldType> OutputPortTypes { get; }
     public IReadOnlyDictionary<string, string> NodeKeys { get; }
     public PatinaMaterialInfo? Material { get; }
@@ -231,7 +243,7 @@ public sealed class PatinaGraph
                 inputKeys[portName] = srcKey + "." + inputRef.Port;
             }
 
-            keys[node.Id] = ComputeSingleNodeKey(node, inputKeys, doc.Seed, doc.Wrap, resolution);
+            keys[node.Id] = ComputeSingleNodeKey(node, inputKeys, doc.Seed, doc.Wrap, resolution, doc.Own);
         }
 
         return keys;
@@ -242,7 +254,8 @@ public sealed class PatinaGraph
         IReadOnlyDictionary<string, string> inputKeys,
         uint seed,
         bool wrap,
-        int resolution)
+        int resolution,
+        IReadOnlyDictionary<string, PatinaOwnNodeDef>? own = null)
     {
         var payload = new SortedDictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -254,6 +267,10 @@ public sealed class PatinaGraph
             ["version"] = node.Version,
             ["wrap"] = wrap,
         };
+        if (own is not null && own.TryGetValue(node.Type, out var ownDef))
+        {
+            payload["own_wgsl_sha256"] = ownDef.WgslSha256;
+        }
 
         var canonicalBytes = Encoding.UTF8.GetBytes(SerializeCanonical(payload));
         var hash = SHA256.HashData(canonicalBytes);
@@ -413,6 +430,8 @@ public sealed class PatinaGraph
             atlasFill = fillEl.GetBoolean();
         }
 
+        var ownNodes = ParseOwnDefinitions(root);
+
         if (!root.TryGetProperty("nodes", out var nodesEl) || nodesEl.ValueKind != JsonValueKind.Array)
         {
             throw new PatinaIrException("Patina IR 'nodes' must be an array.");
@@ -449,7 +468,7 @@ public sealed class PatinaGraph
             }
             var type = typeEl.GetString()!;
 
-            if (!PatinaNodeCatalog.IsKnownType(type))
+            if (!PatinaNodeCatalog.IsKnownType(type, ownNodes))
             {
                 throw new PatinaIrException(
                     $"Node '{id}' has unknown/unsupported type '{type}'.");
@@ -475,7 +494,7 @@ public sealed class PatinaGraph
                 }
             }
 
-            ValidateNodeParams(id, type, paramDict);
+            ValidateNodeParams(id, type, paramDict, ownNodes);
 
             var inputsDict = new Dictionary<string, PatinaNodeRef>(StringComparer.Ordinal);
             if (nodeEl.TryGetProperty("inputs", out var inputsEl))
@@ -508,7 +527,7 @@ public sealed class PatinaGraph
 
             if (PatinaNodeCatalog.IsBundle(type))
             {
-                defaultOutputsByBundle[id] = PatinaNodeCatalog.GetDefaultOutput(type);
+                defaultOutputsByBundle[id] = PatinaNodeCatalog.GetDefaultOutput(type, ownNodes);
             }
 
             nodes.Add(new PatinaIrNode(id, type, version, paramDict, inputsDict, src));
@@ -520,7 +539,80 @@ public sealed class PatinaGraph
         var outputs = ParseRefTable(root, "outputs", seenIds, defaultOutputsByBundle, requireExplicitPort: true);
         var names = ParseRefTable(root, "names", seenIds, defaultOutputsByBundle, requireExplicitPort: false);
 
-        return new PatinaIrDocument(irVer, kind, seed, wrap, tile, nodes, outputs, names, atlasFeeds, atlasFill);
+        return new PatinaIrDocument(irVer, kind, seed, wrap, tile, nodes, outputs, names, atlasFeeds, atlasFill, ownNodes);
+    }
+
+    private static IReadOnlyDictionary<string, PatinaOwnNodeDef>? ParseOwnDefinitions(JsonElement root)
+    {
+        if (!root.TryGetProperty("own", out var ownEl))
+        {
+            return null;
+        }
+        if (ownEl.ValueKind != JsonValueKind.Object)
+        {
+            throw new PatinaIrException("Patina IR 'own' must be a JSON object.");
+        }
+
+        var defs = new Dictionary<string, PatinaOwnNodeDef>(StringComparer.Ordinal);
+        foreach (var prop in ownEl.EnumerateObject())
+        {
+            var name = prop.Name;
+            if (!name.StartsWith("own_", StringComparison.Ordinal))
+            {
+                throw new PatinaIrException($"Patina IR 'own' entry '{name}' must start with 'own_'.");
+            }
+            if (prop.Value.ValueKind != JsonValueKind.Object)
+            {
+                throw new PatinaIrException($"Patina IR 'own[\"{name}\"]' must be a JSON object.");
+            }
+            if (!prop.Value.TryGetProperty("wgsl", out var wgslEl) ||
+                wgslEl.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(wgslEl.GetString()))
+            {
+                throw new PatinaIrException($"Patina IR 'own[\"{name}\"]' must have a non-empty string 'wgsl'.");
+            }
+            var wgsl = wgslEl.GetString()!;
+
+            var inputs = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (prop.Value.TryGetProperty("inputs", out var inputsEl))
+            {
+                if (inputsEl.ValueKind != JsonValueKind.Object)
+                {
+                    throw new PatinaIrException($"Patina IR 'own[\"{name}\"].inputs' must be a JSON object.");
+                }
+                foreach (var inProp in inputsEl.EnumerateObject())
+                {
+                    if (inProp.Value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(inProp.Value.GetString()))
+                    {
+                        throw new PatinaIrException($"Patina IR 'own[\"{name}\"].inputs[\"{inProp.Name}\"]' must be a field kind string.");
+                    }
+                    inputs[inProp.Name] = inProp.Value.GetString()!;
+                }
+            }
+
+            if (!prop.Value.TryGetProperty("outputs", out var outputsEl) || outputsEl.ValueKind != JsonValueKind.Object)
+            {
+                throw new PatinaIrException($"Patina IR 'own[\"{name}\"].outputs' must be a JSON object.");
+            }
+            var outputs = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var outProp in outputsEl.EnumerateObject())
+            {
+                if (outProp.Value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(outProp.Value.GetString()))
+                {
+                    throw new PatinaIrException($"Patina IR 'own[\"{name}\"].outputs[\"{outProp.Name}\"]' must be a field kind string.");
+                }
+                outputs[outProp.Name] = outProp.Value.GetString()!;
+            }
+            if (outputs.Count == 0)
+            {
+                throw new PatinaIrException($"Patina IR 'own[\"{name}\"].outputs' must declare at least one output.");
+            }
+
+            var sha256 = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(wgsl)));
+            defs[name] = new PatinaOwnNodeDef(name, inputs, outputs, wgsl, sha256);
+        }
+
+        return defs;
     }
 
     private static Dictionary<string, PatinaNodeRef> ParseRefTable(
@@ -632,14 +724,18 @@ public sealed class PatinaGraph
         }
     }
 
-    private static void ValidateNodeParams(string nodeId, string nodeType, IReadOnlyDictionary<string, object?> paramDict)
+    private static void ValidateNodeParams(
+        string nodeId,
+        string nodeType,
+        IReadOnlyDictionary<string, object?> paramDict,
+        IReadOnlyDictionary<string, PatinaOwnNodeDef>? own = null)
     {
         if (PatinaNodeCatalog.IsBundle(nodeType))
         {
             return;
         }
 
-        var decl = PatinaNodeCatalog.GetDecl(nodeType);
+        var decl = PatinaNodeCatalog.GetDecl(nodeType, own);
         foreach (var (paramName, val) in paramDict)
         {
             if (!decl.ParamsByName.TryGetValue(paramName, out var pDecl))
@@ -709,8 +805,63 @@ public sealed class PatinaGraph
                     }
                     break;
                 }
+                case "ColorStops":
+                {
+                    if (val is not IReadOnlyList<object?> stops || stops.Count == 0 || stops.Count > 16)
+                    {
+                        throw new PatinaIrException(
+                            $"Node '{nodeId}' (type '{nodeType}'): ColorStops '{paramName}' must be an array of 1..16 stops.");
+                    }
+                    for (var i = 0; i < stops.Count; i++)
+                    {
+                        if (stops[i] is not IReadOnlyList<object?> stop)
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): ColorStops '{paramName}[{i}]' must be an array.");
+                        }
+                        double pos;
+                        if (stop.Count == 4)
+                        {
+                            pos = AsFiniteFloat(stop[0], nodeId, nodeType, $"{paramName}[{i}][0]");
+                            _ = AsFiniteFloat(stop[1], nodeId, nodeType, $"{paramName}[{i}][1]");
+                            _ = AsFiniteFloat(stop[2], nodeId, nodeType, $"{paramName}[{i}][2]");
+                            _ = AsFiniteFloat(stop[3], nodeId, nodeType, $"{paramName}[{i}][3]");
+                        }
+                        else if (stop.Count == 2 && stop[1] is IReadOnlyList<object?> rgb && rgb.Count == 3)
+                        {
+                            pos = AsFiniteFloat(stop[0], nodeId, nodeType, $"{paramName}[{i}][0]");
+                            _ = AsFiniteFloat(rgb[0], nodeId, nodeType, $"{paramName}[{i}][1][0]");
+                            _ = AsFiniteFloat(rgb[1], nodeId, nodeType, $"{paramName}[{i}][1][1]");
+                            _ = AsFiniteFloat(rgb[2], nodeId, nodeType, $"{paramName}[{i}][1][2]");
+                        }
+                        else
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): ColorStops '{paramName}[{i}]' must be [pos, r, g, b] or [pos, [r, g, b]].");
+                        }
+                        if ((pDecl.Min.HasValue && pos < pDecl.Min.Value) ||
+                            (pDecl.Max.HasValue && pos > pDecl.Max.Value))
+                        {
+                            throw new PatinaIrException(
+                                $"Node '{nodeId}' (type '{nodeType}'): ColorStops '{paramName}[{i}].pos' value {pos} is outside [{pDecl.Min}, {pDecl.Max}].");
+                        }
+                    }
+                    break;
+                }
             }
         }
+    }
+
+    internal static float AsFiniteFloat(object? val, string nodeId, string nodeType, string paramName)
+    {
+        var d = AsFiniteDouble(val, nodeId, nodeType, paramName);
+        var f = (float)d;
+        if (!float.IsFinite(f))
+        {
+            throw new PatinaIrException(
+                $"Node '{nodeId}' (type '{nodeType}'): parameter '{paramName}' value {d} overflows finite float32.");
+        }
+        return f;
     }
 
     internal static double AsFiniteDouble(object? val, string nodeId, string nodeType, string paramName)
@@ -842,8 +993,8 @@ public sealed class PatinaGraph
         var portTypes = new Dictionary<PatinaNodeRef, PatinaFieldType>();
         foreach (var node in doc.Nodes)
         {
-            ValidateNodeParams(node.Id, node.Type, node.Params);
-            var decl = PatinaNodeCatalog.GetDecl(node.Type);
+            ValidateNodeParams(node.Id, node.Type, node.Params, doc.Own);
+            var decl = PatinaNodeCatalog.GetDecl(node.Type, doc.Own);
             var resolvedInputs = new Dictionary<string, PatinaFieldType>(StringComparer.Ordinal);
 
             foreach (var reqInput in decl.RequiredInputs)
@@ -1033,7 +1184,7 @@ public sealed class PatinaGraph
                     $"PatinaParamBinding '{binding.Name}': target node '{targetNodeId}' not found in expanded graph.");
             }
 
-            var decl = PatinaNodeCatalog.GetDecl(targetNode.Type);
+            var decl = PatinaNodeCatalog.GetDecl(targetNode.Type, expandedDoc.Own);
             if (!decl.ParamsByName.TryGetValue(paramName, out var pDecl))
             {
                 var availParams = decl.Params.Count > 0 ? string.Join(", ", decl.Params.Select(p => p.Name)) : "<none>";
@@ -1240,7 +1391,7 @@ internal static class PatinaStackExpander
 
         string Emit(string nid, string typ, Dictionary<string, object?> paramDict, Dictionary<string, PatinaNodeRef?> inputs)
         {
-            var decl = PatinaNodeCatalog.GetDecl(typ);
+            var decl = PatinaNodeCatalog.GetDecl(typ, doc.Own);
             var cleanInputs = new Dictionary<string, PatinaNodeRef>(StringComparer.Ordinal);
             foreach (var (k, v) in inputs)
             {
@@ -1944,22 +2095,38 @@ internal static class PatinaNodeCatalog
 
     public static bool IsBundle(string type) => Bundles.Contains(type);
 
-    public static bool IsKnownType(string type) => Bundles.Contains(type) || Decls.ContainsKey(type);
+    public static bool IsKnownType(string type, IReadOnlyDictionary<string, PatinaOwnNodeDef>? own = null) =>
+        Bundles.Contains(type) || Decls.ContainsKey(type) || (own is not null && own.ContainsKey(type));
 
-    public static string GetDefaultOutput(string type) => type switch
+    public static string GetDefaultOutput(string type, IReadOnlyDictionary<string, PatinaOwnNodeDef>? own = null)
     {
-        "surface" => "out",
-        "layer" => "stack",
-        "below" => "out",
-        "material" => "albedo",
-        _ => Decls.TryGetValue(type, out var d) ? d.DefaultOutput : "out",
-    };
+        if (type is "surface" or "below") return "out";
+        if (type == "layer") return "stack";
+        if (type == "material") return "albedo";
+        if (Decls.TryGetValue(type, out var d)) return d.DefaultOutput;
+        if (own is not null && own.TryGetValue(type, out var ownDef)) return ownDef.Outputs.Keys.First();
+        return "out";
+    }
 
-    public static PatinaNodeDecl GetDecl(string type)
+    public static PatinaNodeDecl GetDecl(string type, IReadOnlyDictionary<string, PatinaOwnNodeDef>? own = null)
     {
         if (Decls.TryGetValue(type, out var decl))
         {
             return decl;
+        }
+        if (own is not null && own.TryGetValue(type, out var ownDef))
+        {
+            return new PatinaNodeDecl(
+                ownDef.Name,
+                version: 1,
+                ownDef.Outputs.Keys.First(),
+                ownDef.Inputs,
+                new Dictionary<string, string>(StringComparer.Ordinal),
+                ownDef.Outputs,
+                [
+                    new PatinaParamDecl("numbers", "Numbers", null, null, null),
+                    new PatinaParamDecl("seed", "Seed", 0.0, 4294967295.0, null),
+                ]);
         }
         throw new PatinaIrException($"Unknown/unsupported Patina node type '{type}'.");
     }

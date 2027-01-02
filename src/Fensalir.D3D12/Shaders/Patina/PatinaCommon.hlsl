@@ -15,7 +15,7 @@ struct PatinaCtxGpu
     uint Pad0;
 };
 
-// 17 DWORDs <= 32 DWORD bindless root constant budget.
+// 23 DWORDs <= 32 DWORD bindless root constant budget.
 struct PatinaRootConstants
 {
     uint CtxSrv;
@@ -35,6 +35,12 @@ struct PatinaRootConstants
     uint OutputUav4;
     uint OutputUav5;
     uint OutputUav6;
+    uint OutputUav7;
+    uint OutputUav8;
+    uint OutputUav9;
+    uint OutputUav10;
+    uint OutputUav11;
+    uint OutputUav12;
 };
 
 #ifndef PATINA_CUSTOM_ROOT_CONSTANTS
@@ -115,6 +121,21 @@ int wrap_coord_y_p2(int p, int n)
 int wrap_delta_y(int d, int n)
 {
     return wrap_delta(d, n);
+}
+
+float stamp_home_y(float y, float moved, float n)
+{
+    return y;
+}
+
+float stamp_home_x(float x, float moved, float n)
+{
+    return x;
+}
+
+float2 stamp_home(float2 at, float2 moved, float2 n)
+{
+    return float2(stamp_home_x(at.x, moved.x, n.x), stamp_home_y(at.y, moved.y, n.y));
 }
 
 int2 wrap_coord2(int2 p, int2 n)

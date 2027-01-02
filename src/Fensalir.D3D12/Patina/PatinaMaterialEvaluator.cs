@@ -13,9 +13,18 @@ namespace Fensalir.D3D12.Patina;
 /// caches clean subgraphs per material instance, packs PBR outputs into mip-chained
 /// D3D12 textures, and applies optional localized mesh-map weathering.
 /// </summary>
-public sealed unsafe class PatinaMaterialEvaluator : IDisposable
+public sealed unsafe partial class PatinaMaterialEvaluator : IDisposable
 {
     private const int DefaultUploadRingBytes = 4 * 1024 * 1024;
+
+    private delegate void PatinaStepHandler(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        PatinaMaterialInstance instance,
+        PatinaPlan plan,
+        PatinaIrNode node,
+        Dictionary<string, ResolvedInput> inputs,
+        Dictionary<string, ResolvedOutput> outputs);
 
     private readonly ID3D12Device device;
     private readonly BindlessHeap bindless;
@@ -23,6 +32,9 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
     private readonly FrameSlice[] frameSlices;
     private readonly PatinaTexturePool texturePool;
     private readonly List<ID3D12PipelineState> psos = [];
+    private readonly Dictionary<string, PatinaStepHandler> stepHandlers = new(StringComparer.Ordinal);
+
+    internal static int RootConstantsSizeBytes => Unsafe.SizeOf<PatinaRootConstantsGpu>();
 
     private readonly ID3D12PipelineState mathPso;
     private readonly ID3D12PipelineState smoothstepPso;
@@ -57,6 +69,12 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
     private readonly ID3D12PipelineState histReducePso;
     private readonly ID3D12PipelineState histLevelPso;
     private readonly ID3D12PipelineState packAndWeatherPso;
+    private readonly ID3D12PipelineState jfaInitPso;
+    private readonly ID3D12PipelineState jfaStepPso;
+    private readonly ID3D12PipelineState masonryMarkPso;
+    private readonly ID3D12PipelineState stoneMarkPso;
+    private readonly ID3D12PipelineState masonryBoxPso;
+    private readonly ID3D12PipelineState exposurePso;
 
     private bool disposed;
 
@@ -140,6 +158,17 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             histReducePso = CreatePso(compiler, dir, "PatinaWeather.cs.hlsl", "HistReduce", "Patina.HistReduce");
             histLevelPso = CreatePso(compiler, dir, "PatinaWeather.cs.hlsl", "HistLevel", "Patina.HistLevel");
             packAndWeatherPso = CreatePso(compiler, dir, "PatinaPackAndWeather.cs.hlsl", "main", "Patina.PackAndWeather");
+
+            jfaInitPso = CreatePso(compiler, dir, "PatinaJfa.cs.hlsl", "JfaInit", "Patina.JfaInit");
+            jfaStepPso = CreatePso(compiler, dir, "PatinaJfa.cs.hlsl", "JfaStep", "Patina.JfaStep");
+            masonryMarkPso = CreatePso(compiler, dir, "PatinaPieceMark.cs.hlsl", "MasonryMark", "Patina.MasonryMark");
+            stoneMarkPso = CreatePso(compiler, dir, "PatinaPieceMark.cs.hlsl", "StoneMark", "Patina.StoneMark");
+            masonryBoxPso = CreatePso(compiler, dir, "PatinaPieceMark.cs.hlsl", "MasonryBox", "Patina.MasonryBox");
+            exposurePso = CreatePso(compiler, dir, "PatinaExposure.cs.hlsl", "Exposure", "Patina.Exposure");
+
+            RegisterFiltersHandlers(compiler, dir);
+            RegisterMasonryHandlers(compiler, dir);
+            RegisterOrganicAndPixelHandlers(compiler, dir);
         }
         catch
         {
@@ -147,6 +176,10 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             throw;
         }
     }
+
+    partial void RegisterFiltersHandlers(DxcShaderCompiler compiler, string dir);
+    partial void RegisterMasonryHandlers(DxcShaderCompiler compiler, string dir);
+    partial void RegisterOrganicAndPixelHandlers(DxcShaderCompiler compiler, string dir);
 
     public void BeginFrame(int frameSlotIndex)
     {
@@ -405,6 +438,12 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             outputsByPort[outp.PortName] = ResolveOutput(instance, transientSlots, res, outp);
         }
 
+        if (stepHandlers.TryGetValue(node.Type, out var handler))
+        {
+            handler(cmd, slice, instance, plan, node, inputsByPort, outputsByPort);
+            return;
+        }
+
         switch (node.Type)
         {
             case "const_gray":
@@ -560,7 +599,13 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
         uint output3 = BindlessUav.InvalidIndex,
         uint output4 = BindlessUav.InvalidIndex,
         uint output5 = BindlessUav.InvalidIndex,
-        uint output6 = BindlessUav.InvalidIndex)
+        uint output6 = BindlessUav.InvalidIndex,
+        uint output7 = BindlessUav.InvalidIndex,
+        uint output8 = BindlessUav.InvalidIndex,
+        uint output9 = BindlessUav.InvalidIndex,
+        uint output10 = BindlessUav.InvalidIndex,
+        uint output11 = BindlessUav.InvalidIndex,
+        uint output12 = BindlessUav.InvalidIndex)
         where TParams : unmanaged
     {
         var ctxSrv = slice.GetOrWriteCtx((uint)width, (uint)height, seed, wrap);
@@ -585,10 +630,16 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             OutputUav4 = output4,
             OutputUav5 = output5,
             OutputUav6 = output6,
+            OutputUav7 = output7,
+            OutputUav8 = output8,
+            OutputUav9 = output9,
+            OutputUav10 = output10,
+            OutputUav11 = output11,
+            OutputUav12 = output12,
         };
 
         cmd.SetPipelineState(pso);
-        cmd.SetComputeRoot32BitConstants(0, 17, &rc, 0);
+        cmd.SetComputeRoot32BitConstants(0, 23, &rc, 0);
         cmd.Dispatch(GetDispatchGroups(width), GetDispatchGroups(height), 1u);
     }
 
@@ -2210,41 +2261,368 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             (float)PatinaGraph.AsFiniteDouble(arr[2], node.Id, node.Type, $"{name}[2]"));
     }
 
-    private static Vector4[] ParseColorStops(PatinaIrNode node)
+    private static Vector4[] ParseColorStops(PatinaIrNode node, string paramName = "stops")
     {
-        if (!node.Params.TryGetValue("stops", out var raw) || raw is not IReadOnlyList<object?> list || list.Count == 0)
+        if (!node.Params.TryGetValue(paramName, out var raw) || raw is not IReadOnlyList<object?> list || list.Count == 0)
         {
-            return [new Vector4(0.0f, 0.0f, 0.0f, 0.0f), new Vector4(1.0f, 1.0f, 1.0f, 1.0f)];
+            throw new PatinaIrException(
+                $"Node '{node.Id}' (type '{node.Type}'): '{paramName}' must be a non-empty array of color stops.");
         }
 
         var stops = new List<Vector4>(list.Count);
-        foreach (var item in list)
+        for (var i = 0; i < list.Count; i++)
         {
-            if (item is IReadOnlyList<object?> arr)
+            if (list[i] is not IReadOnlyList<object?> arr)
             {
-                if (arr.Count == 4)
-                {
-                    stops.Add(new Vector4(
-                        (float)PatinaGraph.AsFiniteDouble(arr[0], node.Id, node.Type, "stops[].pos"),
-                        (float)PatinaGraph.AsFiniteDouble(arr[1], node.Id, node.Type, "stops[].r"),
-                        (float)PatinaGraph.AsFiniteDouble(arr[2], node.Id, node.Type, "stops[].g"),
-                        (float)PatinaGraph.AsFiniteDouble(arr[3], node.Id, node.Type, "stops[].b")));
-                }
-                else if (arr.Count == 2 && arr[1] is IReadOnlyList<object?> rgb && rgb.Count == 3)
-                {
-                    stops.Add(new Vector4(
-                        (float)PatinaGraph.AsFiniteDouble(arr[0], node.Id, node.Type, "stops[].pos"),
-                        (float)PatinaGraph.AsFiniteDouble(rgb[0], node.Id, node.Type, "stops[].r"),
-                        (float)PatinaGraph.AsFiniteDouble(rgb[1], node.Id, node.Type, "stops[].g"),
-                        (float)PatinaGraph.AsFiniteDouble(rgb[2], node.Id, node.Type, "stops[].b")));
-                }
+                throw new PatinaIrException(
+                    $"Node '{node.Id}' (type '{node.Type}'): '{paramName}[{i}]' must be an array.");
+            }
+
+            if (arr.Count == 4)
+            {
+                stops.Add(new Vector4(
+                    (float)PatinaGraph.AsFiniteDouble(arr[0], node.Id, node.Type, $"{paramName}[{i}].pos"),
+                    (float)PatinaGraph.AsFiniteDouble(arr[1], node.Id, node.Type, $"{paramName}[{i}].r"),
+                    (float)PatinaGraph.AsFiniteDouble(arr[2], node.Id, node.Type, $"{paramName}[{i}].g"),
+                    (float)PatinaGraph.AsFiniteDouble(arr[3], node.Id, node.Type, $"{paramName}[{i}].b")));
+            }
+            else if (arr.Count == 2 && arr[1] is IReadOnlyList<object?> rgb && rgb.Count == 3)
+            {
+                stops.Add(new Vector4(
+                    (float)PatinaGraph.AsFiniteDouble(arr[0], node.Id, node.Type, $"{paramName}[{i}].pos"),
+                    (float)PatinaGraph.AsFiniteDouble(rgb[0], node.Id, node.Type, $"{paramName}[{i}].r"),
+                    (float)PatinaGraph.AsFiniteDouble(rgb[1], node.Id, node.Type, $"{paramName}[{i}].g"),
+                    (float)PatinaGraph.AsFiniteDouble(rgb[2], node.Id, node.Type, $"{paramName}[{i}].b")));
+            }
+            else
+            {
+                throw new PatinaIrException(
+                    $"Node '{node.Id}' (type '{node.Type}'): '{paramName}[{i}]' must be [pos, r, g, b] or [pos, [r, g, b]].");
             }
         }
 
         stops.Sort((a, b) => a.X.CompareTo(b.X));
-        return stops.Count > 0
-            ? stops.ToArray()
-            : [new Vector4(0.0f, 0.0f, 0.0f, 0.0f), new Vector4(1.0f, 1.0f, 1.0f, 1.0f)];
+        return stops.ToArray();
+    }
+
+    internal static int[] JfaSteps(int n)
+    {
+        var steps = new List<int> { 1 };
+        for (var s = n / 2; s >= 1; s /= 2)
+        {
+            steps.Add(s);
+        }
+        if (n >= 4)
+        {
+            steps.Add(2);
+            steps.Add(1);
+        }
+        return steps.ToArray();
+    }
+
+    internal static int[] BoxSteps(int n)
+    {
+        var down = new List<int>();
+        var limit = Math.Max(n / 4, 1);
+        for (var k = 14; k >= 0; k--)
+        {
+            var s = 1 << k;
+            if (s <= limit)
+            {
+                down.Add(s);
+            }
+        }
+        var result = new int[down.Count * 2];
+        down.CopyTo(result, 0);
+        down.CopyTo(result, down.Count);
+        return result;
+    }
+
+    private PooledTex EmitJfa(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        uint seed,
+        bool wrap,
+        int resolution,
+        D3D12TrackedResource maskRes,
+        BindlessSrv maskSrv,
+        bool seedOff)
+    {
+        maskRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        var a = texturePool.Acquire(Format.R32G32_Float, resolution, resolution);
+        var b = texturePool.Acquire(Format.R32G32_Float, resolution, resolution);
+        try
+        {
+            TransitionForWrite(cmd, a.Resource);
+            var initP = new PatinaJfaParamsGpu { SeedOff = seedOff ? 1u : 0u };
+            DispatchCompute(
+                cmd, slice, jfaInitPso, resolution, resolution, seed, wrap, initP,
+                input0: maskSrv.Index,
+                output0: a.Uav.Index);
+
+            foreach (var step in JfaSteps(resolution))
+            {
+                a.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                TransitionForWrite(cmd, b.Resource);
+                var stepP = new PatinaJfaParamsGpu { Step = step };
+                DispatchCompute(
+                    cmd, slice, jfaStepPso, resolution, resolution, seed, wrap, stepP,
+                    input0: a.Srv.Index,
+                    output0: b.Uav.Index);
+                (a, b) = (b, a);
+            }
+
+            var result = a;
+            a = null;
+            return result;
+        }
+        finally
+        {
+            if (a is not null) texturePool.Release(a);
+            texturePool.Release(b);
+        }
+    }
+
+    private (PooledTex Near, PooledTex Reach) EmitNear(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        uint seed,
+        bool wrap,
+        int resolution,
+        D3D12TrackedResource piecesRes,
+        BindlessSrv piecesSrv,
+        bool box = true) =>
+        EmitMarkBoxAndJfa(cmd, slice, seed, wrap, resolution, piecesRes, piecesSrv, stoneMarkPso, box);
+
+    private (PooledTex Near, PooledTex Reach) EmitMeasure(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        uint seed,
+        bool wrap,
+        int resolution,
+        D3D12TrackedResource piecesRes,
+        BindlessSrv piecesSrv) =>
+        EmitMarkBoxAndJfa(cmd, slice, seed, wrap, resolution, piecesRes, piecesSrv, masonryMarkPso, box: true);
+
+    private (PooledTex Near, PooledTex Reach) EmitMarkBoxAndJfa(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        uint seed,
+        bool wrap,
+        int resolution,
+        D3D12TrackedResource piecesRes,
+        BindlessSrv piecesSrv,
+        ID3D12PipelineState markPso,
+        bool box)
+    {
+        piecesRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
+        var mask = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+        var a = texturePool.Acquire(Format.R32G32B32A32_Float, resolution, resolution);
+        var b = texturePool.Acquire(Format.R32G32B32A32_Float, resolution, resolution);
+        PooledTex? near = null;
+        try
+        {
+            TransitionForWrite(cmd, mask.Resource);
+            TransitionForWrite(cmd, a.Resource);
+            uint dummy = 0u;
+            DispatchCompute(
+                cmd, slice, markPso, resolution, resolution, seed, wrap, dummy,
+                input0: piecesSrv.Index,
+                output0: mask.Uav.Index,
+                output1: a.Uav.Index);
+
+            if (box)
+            {
+                foreach (var step in BoxSteps(resolution))
+                {
+                    a.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                    TransitionForWrite(cmd, b.Resource);
+                    var boxP = new PatinaPieceBoxParamsGpu { Step = step };
+                    DispatchCompute(
+                        cmd, slice, masonryBoxPso, resolution, resolution, seed, wrap, boxP,
+                        input0: piecesSrv.Index,
+                        input1: a.Srv.Index,
+                        output0: b.Uav.Index);
+                    (a, b) = (b, a);
+                }
+            }
+
+            near = EmitJfa(cmd, slice, seed, wrap, resolution, mask.Resource, mask.Srv, seedOff: false);
+            var nearRes = near;
+            var reachRes = a;
+            near = null;
+            a = null;
+            return (nearRes, reachRes);
+        }
+        finally
+        {
+            if (near is not null) texturePool.Release(near);
+            if (a is not null) texturePool.Release(a);
+            texturePool.Release(b);
+            texturePool.Release(mask);
+        }
+    }
+
+    private PooledTex EmitExposure(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        uint seed,
+        bool wrap,
+        int resolution,
+        D3D12TrackedResource inHeightRes,
+        BindlessSrv inHeightSrv,
+        D3D12TrackedResource softRes,
+        BindlessSrv softSrv,
+        ReadOnlySpan<(float SigmaTexels, float Strength)> steps)
+    {
+        if (steps.IsEmpty)
+        {
+            throw new ArgumentException("EmitExposure requires at least one step.", nameof(steps));
+        }
+
+        var around = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+        var cur = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+        var spare = texturePool.Acquire(Format.R32_Float, resolution, resolution);
+        try
+        {
+            softRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
+            var srcRes = inHeightRes;
+            var srcSrv = inHeightSrv;
+
+            for (var i = 0; i < steps.Length; i++)
+            {
+                var (sigmaTexels, strength) = steps[i];
+                var srcInput = new ResolvedInput(false, default, srcRes, srcSrv, PatinaFieldType.Gray);
+                EmitBlur(cmd, slice, seed, wrap, resolution, srcInput, around.Resource, around.Uav, Format.R32_Float, 1u, sigmaTexels);
+
+                srcRes.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                around.Resource.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                var dstTex = i == 0 ? cur : spare;
+                TransitionForWrite(cmd, dstTex.Resource);
+
+                var expP = new PatinaExposureParamsGpu { Strength = strength };
+                DispatchCompute(
+                    cmd, slice, exposurePso, resolution, resolution, seed, wrap, expP,
+                    input0: srcSrv.Index,
+                    input1: around.Srv.Index,
+                    input2: softSrv.Index,
+                    output0: dstTex.Uav.Index);
+
+                if (i > 0)
+                {
+                    (cur, spare) = (spare, cur);
+                }
+                srcRes = cur.Resource;
+                srcSrv = cur.Srv;
+            }
+
+            var result = cur;
+            cur = null;
+            return result;
+        }
+        finally
+        {
+            texturePool.Release(around);
+            if (cur is not null) texturePool.Release(cur);
+            texturePool.Release(spare);
+        }
+    }
+
+    internal BindlessSrv GetOrUploadLargeTableForTest<T>(
+        ID3D12GraphicsCommandList cmd,
+        int frameSlotIndex,
+        PatinaMaterialInstance instance,
+        string cacheKey,
+        Func<T[]> buildData)
+        where T : unmanaged =>
+        GetOrUploadLargeTable(cmd, frameSlices[frameSlotIndex], instance, cacheKey, buildData);
+
+    private BindlessSrv GetOrUploadLargeTable<T>(
+        ID3D12GraphicsCommandList cmd,
+        FrameSlice slice,
+        PatinaMaterialInstance instance,
+        string cacheKey,
+        Func<T[]> buildData)
+        where T : unmanaged
+    {
+        if (instance.LargeTableCache.TryGetValue(cacheKey, out var cached))
+        {
+            return cached.Srv;
+        }
+
+        var data = buildData();
+        if (data.Length == 0)
+        {
+            throw new InvalidOperationException($"Large table '{cacheKey}' cannot be empty.");
+        }
+
+        var stride = Unsafe.SizeOf<T>();
+        var byteSize = (long)data.Length * stride;
+        var uploadBytes = (ulong)byteSize;
+
+        var defaultRes = device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Buffer(uploadBytes),
+            ResourceStates.Common,
+            null);
+        defaultRes.Name = $"Fensalir.Patina.LargeTable.{cacheKey}";
+
+        ID3D12Resource? staging = null;
+        BindlessSrv srv = BindlessSrv.Invalid;
+        try
+        {
+            staging = device.CreateCommittedResource(
+                HeapType.Upload,
+                ResourceDescription.Buffer(uploadBytes),
+                ResourceStates.GenericRead,
+                null);
+            staging.Name = $"Fensalir.Patina.LargeTableStage.{cacheKey}";
+
+            var mapped = staging.Map<byte>(0);
+            MemoryMarshal.AsBytes(data.AsSpan()).CopyTo(new Span<byte>(mapped, (int)byteSize));
+            staging.Unmap(0, null);
+
+            cmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                defaultRes,
+                ResourceStates.Common,
+                ResourceStates.CopyDest));
+            cmd.CopyBufferRegion(defaultRes, 0, staging, 0, uploadBytes);
+            cmd.ResourceBarrier(ResourceBarrier.BarrierTransition(
+                defaultRes,
+                ResourceStates.CopyDest,
+                ResourceStates.NonPixelShaderResource));
+
+            srv = bindless.AllocateSrv(defaultRes, new ShaderResourceViewDescription
+            {
+                Format = Format.Unknown,
+                ViewDimension = ShaderResourceViewDimension.Buffer,
+                Shader4ComponentMapping = ShaderComponentMapping.Default,
+                Buffer = new BufferShaderResourceView
+                {
+                    FirstElement = 0,
+                    NumElements = (uint)data.Length,
+                    StructureByteStride = (uint)stride,
+                },
+            });
+
+            slice.TrackTransient(staging);
+            staging = null;
+
+            instance.LargeTableCache[cacheKey] = new PatinaMaterialInstance.CachedLargeTable
+            {
+                Resource = defaultRes,
+                Srv = srv,
+                ByteSize = byteSize,
+            };
+            return srv;
+        }
+        catch
+        {
+            bindless.Free(srv);
+            staging?.Dispose();
+            defaultRes.Dispose();
+            throw;
+        }
     }
 
     public void Dispose()
@@ -2390,6 +2768,7 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
         private readonly BindlessHeap bindless;
         private readonly Dictionary<(uint W, uint H, uint Seed, uint Wrap), BindlessSrv> ctxCache = new();
         private readonly List<BindlessSrv> transientSrvs = [];
+        private readonly List<ID3D12Resource> transientResources = [];
 
         public FrameSlice(ID3D12Device device, BindlessHeap bindless, int capacityBytes, string name)
         {
@@ -2472,6 +2851,12 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
             return srv;
         }
 
+        public void TrackTransient(ID3D12Resource resource)
+        {
+            ArgumentNullException.ThrowIfNull(resource);
+            transientResources.Add(resource);
+        }
+
         public void Reset(BindlessHeap heap)
         {
             foreach (var srv in transientSrvs)
@@ -2479,6 +2864,11 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
                 heap.Free(srv);
             }
             transientSrvs.Clear();
+            foreach (var res in transientResources)
+            {
+                res.Dispose();
+            }
+            transientResources.Clear();
             ctxCache.Clear();
             UploadRing.Reset();
         }
@@ -2511,6 +2901,39 @@ public sealed unsafe class PatinaMaterialEvaluator : IDisposable
         public uint OutputUav4;
         public uint OutputUav5;
         public uint OutputUav6;
+        public uint OutputUav7;
+        public uint OutputUav8;
+        public uint OutputUav9;
+        public uint OutputUav10;
+        public uint OutputUav11;
+        public uint OutputUav12;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PatinaJfaParamsGpu
+    {
+        public uint SeedOff;
+        public int Step;
+        public uint Pad0;
+        public uint Pad1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PatinaPieceBoxParamsGpu
+    {
+        public int Step;
+        public uint Pad0;
+        public uint Pad1;
+        public uint Pad2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PatinaExposureParamsGpu
+    {
+        public float Strength;
+        public uint Pad0;
+        public uint Pad1;
+        public uint Pad2;
     }
 
     [StructLayout(LayoutKind.Sequential)]

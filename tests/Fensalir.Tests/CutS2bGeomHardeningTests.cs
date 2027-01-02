@@ -44,6 +44,26 @@ public sealed class CutS2bGeomHardeningTests
 
     [Fact]
     [Trait("Category", "Cpu")]
+    public void ClodAssetLoader_RejectsCompressedBytesOverIntMaxValue()
+    {
+        var clodBytes = BuildSingleClusterClod(
+            version: 1,
+            headerMin: new Vector3(-2f, -2f, -2f),
+            headerMax: new Vector3(2f, 2f, 2f),
+            tileBounds: []);
+        // Patch PageTable[0].CompressedBytes (HeaderBytes(64) + 8 = 72) to > int.MaxValue
+        BinaryPrimitives.WriteUInt32LittleEndian(clodBytes.AsSpan(ClodAssetLoader.HeaderBytes + 8, 4), (uint)int.MaxValue + 1u);
+
+        Assert.Throws<InvalidDataException>(() =>
+            ClodAssetLoader.Open(new MemoryStream(clodBytes, writable: false)));
+
+        var craftedPage = new ClodPageDesc(64ul, (uint)int.MaxValue + 1u, 64u, 0u, 1, ClodAssetLoader.PageFlagCompressed, 0u, 0u);
+        Assert.Throws<InvalidDataException>(() =>
+            ClodAssetLoader.ReadAndVerifyPage(ReadOnlySpan<byte>.Empty, in craftedPage, 0, "crafted.clod"));
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
     public void ClodAsset_RandomAccessRead_ConcurrentMultiThreadPageReads()
     {
         const int pageCount = 8;
@@ -439,6 +459,169 @@ public sealed class CutS2bGeomHardeningTests
         {
             Assert.True(float.IsFinite(px[i]), $"Non-finite HDR component at index {i}: {px[i]}");
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void ClusterLodPass_FlushPendingPages_RespectsPendingReclaimCap_AndIncrementsFailureWhenAllPinned()
+    {
+        const uint w = 128;
+        const uint h = 128;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+
+        var camPos = new Vector3(0f, 0f, 4f);
+        var vp = Matrix4x4.CreateLookAt(camPos, Vector3.Zero, Vector3.UnitY) *
+                 PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1f, 0.1f, 100f);
+        var pxPerM = (float)h / (2f * MathF.Tan(30f * (MathF.PI / 180f)));
+
+        // Part A: PendingReclaimSlotCount cap prevents draining innocent dynamic pages across quarantine frames
+        using (var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount))
+        using (var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            MaxClusters = 8,
+            MaxPages = 8,
+            MaxGroupWords = 8,
+            EvictionGraceFrames = 0,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 3L * ClusterLodConstants.ClodPageBytes },
+        }))
+        using (var asset = ClodAssetLoader.Open(new MemoryStream(BuildMultiPageClod(4, compressPages: false, onlyFirstPinned: false), writable: false)))
+        {
+            var handle = clusterPass.RegisterAsset(asset);
+            clusterPass.QueuePageUpload(handle, 0, pinned: false);
+            clusterPass.QueuePageUpload(handle, 1, pinned: false);
+            clusterPass.QueuePageUpload(handle, 2, pinned: false);
+
+            RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            Assert.Equal(3, clusterPass.ResidentSlotCount);
+            Assert.Equal(0, clusterPass.FreeSlotCount);
+            Assert.Equal(0, clusterPass.EvictionCount);
+
+            // Queue 4th page (1 pending need -> pendingCap = 1): evicts 1 dynamic page into quarantine
+            clusterPass.QueuePageUpload(handle, 3, pinned: true);
+            RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            Assert.Equal(1, clusterPass.EvictionCount);
+            Assert.Equal(1, clusterPass.PendingReclaimSlotCount);
+
+            // Next frame while quarantine is still in flight: must NOT evict another dynamic page
+            RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            Assert.Equal(1, clusterPass.EvictionCount);
+            Assert.Equal(1, clusterPass.PendingReclaimSlotCount);
+
+            // Pump remaining frames until quarantined slot reclaims and page 3 stages cleanly
+            for (var i = 0; i < frameRing.FrameCount - 1; i++)
+            {
+                RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            }
+
+            Assert.Equal(1, clusterPass.EvictionCount);
+            Assert.Equal(0, clusterPass.PendingReclaimSlotCount);
+            Assert.Equal(3, clusterPass.ResidentSlotCount);
+            Assert.Equal(0, clusterPass.FailedPageReadCount);
+        }
+
+        // Part B: 100%-pinned pool drop increments FailedPageReadCount instead of silent drop
+        using (var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount))
+        using (var clusterPass = new ClusterLodPass(device, bindless, w, h, new ClusterLodPassOptions
+        {
+            FrameCount = frameRing.FrameCount,
+            MaxClusters = 8,
+            MaxPages = 8,
+            MaxGroupWords = 8,
+            PagePoolOptions = new ClusterPagePoolOptions { PoolBytes = 2L * ClusterLodConstants.ClodPageBytes },
+        }))
+        using (var asset = ClodAssetLoader.Open(new MemoryStream(BuildMultiPageClod(3, compressPages: false, onlyFirstPinned: false), writable: false)))
+        {
+            var handle = clusterPass.RegisterAsset(asset);
+            clusterPass.QueuePageUpload(handle, 0, pinned: true);
+            clusterPass.QueuePageUpload(handle, 1, pinned: true);
+            RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            Assert.Equal(2, clusterPass.PinnedSlotCount);
+            Assert.Equal(0, clusterPass.FreeSlotCount);
+
+            clusterPass.QueuePageUpload(handle, 2, pinned: true);
+            RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            Assert.Equal(1, clusterPass.FailedPageReadCount);
+
+            // Dropped cleanly; subsequent frame does not re-increment or spin
+            RenderClusterFrame(device, frameRing, pbrPass, clusterPass, vp, camPos, w, h, pxPerM, [new ClusterInstanceDesc(handle, Matrix4x4.Identity)]);
+            Assert.Equal(1, clusterPass.FailedPageReadCount);
+        }
+
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+    }
+
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void FireworksPass_EmitGenerationRace_DoesNotResetHighWaterMarkAfterNewEmit()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var fireworks = new FireworksPass(device, bindless, frameCount: frameRing.FrameCount, maxParticles: 256, maxEmitsPerFrame: 64);
+
+        var shortParticle = FireworksParticleGpu.CreatePrimaryStar(Vector3.Zero, Vector3.UnitY, maxLifeSec: 0.05f);
+        var longBatch = new FireworksParticleGpu[4];
+        for (var i = 0; i < longBatch.Length; i++)
+        {
+            longBatch[i] = FireworksParticleGpu.CreatePrimaryStar(Vector3.Zero, Vector3.UnitY * 5f, maxLifeSec: 2.0f);
+        }
+
+        // Frame 0 (slot 0): emit 1 short-lived particle (emitGeneration = 1)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fireworks.RecordStep(cmd, slot.Index, [shortParticle], deltaTime: 0.02f, simTime: 0.02f);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Frame 1 (slot 1): step past short-lived expiry -> aliveCount == 0 readback queued with emitGeneration = 1
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fireworks.RecordStep(cmd, slot.Index, ReadOnlySpan<FireworksParticleGpu>.Empty, deltaTime: 0.05f, simTime: 0.07f);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        // Frame 2 (slot 2): emit 4 long-lived particles before slot 1's 0-alive readback retires (emitGeneration = 2)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fireworks.RecordStep(cmd, slot.Index, longBatch, deltaTime: 0.02f, simTime: 0.09f);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+        Assert.Equal(5u, fireworks.HighWaterMark);
+        Assert.Equal(5u, fireworks.WriteCursor);
+
+        // Pump until slot 1 returns (frameRing.FrameCount frames from Frame 1) -> stale aliveCount==0 must NOT reset HighWaterMark
+        for (var i = 0; i < frameRing.FrameCount; i++)
+        {
+            var slot = frameRing.BeginFrame();
+            using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+            fireworks.RecordStep(cmd, slot.Index, ReadOnlySpan<FireworksParticleGpu>.Empty, deltaTime: 0.02f, simTime: 0.11f + i * 0.02f);
+            cmd.Close();
+            device.DirectQueue.ExecuteCommandList(cmd);
+            frameRing.EndFrame(device.DirectQueue);
+        }
+
+        device.WaitForIdle();
+        AssertNoDebugErrors(device);
+
+        Assert.Equal(5u, fireworks.HighWaterMark);
+        Assert.Equal(5u, fireworks.WriteCursor);
     }
 
     private static void SpinWaitUntil(Func<bool> condition, int timeoutMs)

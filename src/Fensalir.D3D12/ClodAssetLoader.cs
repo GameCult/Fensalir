@@ -1011,7 +1011,7 @@ public static class ClodAssetLoader
                 {
                     throw new InvalidDataException($"CLOD '{sourceName}' page {i} invalid UncompressedBytes {uncompBytes}.");
                 }
-                if (compBytes == 0 || (!isComp && compBytes != uncompBytes))
+                if (compBytes == 0 || compBytes > (uint)int.MaxValue || (!isComp && compBytes != uncompBytes))
                 {
                     throw new InvalidDataException($"CLOD '{sourceName}' page {i} invalid CompressedBytes {compBytes}.");
                 }
@@ -1298,6 +1298,10 @@ public static class ClodAssetLoader
 
     internal static byte[] ReadAndVerifyPage(Stream src, in ClodPageDesc page, int pageId, string sourceName)
     {
+        if (page.CompressedBytes > (uint)int.MaxValue || page.UncompressedBytes > (uint)int.MaxValue)
+        {
+            throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} byte count exceeds maximum supported size.");
+        }
         src.Position = (long)page.FileOffset;
         if (page.IsCompressed)
         {
@@ -1322,6 +1326,10 @@ public static class ClodAssetLoader
 
     internal static byte[] ReadAndVerifyPage(ReadOnlySpan<byte> fileBytes, in ClodPageDesc page, int pageId, string sourceName)
     {
+        if (page.CompressedBytes > (uint)int.MaxValue || page.UncompressedBytes > (uint)int.MaxValue || page.FileOffset > (ulong)int.MaxValue)
+        {
+            throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} size/offset exceeds memory bounds.");
+        }
         var byteCount = checked((int)page.CompressedBytes);
         var offset = checked((int)page.FileOffset);
         if ((ulong)offset + (ulong)byteCount > (ulong)fileBytes.Length)
@@ -1351,6 +1359,10 @@ public static class ClodAssetLoader
 
     internal static byte[] ReadAndVerifyPage(SafeFileHandle handle, in ClodPageDesc page, int pageId, string sourceName)
     {
+        if (page.CompressedBytes > (uint)int.MaxValue || page.UncompressedBytes > (uint)int.MaxValue || page.FileOffset > (ulong)long.MaxValue)
+        {
+            throw new InvalidDataException($"CLOD '{sourceName}' page {pageId} size/offset exceeds file bounds.");
+        }
         var offset = checked((long)page.FileOffset);
         if (page.IsCompressed)
         {

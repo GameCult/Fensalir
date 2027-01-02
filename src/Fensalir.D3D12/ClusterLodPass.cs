@@ -400,6 +400,9 @@ public sealed unsafe class ClusterLodPass : IDisposable
     public int PendingIoCount => streamer?.PendingIoCount ?? 0;
     public int DeferredUploadCount => deferredUploads.Count;
     public int FailedIoCount => streamer?.FailedIoCount ?? 0;
+    /// <summary>
+    /// Total synchronous page reads/uploads dropped due to I/O, corrupt data, disposal, or a 100%-pinned un-evictable pool.
+    /// </summary>
     public int FailedPageReadCount => failedPageReadCount;
     public long CandidateOverflowCount => candidateOverflowCount;
     public int EvictionCount => evictionCount;
@@ -662,6 +665,8 @@ public sealed unsafe class ClusterLodPass : IDisposable
         deferredUploads.Clear();
         deferredUploadSet.Clear();
         Array.Clear(feedbackSlotHasCopy);
+        Array.Clear(candidateCounterSlotHasCopy, 0, candidateCounterSlotHasCopy.Length);
+        candidateOverflowCount = 0;
 
         allocatedClusters = 0u;
         allocatedPages = 0u;
@@ -1326,7 +1331,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
                         ownedBytes = rec.Asset.ReadPage(req.PageId);
                         rawSpan = ownedBytes;
                     }
-                    catch (Exception ex) when (ex is InvalidDataException or IOException)
+                    catch (Exception ex) when (ex is InvalidDataException or IOException or ObjectDisposedException)
                     {
                         failedPageReadCount++;
                         continue;
@@ -1352,24 +1357,37 @@ public sealed unsafe class ClusterLodPass : IDisposable
                 }
                 else if (pagePool.FreeSlotCount == 0)
                 {
-                    var wDist = MathF.Max(0f, Vector3.Distance(camPosWorld, wCenter) - wRadius);
-                    if (pagePool.TryEvictBestCandidate(
-                            frameNumber,
-                            options.EvictionGraceFrames,
-                            hasCamera: true,
-                            camPosWorld,
-                            wDist,
-                            out var evictedAssetId,
-                            out var evictedPageId))
+                    var remainingPendingNeed = pendingPages.Count - i;
+                    var pendingCap = Math.Max(1, Math.Min(options.MaxUploadsPerFrame, remainingPendingNeed));
+                    if (pagePool.PendingReclaimSlotCount < pendingCap)
                     {
-                        var evictedRec = assets[evictedAssetId];
-                        pageResidentCpu[evictedRec.PageOffset + evictedPageId] = ClusterLodConstants.InvalidIndex;
-                        pageTableDirty = true;
-                        evictedRec.GroupBitsetDirty = true;
-                        evictionCount++;
-                        remaining.Add(req with { CachedBytes = ownedBytes });
+                        var wDist = MathF.Max(0f, Vector3.Distance(camPosWorld, wCenter) - wRadius);
+                        if (pagePool.TryEvictBestCandidate(
+                                frameNumber,
+                                options.EvictionGraceFrames,
+                                hasCamera: true,
+                                camPosWorld,
+                                wDist,
+                                out var evictedAssetId,
+                                out var evictedPageId))
+                        {
+                            var evictedRec = assets[evictedAssetId];
+                            pageResidentCpu[evictedRec.PageOffset + evictedPageId] = ClusterLodConstants.InvalidIndex;
+                            pageTableDirty = true;
+                            evictedRec.GroupBitsetDirty = true;
+                            evictionCount++;
+                            remaining.Add(req with { CachedBytes = ownedBytes });
+                        }
+                        else if (pagePool.PendingReclaimSlotCount > 0 || pagePool.DynamicSlotCount > 0)
+                        {
+                            remaining.Add(req with { CachedBytes = ownedBytes });
+                        }
+                        else
+                        {
+                            failedPageReadCount++;
+                        }
                     }
-                    else if (pagePool.PendingReclaimSlotCount > 0 || pagePool.DynamicSlotCount > 0)
+                    else
                     {
                         remaining.Add(req with { CachedBytes = ownedBytes });
                     }

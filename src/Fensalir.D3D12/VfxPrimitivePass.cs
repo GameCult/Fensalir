@@ -244,7 +244,9 @@ public sealed unsafe class VfxPrimitivePass : IDisposable
         var byteOffset = (nuint)baseOffset * (nuint)stride;
         var byteLength = (nuint)instances.Length * (nuint)stride;
         var buf = instanceBuffers[frameSlotIndex]!;
-        var mapped = (byte*)buf.Map<byte>(0);
+        void* mappedPtr = null;
+        buf.Map(0, new Vortice.Direct3D12.Range(0, 0), &mappedPtr);
+        var mapped = (byte*)mappedPtr;
         try
         {
             var dst = new Span<VfxPrimitiveInstanceGpu>(mapped + byteOffset, instances.Length);

@@ -262,7 +262,7 @@ void SampleDemHeightAndNormal(float2 worldXz, RigidDebrisStepParams p, out float
     float hU = SampleDemWorldHeight(worldXz + float2(0.0f, stepM), p);
     float3 grad = float3(hL - hR, 2.0f * stepM, hD - hU);
     float gradLenSq = dot(grad, grad);
-    n = (gradLenSq > 1e-8f && all(isfinite(grad)))
+    n = (isfinite(gradLenSq) && gradLenSq > 1e-8f && all(isfinite(grad)))
         ? grad * rsqrt(gradLenSq)
         : float3(0.0f, 1.0f, 0.0f);
 }
@@ -474,7 +474,7 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
 
     float dt = (isnan(p.DeltaTime) || isinf(p.DeltaTime)) ? 0.0f : clamp(p.DeltaTime, 0.0f, 0.1f);
     float maxLife = max(0.01f, st.MaxLife);
-    float age = st.Age + dt;
+    float age = st.PrevAge + dt;
     if (age >= maxLife)
     {
         st.Flags &= ~DEBRIS_FLAG_ACTIVE;

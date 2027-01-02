@@ -36,7 +36,7 @@ struct TerrainSurfaceParams
     float4 leafOriginSizeQuads; // x=leafOriginX, y=leafOriginZ, z=leafSize, w=leafQuads
     float4 neighborQuads;       // (-X, +X, -Z, +Z)
     float4 morphTexGutter;      // x=morphStart, y=morphInvRange, z=texSize(388), w=gutterCenter(2.5)
-    float4 demInfo;             // x=demMinY, y=demScaleSpan, z=demGridRes, w=mapSize
+    float4 demInfo;             // x=demMinY, y=demScaleSpan, z=mapSize, w=demGridRes
     float4 boundsAndFlags;      // x=heightMin, y=heightMax, z=hasDelta, w=hasLeadr
     uint4 srvFlags;             // x=isSion, y=baseDemSrv, z=deltaHeightSrv, w=deltaAlbedoSrv
     uint4 leadrAndShadow;       // x=leadrM1Srv, y=leadrM2Srv, z=shadowDataSrv, w=hasBaseDem
@@ -78,9 +78,9 @@ float sampleBaseDem(float2 worldXz, TerrainSurfaceParams tp)
     }
     Texture2D<float> baseDem = ResourceDescriptorHeap[tp.srvFlags.y];
     SamplerState clampSamp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
-    float mapSize = max(1.0f, tp.demInfo.w);
+    float mapSize = max(1.0f, tp.demInfo.z);
     float halfArena = mapSize * 0.5f;
-    float gridRes = max(2.0f, tp.demInfo.z);
+    float gridRes = max(2.0f, tp.demInfo.w);
     float maxIdx = gridRes - 1.0f;
     float2 clamped = clamp(worldXz, -halfArena, halfArena);
     float2 demUv = ((clamped + halfArena) / mapSize * maxIdx + 0.5f) / gridRes;
@@ -90,7 +90,7 @@ float sampleBaseDem(float2 worldXz, TerrainSurfaceParams tp)
 
 float sampleWorldHeight(float2 worldXz, TerrainSurfaceParams tp)
 {
-    float mapSize = max(1.0f, tp.demInfo.w);
+    float mapSize = max(1.0f, tp.demInfo.z);
     float halfArena = mapSize * 0.5f;
     float baseH = sampleBaseDem(worldXz, tp);
 
@@ -211,7 +211,9 @@ VsOut main(uint vertexId : SV_VertexID)
     float hR = sampleWorldHeight(worldXz + float2(nStep, 0.0f), tp);
     float hD = sampleWorldHeight(worldXz - float2(0.0f, nStep), tp);
     float hU = sampleWorldHeight(worldXz + float2(0.0f, nStep), tp);
-    float3 macroN = normalize(float3(hL - hR, 2.0f * nStep, hD - hU));
+    float3 macroRaw = float3(hL - hR, 2.0f * nStep, hD - hU);
+    float macroLen2 = dot(macroRaw, macroRaw);
+    float3 macroN = (macroLen2 > 1e-12f && isfinite(macroLen2)) ? (macroRaw * rsqrt(macroLen2)) : float3(0.0f, 1.0f, 0.0f);
 
     float4 clipPos = mul(float4(worldPos, 1.0f), cam.ViewProjJittered);
     float4 currClip = mul(float4(worldPos, 1.0f), cam.ViewProjUnjittered);

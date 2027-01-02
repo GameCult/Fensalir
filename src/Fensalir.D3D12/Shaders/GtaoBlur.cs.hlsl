@@ -11,12 +11,27 @@ struct GtaoBlurConstants
     int DirX;
     int DirY;
     float DepthSigma;
+    float ZNear;
+    float ZFar;
+    uint Pad0;
+    uint Pad1;
 };
 
 ConstantBuffer<GtaoBlurConstants> gRoot : register(b0);
 
 static const int BLUR_RADIUS = 3;
 static const float GAUSS[4] = { 0.2665f, 0.2130f, 0.1095f, 0.0442f };
+
+float LinearizeReverseZ(float rawDepth, float zNear, float zFar)
+{
+    if (!isfinite(rawDepth) || !isfinite(zNear) || !isfinite(zFar))
+    {
+        return zFar;
+    }
+    float denom = zNear + max(rawDepth, 0.0f) * (zFar - zNear);
+    float linZ = (zNear * zFar) / max(denom, 1e-6f);
+    return isfinite(linZ) ? linZ : zFar;
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
@@ -42,9 +57,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     int2 maxPx = int2(int(gRoot.Width) - 1, int(gRoot.Height) - 1);
     int2 dir = int2(gRoot.DirX, gRoot.DirY);
 
+    float linCenter = LinearizeReverseZ(centerDepth, gRoot.ZNear, gRoot.ZFar);
+    float relDenom = max(linCenter, 0.1f) * max(gRoot.DepthSigma, 1e-4f);
+
     float sum = centerAo * GAUSS[0];
     float weightSum = GAUSS[0];
-    float invSigma = 1.0f / max(gRoot.DepthSigma, 1e-5f);
 
     [unroll]
     for (int i = 1; i <= BLUR_RADIUS; i++)
@@ -55,8 +72,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         float dPos = depthTex.Load(int3(pPos, 0));
         float dNeg = depthTex.Load(int3(pNeg, 0));
 
-        float wPos = GAUSS[i] * exp(-abs(dPos - centerDepth) * invSigma);
-        float wNeg = GAUSS[i] * exp(-abs(dNeg - centerDepth) * invSigma);
+        float linPos = LinearizeReverseZ(dPos, gRoot.ZNear, gRoot.ZFar);
+        float linNeg = LinearizeReverseZ(dNeg, gRoot.ZNear, gRoot.ZFar);
+
+        float wPos = (dPos > 1e-6f) ? (GAUSS[i] * exp(-abs(linPos - linCenter) / relDenom)) : 0.0f;
+        float wNeg = (dNeg > 1e-6f) ? (GAUSS[i] * exp(-abs(linNeg - linCenter) / relDenom)) : 0.0f;
 
         sum += aoTex.Load(int3(pPos, 0)) * wPos;
         sum += aoTex.Load(int3(pNeg, 0)) * wNeg;

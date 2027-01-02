@@ -91,7 +91,7 @@ struct TerrainSurfaceParams
     float4 leafOriginSizeQuads;
     float4 neighborQuads;
     float4 morphTexGutter;
-    float4 demInfo;
+    float4 demInfo;             // x=demMinY, y=demScaleSpan, z=mapSize, w=demGridRes
     float4 boundsAndFlags;
     uint4 srvFlags;             // x=isSion, y=baseDemSrv, z=deltaHeightSrv, w=deltaAlbedoSrv
     uint4 leadrAndShadow;       // x=leadrM1Srv, y=leadrM2Srv, z=shadowDataSrv, w=hasBaseDem
@@ -117,6 +117,12 @@ struct PsOut
     float4 NormalRoughness : SV_Target2;
     float4 AlbedoMetallic : SV_Target3;
 };
+
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
 
 float hash21(float2 p)
 {
@@ -224,10 +230,11 @@ PsOut main(PsIn input)
 
     float3 wp = input.WorldPos;
     float3 camVec = cam.CameraPos - wp;
-    float camDist = max(1e-4f, length(camVec));
-    float3 viewDir = camVec / camDist;
+    float camLen2 = dot(camVec, camVec);
+    float camDist = (camLen2 > 1e-12f && isfinite(camLen2)) ? sqrt(camLen2) : 0.0f;
+    float3 viewDir = SafeNormalize(camVec, float3(0.0f, 1.0f, 0.0f));
 
-    float3 worldNormal = normalize(input.MacroNormal);
+    float3 worldNormal = SafeNormalize(input.MacroNormal, float3(0.0f, 1.0f, 0.0f));
     bool isSion = (tp.srvFlags.x != 0u);
     bool hasDelta = (tp.boundsAndFlags.z > 0.5f) && (tp.srvFlags.z != INVALID_BINDLESS);
 
@@ -254,7 +261,7 @@ PsOut main(PsIn input)
                 float dR = deltaH.SampleLevel(clampSamp, toBakedUvWorld(wp.xz + float2(stepM, 0.0f), tp), 0.0f).r;
                 float dU = deltaH.SampleLevel(clampSamp, toBakedUvWorld(wp.xz + float2(0.0f, stepM), tp), 0.0f).r;
                 float3 dGrad = float3((dR - mat.r) / stepM, 0.0f, (dU - mat.r) / stepM);
-                worldNormal = normalize(worldNormal - (dGrad - worldNormal * dot(worldNormal, dGrad)));
+                worldNormal = SafeNormalize(worldNormal - (dGrad - worldNormal * dot(worldNormal, dGrad)), worldNormal);
             }
         }
     }
@@ -271,7 +278,7 @@ PsOut main(PsIn input)
         && (tp.leadrAndShadow.y != INVALID_BINDLESS);
     if (hasLeadr)
     {
-        float mapSize = max(1.0f, tp.demInfo.w);
+        float mapSize = max(1.0f, tp.demInfo.z);
         float halfArena = mapSize * 0.5f;
         float2 leadrUv = saturate((wp.xz + halfArena) / mapSize);
         Texture2D<float2> leadrM1 = ResourceDescriptorHeap[tp.leadrAndShadow.x];
@@ -281,13 +288,13 @@ PsOut main(PsIn input)
         float validG = saturate(m2.w);
         if (validG > 0.02f)
         {
-            float3 nLeadr = normalize(float3(-m1.x, 1.0f, -m1.y));
+            float3 nLeadr = SafeNormalize(float3(-m1.x, 1.0f, -m1.y), float3(0.0f, 1.0f, 0.0f));
             float vx = max(0.0f, m2.x - m1.x * m1.x);
             float vy = max(0.0f, m2.y - m1.y * m1.y);
             float scarKeep = 1.0f - smoothstep(0.06f, 0.16f, deltaMask);
             slopeVar = (vx + vy) * validG * scarKeep;
             float nWeight = validG * scarKeep * smoothstep(18.0f, 75.0f, camDist);
-            worldNormal = normalize(lerp(worldNormal, nLeadr, nWeight * 0.65f));
+            worldNormal = SafeNormalize(lerp(worldNormal, nLeadr, nWeight * 0.65f), worldNormal);
             leadrAo = 1.0f / (1.0f + 0.72f * sqrt(slopeVar));
         }
     }
@@ -345,7 +352,7 @@ PsOut main(PsIn input)
     float nX = valueNoise(wp.xz * 2.2f + float2(0.15f, 0.0f)) - valueNoise(wp.xz * 2.2f - float2(0.15f, 0.0f));
     float nZ = valueNoise(wp.xz * 2.2f + float2(0.0f, 0.15f)) - valueNoise(wp.xz * 2.2f - float2(0.0f, 0.15f));
     float microFade = 1.0f - smoothstep(35.0f, 120.0f, camDist);
-    worldNormal = normalize(worldNormal + float3(-nX, 0.0f, -nZ) * (0.28f * microFade));
+    worldNormal = SafeNormalize(worldNormal + float3(-nX, 0.0f, -nZ) * (0.28f * microFade), worldNormal);
 
     // LEADR roughness broadening (prevents distant specular sparkle on rough cliffs/scree)
     float rough = sqrt(clamp(baseRough * baseRough + 0.42f * slopeVar, 0.04f, 0.96f));
@@ -376,20 +383,22 @@ PsOut main(PsIn input)
     {
         StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = sdBuf[0];
-        float3 lightDir = normalize(sd.LightDirAndNormalOffset.xyz);
+        float3 lightDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, float3(0.0f, 1.0f, 0.0f));
         float3 lightCol = sd.LightColorAndIntensity.rgb * sd.LightColorAndIntensity.w;
         float nDotL = saturate(dot(worldNormal, lightDir));
         if (nDotL > 0.0f)
         {
             float shadow = SamplePssmShadow(sd, wp, worldNormal, input.ViewDepth, input.Position.xy);
             float nDotV = max(1e-4f, saturate(dot(worldNormal, viewDir)));
-            float3 h = normalize(lightDir + viewDir);
+            float3 hSum = lightDir + viewDir;
+            float hLen2 = dot(hSum, hSum);
+            float3 h = (hLen2 > 1e-12f && isfinite(hLen2)) ? (hSum * rsqrt(hLen2)) : worldNormal;
             float nDotH = saturate(dot(worldNormal, h));
             float vDotH = saturate(dot(viewDir, h));
 
             float d = DistributionGgx(nDotH, rough);
             float g = GeometrySchlickGgx(nDotV, rough) * GeometrySchlickGgx(nDotL, rough);
-            float3 f = f0 + (1.0f - f0) * pow(saturate(1.0f - vDotH), 5.0f);
+            float3 f = f0 + (1.0f - f0) * pow(max(1e-6f, saturate(1.0f - vDotH)), 5.0f);
             float3 spec = (d * g * f) / max(4.0f * nDotV * nDotL, 1e-4f);
             float3 kD = (1.0f - f) * (1.0f - metal);
             direct = (kD * alb / PI + spec) * lightCol * nDotL * shadow * contactShadow;
@@ -420,9 +429,13 @@ PsOut main(PsIn input)
     float3 color = direct + ambient * combinedAo;
 
     // Jitter-free velocity in UV space
-    float2 currNdc = input.CurrClip.xy / max(1e-5f, input.CurrClip.w);
-    float2 prevNdc = input.PrevClip.xy / max(1e-5f, input.PrevClip.w);
-    float2 velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    float2 velocity = float2(0.0f, 0.0f);
+    if (input.CurrClip.w > 1e-6f && input.PrevClip.w > 1e-6f && all(isfinite(input.CurrClip)) && all(isfinite(input.PrevClip)))
+    {
+        float2 currNdc = input.CurrClip.xy / input.CurrClip.w;
+        float2 prevNdc = input.PrevClip.xy / input.PrevClip.w;
+        velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    }
 
     PsOut output;
     output.Color = float4(max(color, 0.0f), 1.0f);

@@ -54,8 +54,8 @@ PbrVsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
         return emptyOut;
     }
 
-    StructuredBuffer<uint> indices = ResourceDescriptorHeap[indexSrv];
-    StructuredBuffer<PbrVertex> vertices = ResourceDescriptorHeap[vertexSrv];
+    StructuredBuffer<uint> indices = ResourceDescriptorHeap[NonUniformResourceIndex(indexSrv)];
+    StructuredBuffer<PbrVertex> vertices = ResourceDescriptorHeap[NonUniformResourceIndex(vertexSrv)];
 
     uint idx = indices[firstIndex + vertexId];
     PbrVertex v = vertices[idx];
@@ -63,7 +63,11 @@ PbrVsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     // System.Numerics.Matrix4x4 is row-vector convention (v * M).
     float4 worldPos = mul(float4(v.Position, 1.0f), world);
     float4 prevWorldPos = mul(float4(v.Position, 1.0f), prevWorld);
-    float3 worldNormal = normalize(mul(float4(v.Normal, 0.0f), normalMat).xyz);
+    float3 worldNormalRaw = mul(float4(v.Normal, 0.0f), normalMat).xyz;
+    float wnLen2 = dot(worldNormalRaw, worldNormalRaw);
+    float3 worldNormal = (wnLen2 > 1e-12f && isfinite(wnLen2))
+        ? (worldNormalRaw * rsqrt(wnLen2))
+        : float3(0.0f, 1.0f, 0.0f);
 
     float4 clipPosJittered = mul(worldPos, cam.ViewProjJittered);
     float4 currClipUnjittered = mul(worldPos, cam.ViewProjUnjittered);

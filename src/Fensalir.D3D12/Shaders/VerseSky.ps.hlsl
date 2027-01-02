@@ -67,7 +67,9 @@ PsOut main(PsIn input)
 {
     float4 pNear = mul(float4(input.Ndc, 1.0f, 1.0f), gRoot.InvViewProj);
     float4 pFar = mul(float4(input.Ndc, 0.01f, 1.0f), gRoot.InvViewProj);
-    float3 dir = normalize((pFar.xyz / max(pFar.w, 1e-6f)) - (pNear.xyz / max(pNear.w, 1e-6f)));
+    float3 dirRaw = (pFar.xyz / max(pFar.w, 1e-6f)) - (pNear.xyz / max(pNear.w, 1e-6f));
+    float dirLen2 = dot(dirRaw, dirRaw);
+    float3 dir = (dirLen2 > 1e-12f && isfinite(dirLen2)) ? (dirRaw * rsqrt(dirLen2)) : float3(0.0f, 1.0f, 0.0f);
 
     StructuredBuffer<SkyFrameParamsGpu> baseBuf = ResourceDescriptorHeap[gRoot.BaseParamsSrv];
     SkyFrameParamsGpu bp = baseBuf[0];
@@ -105,7 +107,8 @@ PsOut main(PsIn input)
     {
         sky = SampleSkyViewLut(skyViewSrv, bp.SkyViewSamplerIdx, dir, bp.HorizonElevRad);
 
-        float3 sunDir = normalize(bp.SunDir);
+        float sunLen2 = dot(bp.SunDir, bp.SunDir);
+        float3 sunDir = (sunLen2 > 1e-12f && isfinite(sunLen2)) ? (bp.SunDir * rsqrt(sunLen2)) : float3(0.0f, 1.0f, 0.0f);
         float sunDot = dot(dir, sunDir);
         float sunDisc = smoothstep(0.99985f, 0.99997f, sunDot);
         if (sunDisc > 0.0f && dir.y > -sin(bp.HorizonElevRad) && transSrv != INVALID_VOL_SRV)
@@ -126,7 +129,7 @@ PsOut main(PsIn input)
     if (env.SkyOverrideBlend > 0.0f)
     {
         float zenithT = saturate(dir.y);
-        float3 overrideSky = lerp(env.SkyOverrideColor, env.SkyZenithColor, pow(max(zenithT, 1e-6f), 0.85f));
+        float3 overrideSky = lerp(env.SkyOverrideColor, env.SkyZenithColor, pow(max(1e-6f, zenithT), 0.85f));
         sky = lerp(sky, overrideSky, saturate(env.SkyOverrideBlend));
     }
 

@@ -175,12 +175,23 @@ float3 ReconstructWorldPos(float2 uv, float rawDepth, float2 jitterNdc, row_majo
     return world.xyz / max(world.w, 1e-6f);
 }
 
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
 float LinearizeReverseZ(float rawDepth, float zNear, float zFar)
 {
     // Exact inverse for PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ:
     // ndcZ = (zFar * zNear - linearZ * zNear) / (linearZ * (zFar - zNear))
-    float denom = zNear + rawDepth * (zFar - zNear);
-    return (zNear * zFar) / max(denom, 1e-6f);
+    if (!isfinite(rawDepth) || !isfinite(zNear) || !isfinite(zFar))
+    {
+        return zFar;
+    }
+    float denom = zNear + max(rawDepth, 0.0f) * (zFar - zNear);
+    float linZ = (zNear * zFar) / max(denom, 1e-6f);
+    return isfinite(linZ) ? linZ : zFar;
 }
 
 float Luminance(float3 rgb)
@@ -225,7 +236,9 @@ float3 EvalBrdfLight(
         return float3(0.0f, 0.0f, 0.0f);
     }
 
-    float3 H = normalize(V + L);
+    float3 hSum = V + L;
+    float hLen2 = dot(hSum, hSum);
+    float3 H = (hLen2 > 1e-12f && isfinite(hLen2)) ? (hSum * rsqrt(hLen2)) : N;
     float nDotV = max(dot(N, V), 1e-4f);
     float nDotH = saturate(dot(N, H));
     float vDotH = saturate(dot(V, H));
@@ -408,7 +421,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     Texture2D<float> depthTex = ResourceDescriptorHeap[p.DepthSrv];
     float rawDepth = depthTex.Load(int3(fullPx, 0));
-    if (rawDepth <= 1e-6f)
+    if (!(rawDepth > 1e-6f) || !isfinite(rawDepth))
     {
         spatialOut[pixelIdx] = EmptyReservoir();
         return;
@@ -417,7 +430,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     Texture2D<float4> normRoughTex = ResourceDescriptorHeap[p.NormalRoughnessSrv];
     float4 nr = normRoughTex.Load(int3(fullPx, 0));
     float nLen2 = dot(nr.xyz, nr.xyz);
-    if (nLen2 < 1e-6f)
+    if (!(nLen2 > 1e-6f) || !isfinite(nLen2))
     {
         spatialOut[pixelIdx] = EmptyReservoir();
         return;
@@ -437,7 +450,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     float2 fullSize = float2(float(p.FullWidth), float(p.FullHeight));
     float2 uv = (float2(fullPx) + 0.5f) / fullSize;
     float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
-    float3 V = normalize(cam.CameraPos - worldPos);
+    float3 V = SafeNormalize(cam.CameraPos - worldPos, N);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
 
     StructuredBuffer<RestirLightGpu> cpuLights = ResourceDescriptorHeap[gRoot.LightBufSrv];
@@ -493,7 +506,9 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
 
     // 3. Temporal reuse with Bitterli 2022 Pairwise MIS (NOT naive 1/(M_cur + M_prev)).
-    if (p.HasHistory != 0u)
+    // Disable temporal reuse whenever GPU VPL buffers are bound to kill transient VPL temporal aliasing with zero Pairwise-MIS bias.
+    bool allowTemporal = (p.HasHistory != 0u) && (p.GpuLightBufSrv == INVALID_BINDLESS);
+    if (allowTemporal)
     {
         Texture2D<float2> velTex = ResourceDescriptorHeap[p.VelocitySrv];
         float2 velocity = velTex.Load(int3(fullPx, 0));
@@ -511,7 +526,7 @@ void InitialAndTemporal(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 prevN = prevNormTex.Load(int3(prevPx, 0)).xyz;
             float prevNLen2 = dot(prevN, prevN);
 
-            if (prevRawDepth > 1e-6f && prevNLen2 > 1e-6f)
+            if (prevRawDepth > 1e-6f && isfinite(prevRawDepth) && prevNLen2 > 1e-6f && isfinite(prevNLen2))
             {
                 float prevLinearZ = LinearizeReverseZ(prevRawDepth, p.ZNear, p.ZFar);
                 prevN *= rsqrt(prevNLen2);
@@ -615,7 +630,8 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     prevNormOut[px] = nr;
 
     uint totalLights = GetTotalLightCount(p);
-    if (totalLights == 0u || rawDepth <= 1e-6f || dot(nr.xyz, nr.xyz) < 1e-6f)
+    float nrLen2 = dot(nr.xyz, nr.xyz);
+    if (totalLights == 0u || !(rawDepth > 1e-6f) || !isfinite(rawDepth) || !(nrLen2 > 1e-6f) || !isfinite(nrLen2))
     {
         if (p.OutputMode != 0u)
         {
@@ -626,7 +642,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
         return;
     }
 
-    float3 N = normalize(nr.xyz);
+    float3 N = SafeNormalize(nr.xyz, float3(0.0f, 1.0f, 0.0f));
     float roughness = clamp(nr.w, 0.05f, 1.0f);
 
     Texture2D<float4> albMetTex = ResourceDescriptorHeap[p.AlbedoMetallicSrv];
@@ -640,7 +656,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
     float2 fullSize = float2(float(p.FullWidth), float(p.FullHeight));
     float2 uv = (float2(fullPx) + 0.5f) / fullSize;
     float3 worldPos = ReconstructWorldPos(uv, rawDepth, cam.JitterNdc, cam.InvViewProjUnjittered);
-    float3 V = normalize(cam.CameraPos - worldPos);
+    float3 V = SafeNormalize(cam.CameraPos - worldPos, N);
     float linearZ = LinearizeReverseZ(rawDepth, p.ZNear, p.ZFar);
 
     StructuredBuffer<RestirLightGpu> cpuLights = ResourceDescriptorHeap[gRoot.LightBufSrv];
@@ -682,7 +698,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         uint2 nbFullPx = TraceToFullPx(uint2(nbPx), p);
         float nbRawDepth = depthTex.Load(int3(nbFullPx, 0));
-        if (nbRawDepth <= 1e-6f)
+        if (!(nbRawDepth > 1e-6f) || !isfinite(nbRawDepth))
         {
             continue;
         }
@@ -694,7 +710,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
         float4 nbNr = normRoughTex.Load(int3(nbFullPx, 0));
         float nbNLen2 = dot(nbNr.xyz, nbNr.xyz);
-        if (nbNLen2 < 1e-6f)
+        if (!(nbNLen2 > 1e-6f) || !isfinite(nbNLen2))
         {
             continue;
         }
@@ -756,7 +772,7 @@ void SpatialAndShade(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             if (canonical.M > 0u && canonical.LightIdx < totalLights)
             {
-                float3 nbV = normalize(cam.CameraPos - validWorldPos[i]);
+                float3 nbV = SafeNormalize(cam.CameraPos - validWorldPos[i], validN[i]);
                 float p_i_yc = EvalTargetPdf(
                     validWorldPos[i], validN[i], nbV,
                     validAlbedo[i], validRoughness[i], validMetallic[i],

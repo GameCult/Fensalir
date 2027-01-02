@@ -266,31 +266,17 @@ public sealed unsafe class ShadowPass : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
 
-        var sunDir = Vector3.Normalize(directionToSun);
-        var splits = ComputePracticalSplits(nearPlane, shadowFarPlane, lambda);
-        var lightViewProjs = new Matrix4x4[CascadeCount];
-
-        var camForward = Vector3.Normalize(cameraTarget - cameraPos);
-        var camRight = Vector3.Normalize(Vector3.Cross(camForward, cameraUp));
-        var camTrueUp = Vector3.Normalize(Vector3.Cross(camRight, camForward));
-
-        var prevSplit = nearPlane;
-        for (var c = 0; c < CascadeCount; c++)
-        {
-            var nextSplit = splits[c];
-            lightViewProjs[c] = ComputeTexelSnappedLightMatrix(
-                cameraPos,
-                camForward,
-                camRight,
-                camTrueUp,
-                fovY,
-                aspect,
-                prevSplit,
-                nextSplit,
-                sunDir,
-                ShadowMapSize);
-            prevSplit = nextSplit;
-        }
+        var (lightViewProjs, splits, sunDir) = ComputeCascades(
+            cameraPos,
+            cameraTarget,
+            cameraUp,
+            fovY,
+            aspect,
+            nearPlane,
+            shadowFarPlane,
+            directionToSun,
+            ShadowMapSize,
+            lambda);
 
         // Write ShadowDataGpu for PbrMeshPass.
         var sd = new ShadowDataGpu
@@ -526,6 +512,67 @@ public sealed unsafe class ShadowPass : IDisposable
         return shadowDataSrvs[frameSlotIndex];
     }
 
+    internal static (Matrix4x4[] LightViewProjs, float[] Splits, Vector3 SunDir) ComputeCascades(
+        Vector3 cameraPos,
+        Vector3 cameraTarget,
+        Vector3 cameraUp,
+        float fovY,
+        float aspect,
+        float nearPlane,
+        float shadowFarPlane,
+        Vector3 directionToSun,
+        uint shadowMapSize = DefaultShadowMapSize,
+        float lambda = 0.75f)
+    {
+        var sunLenSq = directionToSun.LengthSquared();
+        var sunDir = sunLenSq > 1e-12f && float.IsFinite(sunLenSq)
+            ? Vector3.Normalize(directionToSun)
+            : Vector3.Normalize(new Vector3(0.4f, 0.8f, 0.4f));
+
+        var splits = ComputePracticalSplits(nearPlane, shadowFarPlane, lambda);
+        var lightViewProjs = new Matrix4x4[CascadeCount];
+
+        var camDelta = cameraTarget - cameraPos;
+        var camDeltaLenSq = camDelta.LengthSquared();
+        var camForward = camDeltaLenSq > 1e-12f && float.IsFinite(camDeltaLenSq)
+            ? Vector3.Normalize(camDelta)
+            : -Vector3.UnitZ;
+
+        var upLenSq = cameraUp.LengthSquared();
+        var up = upLenSq > 1e-12f && float.IsFinite(upLenSq)
+            ? Vector3.Normalize(cameraUp)
+            : Vector3.UnitY;
+        if (MathF.Abs(Vector3.Dot(camForward, up)) > 0.99f)
+        {
+            up = MathF.Abs(Vector3.Dot(camForward, Vector3.UnitZ)) > 0.99f
+                ? Vector3.UnitX
+                : Vector3.UnitZ;
+        }
+
+        var camRight = Vector3.Normalize(Vector3.Cross(camForward, up));
+        var camTrueUp = Vector3.Normalize(Vector3.Cross(camRight, camForward));
+
+        var prevSplit = nearPlane;
+        for (var c = 0; c < CascadeCount; c++)
+        {
+            var nextSplit = splits[c];
+            lightViewProjs[c] = ComputeTexelSnappedLightMatrix(
+                cameraPos,
+                camForward,
+                camRight,
+                camTrueUp,
+                fovY,
+                aspect,
+                prevSplit,
+                nextSplit,
+                sunDir,
+                shadowMapSize);
+            prevSplit = nextSplit;
+        }
+
+        return (lightViewProjs, splits, sunDir);
+    }
+
     private static float[] ComputePracticalSplits(float nearPlane, float farPlane, float lambda)
     {
         var splits = new float[CascadeCount];
@@ -589,7 +636,7 @@ public sealed unsafe class ShadowPass : IDisposable
             var dist = Vector3.Distance(corners[i], center);
             if (dist > radius) radius = dist;
         }
-        radius = MathF.Ceiling(radius * 16.0f) / 16.0f;
+        radius = MathF.Max(MathF.Ceiling(radius * 16.0f) / 16.0f, 1.0f / 16.0f);
 
         var up = MathF.Abs(Vector3.Dot(directionToSun, Vector3.UnitY)) > 0.99f
             ? Vector3.UnitZ

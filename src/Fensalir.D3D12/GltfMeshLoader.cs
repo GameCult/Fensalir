@@ -238,7 +238,7 @@ public sealed unsafe class GltfMeshLoader
         var textures = new List<DecodedGltfTexture>();
         var materialIndexMap = new Dictionary<Material, uint>();
         var materialFlagsMap = new Dictionary<uint, (bool DoubleSided, uint AlphaMode)>();
-        var textureIndexMap = new Dictionary<(Image Image, bool IsSrgb), uint>();
+        var textureIndexMap = new Dictionary<(Image Image, bool IsSrgb, bool IsNormalMap), uint>();
 
         var model = ModelRoot.Load(glbPath);
         var boundsMin = new Vector3(float.PositiveInfinity);
@@ -246,7 +246,7 @@ public sealed unsafe class GltfMeshLoader
 
         uint GetOrDecodeImage(Image image, bool isSrgb, bool isNormalMap)
         {
-            var key = (image, isSrgb);
+            var key = (image, isSrgb, isNormalMap);
             if (textureIndexMap.TryGetValue(key, out var existing))
             {
                 return existing;
@@ -287,8 +287,8 @@ public sealed unsafe class GltfMeshLoader
             var gpu = new PbrMaterialGpu
             {
                 BaseColorFactor = Vector4.One,
-                EmissiveFactorAndMetallic = new Vector4(0f, 0f, 0f, 0.25f),
-                RoughnessFactor = 0.65f,
+                EmissiveFactorAndMetallic = new Vector4(0f, 0f, 0f, 1.0f),
+                RoughnessFactor = 1.0f,
                 NormalScale = 1.0f,
                 BaseColorSrv = InvalidBindless,
                 MetallicRoughnessSrv = InvalidBindless,
@@ -302,6 +302,9 @@ public sealed unsafe class GltfMeshLoader
             if (mat is not null)
             {
                 gpu.DoubleSided = mat.DoubleSided ? 1u : 0u;
+                // Meta Product-Scope Fork: Fensalir deliberately keeps AlphaMode.BLEND in the opaque
+                // PBR pass (no separate transparent/OIT sorting pass in S2a); BLEND materials retain
+                // AlphaMode = 2u so shadow/depth prepasses skip them while main pass shades opaque.
                 gpu.AlphaMode = mat.Alpha switch
                 {
                     SharpGLTF.Schema2.AlphaMode.MASK => 1u,
@@ -413,6 +416,12 @@ public sealed unsafe class GltfMeshLoader
                 var worldMatrix = node.WorldMatrix;
                 foreach (var prim in node.Mesh.Primitives)
                 {
+                    if (prim.DrawPrimitiveType != PrimitiveType.TRIANGLES)
+                    {
+                        throw new NotSupportedException(
+                            $"glTF primitive mode '{prim.DrawPrimitiveType}' in '{glbPath}' is not supported; only PrimitiveType.TRIANGLES is supported.");
+                    }
+
                     var positions = prim.GetVertexAccessor("POSITION")?.AsVector3Array();
                     if (positions is null || positions.Count == 0)
                     {
@@ -425,6 +434,11 @@ public sealed unsafe class GltfMeshLoader
                     if (primIndices is null || primIndices.Count == 0)
                     {
                         continue;
+                    }
+                    if (primIndices.Count % 3 != 0)
+                    {
+                        throw new InvalidDataException(
+                            $"glTF triangle primitive in '{glbPath}' has {primIndices.Count} indices, which is not a multiple of 3.");
                     }
 
                     var baseVertex = (uint)vertices.Count;

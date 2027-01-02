@@ -43,10 +43,14 @@ float3 ImportanceSampleGgx(float2 xi, float3 n, float roughness)
     h.z = cosTheta;
 
     float3 up = abs(n.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
-    float3 tangent = normalize(cross(up, n));
+    float3 tRaw = cross(up, n);
+    float tLen2 = dot(tRaw, tRaw);
+    float3 tangent = (tLen2 > 1e-12f && isfinite(tLen2)) ? (tRaw * rsqrt(tLen2)) : float3(1.0f, 0.0f, 0.0f);
     float3 bitangent = cross(n, tangent);
 
-    return normalize(tangent * h.x + bitangent * h.y + n * h.z);
+    float3 hRaw = tangent * h.x + bitangent * h.y + n * h.z;
+    float hLen2 = dot(hRaw, hRaw);
+    return (hLen2 > 1e-12f && isfinite(hLen2)) ? (hRaw * rsqrt(hLen2)) : n;
 }
 
 float GeometrySchlickGgxIbl(float nDotV, float roughness)
@@ -76,7 +80,9 @@ float2 IntegrateBrdf(float nDotV, float roughness)
     {
         float2 xi = Hammersley(i, SAMPLE_COUNT);
         float3 h = ImportanceSampleGgx(xi, n, roughness);
-        float3 l = normalize(2.0f * dot(v, h) * h - v);
+        float3 lRaw = 2.0f * dot(v, h) * h - v;
+        float lLen2 = dot(lRaw, lRaw);
+        float3 l = (lLen2 > 1e-12f && isfinite(lLen2)) ? (lRaw * rsqrt(lLen2)) : n;
 
         float nDotL = saturate(l.z);
         float nDotH = saturate(h.z);
@@ -86,7 +92,7 @@ float2 IntegrateBrdf(float nDotV, float roughness)
         {
             float g = GeometrySmithIbl(nDotV, nDotL, roughness);
             float gVis = (g * vDotH) / max(nDotH * nDotV, 1e-6f);
-            float fc = pow(1.0f - vDotH, 5.0f);
+            float fc = pow(max(1e-6f, 1.0f - vDotH), 5.0f);
 
             a += (1.0f - fc) * gVis;
             b += fc * gVis;

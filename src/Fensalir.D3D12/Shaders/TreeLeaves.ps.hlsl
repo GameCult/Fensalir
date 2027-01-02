@@ -3,6 +3,7 @@
 // SV_IsFrontFace normal flip, crown_ao, per-instance tint, backlit SSS, 4-split PSSM + IBL,
 // and exact wind/flutter motion vectors in SV_Target1.
 
+static const float PI = 3.14159265359f;
 static const uint INVALID_BINDLESS = 0xffffffffu;
 static const uint CASCADE_COUNT = 4u;
 static const uint PCF_TAPS = 16u;
@@ -126,6 +127,12 @@ struct PsOut
     float4 AlbedoMetallic : SV_Target3;
 };
 
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
 float2 VogelDisk(uint sampleIdx, uint sampleCount, float phi)
 {
     float r = sqrt((float(sampleIdx) + 0.5f) / float(sampleCount));
@@ -243,7 +250,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
     float3 leafCol = p.AlbedoColor.rgb * input.InstTint * tex.rgb * leafAlbedoGain * crownAo * instVar;
     float3 albedo = clamp(leafCol, 0.0f, 0.32f);
 
-    float3 n = normalize(input.WorldNormal);
+    float3 n = SafeNormalize(input.WorldNormal, float3(0.0f, 1.0f, 0.0f));
     n = isFrontFace ? n : -n;
 
     float ao = outerCrown;
@@ -263,32 +270,36 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
         StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = sdBuf[0];
         shadow = SamplePssmShadow(sd, input.WorldPos, n, input.ViewDepth, input.Position.xy);
-        sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
+        sunDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, sunDir);
         sunColor = sd.LightColorAndIntensity.rgb;
         sunEnergy = sd.LightColorAndIntensity.w;
         iblIntensity = sd.IblIntensity;
     }
 
-    float3 viewDir = normalize(input.WorldPos - cam.CameraPos);
+    float3 viewDir = SafeNormalize(input.WorldPos - cam.CameraPos, float3(0.0f, 0.0f, -1.0f));
     float wrapNdotL = saturate(dot(n, sunDir) * 0.55f + 0.45f);
     float directAo = lerp(1.0f, ao, aoLightAffect);
-    float3 directSun = sunColor * sunEnergy * albedo * wrapNdotL * directAo * shadow;
+    float3 directSun = sunColor * sunEnergy * (albedo / PI) * wrapNdotL * directAo * shadow;
 
-    float backDot = pow(saturate(dot(viewDir, sunDir)), 3.0f);
+    float backDot = pow(max(1e-6f, saturate(dot(viewDir, sunDir))), 3.0f);
     float3 sss = backlight * sunColor * sunEnergy * (backDot * 0.65f + 0.15f * wrapNdotL) * shadow;
 
     float3 skyIbl = float3(0.10f, 0.13f, 0.18f) * iblIntensity;
     if (fl.IrradianceSrv != INVALID_BINDLESS)
     {
         TextureCube<float4> irrTex = ResourceDescriptorHeap[fl.IrradianceSrv];
-        skyIbl = irrTex.SampleLevel(clampSamp, normalize(lerp(n, float3(0.0f, 1.0f, 0.0f), 0.5f)), 0.0f).rgb * iblIntensity;
+        skyIbl = irrTex.SampleLevel(clampSamp, SafeNormalize(lerp(n, float3(0.0f, 1.0f, 0.0f), 0.5f), float3(0.0f, 1.0f, 0.0f)), 0.0f).rgb * iblIntensity;
     }
 
     float3 radiance = directSun + sss + albedo * skyIbl * ao;
 
-    float2 currNdc = input.CurrClip.xy / max(1e-5f, input.CurrClip.w);
-    float2 prevNdc = input.PrevClip.xy / max(1e-5f, input.PrevClip.w);
-    float2 velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    float2 velocity = float2(0.0f, 0.0f);
+    if (input.CurrClip.w > 1e-6f && input.PrevClip.w > 1e-6f && all(isfinite(input.CurrClip)) && all(isfinite(input.PrevClip)))
+    {
+        float2 currNdc = input.CurrClip.xy / input.CurrClip.w;
+        float2 prevNdc = input.PrevClip.xy / input.PrevClip.w;
+        velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    }
 
     PsOut o;
     o.Color = float4(max(radiance, 0.0f), 1.0f);

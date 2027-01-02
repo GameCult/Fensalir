@@ -128,7 +128,7 @@ public sealed class Cut3cRigidDebrisTests
         var raw = RigidDebrisDemConfig.FromRawDem(new BindlessSrv(7u), gridRes: 32f, mapSizeM: 64f);
         Assert.Equal(new BindlessSrv(7u), raw.BaseDemSrv);
         Assert.Null(raw.DeltaHeightSrv);
-        Assert.Equal(new Vector4(0f, 0f, 32f, 64f), raw.DemInfo);
+        Assert.Equal(new Vector4(0f, 0f, 64f, 32f), raw.DemInfo);
 
         Assert.Throws<ArgumentNullException>(() => new RigidDebrisPass(null!, null!));
     }
@@ -844,7 +844,7 @@ public sealed class Cut3cRigidDebrisTests
         {
             BaseDemSrv = null,
             DeltaHeightSrv = deltaSrv,
-            DemInfo = new Vector4(0f, 0f, deltaSize, mapSizeM),
+            DemInfo = new Vector4(0f, 0f, mapSizeM, deltaSize),
             DeltaTileOriginSizeInner = new Vector4(-32f, -32f, mapSizeM, 28f),
             DeltaTexGutterBounds = new Vector4(deltaSize, 2.0f, -50f, 50f),
             DemNormalStep = 0.5f,

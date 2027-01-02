@@ -111,6 +111,12 @@ struct PsOut
     float4 AlbedoMetallic : SV_Target3;
 };
 
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
 float sd_star5(float2 p, float r, float rf)
 {
     const float2 k1 = float2(0.809016994375f, -0.587785252292f);
@@ -242,7 +248,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
 
     float foldShade = 1.0f + input.WaveSlope * 0.12f;
     float3 albedo = clamp(col * foldShade, 0.0f, 1.0f);
-    float3 n = normalize(input.WorldNormal);
+    float3 n = SafeNormalize(input.WorldNormal, float3(0.0f, 1.0f, 0.0f));
     n = isFrontFace ? n : -n;
 
     float roughness = 0.78f;
@@ -259,13 +265,13 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
         StructuredBuffer<ShadowDataGpu> sdBuf = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = sdBuf[0];
         shadow = SamplePssmShadow(sd, input.WorldPos, n, input.ViewDepth, input.Position.xy);
-        sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
+        sunDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, sunDir);
         sunColor = sd.LightColorAndIntensity.rgb;
         sunEnergy = sd.LightColorAndIntensity.w;
         iblIntensity = sd.IblIntensity;
     }
 
-    float3 viewDir = normalize(input.WorldPos - cam.CameraPos); // away from camera (for backlit SSS)
+    float3 viewDir = SafeNormalize(input.WorldPos - cam.CameraPos, float3(0.0f, 0.0f, -1.0f)); // away from camera (for backlit SSS)
     float3 v = -viewDir;                                        // toward camera (for Charlie BSDF)
     float nDotV = max(dot(n, v), 1e-4f);
     float3 f0 = float3(0.04f, 0.04f, 0.04f);
@@ -277,7 +283,7 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
     float3 sunRadiance = sunColor * sunEnergy;
     float3 directSun = Brdf_EvalDirectCloth(n, v, sunDir, sunRadiance, albedo, 0.0f, roughness, f0, cloth) * shadow;
 
-    float backDot = pow(saturate(dot(viewDir, sunDir)), 2.5f);
+    float backDot = pow(max(1e-6f, saturate(dot(viewDir, sunDir))), 2.5f);
     float3 sss = backlight * sunRadiance * (backDot * 0.65f + 0.10f) * shadow;
 
     float3 skyIbl = float3(0.10f, 0.13f, 0.18f);
@@ -302,9 +308,13 @@ PsOut main(PsIn input, bool isFrontFace : SV_IsFrontFace)
 
     float3 radiance = directSun + sss + clothIbl;
 
-    float2 currNdc = input.CurrClip.xy / max(1e-5f, input.CurrClip.w);
-    float2 prevNdc = input.PrevClip.xy / max(1e-5f, input.PrevClip.w);
-    float2 velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    float2 velocity = float2(0.0f, 0.0f);
+    if (input.CurrClip.w > 1e-6f && input.PrevClip.w > 1e-6f && all(isfinite(input.CurrClip)) && all(isfinite(input.PrevClip)))
+    {
+        float2 currNdc = input.CurrClip.xy / input.CurrClip.w;
+        float2 prevNdc = input.PrevClip.xy / input.PrevClip.w;
+        velocity = (currNdc - prevNdc) * float2(0.5f, -0.5f);
+    }
 
     PsOut o;
     o.Color = float4(max(radiance, 0.0f), 1.0f);

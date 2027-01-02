@@ -310,7 +310,7 @@ public struct RigidDebrisStepParamsGpu
     public float LinearDrag;
     public float AngularDrag;
 
-    /// <summary>x = demMinY, y = demScaleSpan (&lt;= 0 => raw float DEM), z = demGridRes, w = mapSize.</summary>
+    /// <summary>x = demMinY, y = demScaleSpan (&lt;= 0 => raw float DEM), z = mapSize, w = demGridRes.</summary>
     public Vector4 DemInfo;
 
     /// <summary>x = tileOriginX, y = tileOriginZ, z = tileSize, w = innerSpan.</summary>
@@ -371,7 +371,7 @@ public readonly struct RigidDebrisDemConfig
         {
             BaseDemSrv = baseDemSrv,
             DeltaHeightSrv = deltaHeightSrv,
-            DemInfo = new Vector4(0f, 0f, gridRes, mapSizeM),
+            DemInfo = new Vector4(0f, 0f, mapSizeM, gridRes),
             DeltaTileOriginSizeInner = new Vector4(tileOriginXz.X, tileOriginXz.Y, tileSize, innerSpan),
             DeltaTexGutterBounds = new Vector4(deltaTexSize, gutterCenter, heightMin, heightMax),
             DemNormalStep = demNormalStep,

@@ -86,7 +86,9 @@ public sealed unsafe class GtaoPass : IDisposable
         float intensity = 1.0f,
         float power = 1.4f,
         float falloffRange = 2.6f,
-        float depthSigma = 0.008f)
+        float depthSigma = 0.04f,
+        float? zNear = null,
+        float? zFar = null)
     {
         var groupsX = (Width + 7u) / 8u;
         var groupsY = (Height + 7u) / 8u;
@@ -109,6 +111,10 @@ public sealed unsafe class GtaoPass : IDisposable
         computeCmd.SetComputeRoot32BitConstants(0, 24, &gtaoRc, 0);
         computeCmd.Dispatch(groupsX, groupsY, 1);
 
+        var (derivedNear, derivedFar) = ExtractReverseZPlanes(invProj);
+        var resolvedNear = zNear is { } zn && float.IsFinite(zn) && zn > 1e-5f ? zn : derivedNear;
+        var resolvedFar = zFar is { } zf && float.IsFinite(zf) && zf > resolvedNear ? zf : MathF.Max(derivedFar, resolvedNear + 1.0f);
+
         // Pass 2: Horizontal bilateral blur aoRaw -> aoTemp
         aoRaw.Transition(computeCmd, ResourceStates.NonPixelShaderResource);
         aoTemp!.Transition(computeCmd, ResourceStates.UnorderedAccess);
@@ -123,8 +129,12 @@ public sealed unsafe class GtaoPass : IDisposable
             DirX = 1,
             DirY = 0,
             DepthSigma = depthSigma,
+            ZNear = resolvedNear,
+            ZFar = resolvedFar,
+            Pad0 = 0u,
+            Pad1 = 0u,
         };
-        computeCmd.SetComputeRoot32BitConstants(0, 8, &blurH, 0);
+        computeCmd.SetComputeRoot32BitConstants(0, 12, &blurH, 0);
         computeCmd.Dispatch(groupsX, groupsY, 1);
 
         // Pass 3: Vertical bilateral blur aoTemp -> aoFinal
@@ -137,7 +147,7 @@ public sealed unsafe class GtaoPass : IDisposable
             DirX = 0,
             DirY = 1,
         };
-        computeCmd.SetComputeRoot32BitConstants(0, 8, &blurV, 0);
+        computeCmd.SetComputeRoot32BitConstants(0, 12, &blurV, 0);
         computeCmd.Dispatch(groupsX, groupsY, 1);
 
         // Return all textures to Common for cross-queue DirectQueue consumption & next-frame reuse.
@@ -217,8 +227,35 @@ public sealed unsafe class GtaoPass : IDisposable
         public float FalloffRange;
     }
 
+    internal static (float ZNear, float ZFar) ExtractReverseZPlanes(Matrix4x4 invProj)
+    {
+        var wNear = invProj.M34 + invProj.M44;
+        var wFar = invProj.M44;
+        if (MathF.Abs(wNear) > 1e-7f && MathF.Abs(wFar) > 1e-7f)
+        {
+            var zNear = -(invProj.M33 + invProj.M43) / wNear;
+            var zFar = -invProj.M43 / wFar;
+            if (float.IsFinite(zNear) && float.IsFinite(zFar) && zNear > 1e-5f && zFar > zNear)
+            {
+                return (zNear, zFar);
+            }
+        }
+        return (0.25f, 500.0f);
+    }
+
+    internal static float LinearizeReverseZ(float rawDepth, float zNear, float zFar)
+    {
+        if (!float.IsFinite(rawDepth) || !float.IsFinite(zNear) || !float.IsFinite(zFar))
+        {
+            return zFar;
+        }
+        var denom = zNear + MathF.Max(rawDepth, 0.0f) * (zFar - zNear);
+        var linZ = (zNear * zFar) / MathF.Max(denom, 1e-6f);
+        return float.IsFinite(linZ) ? linZ : zFar;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
-    private struct GtaoBlurConstants
+    internal struct GtaoBlurConstants
     {
         public uint InputSrv;
         public uint DepthSrv;
@@ -228,5 +265,9 @@ public sealed unsafe class GtaoPass : IDisposable
         public int DirX;
         public int DirY;
         public float DepthSigma;
+        public float ZNear;
+        public float ZFar;
+        public uint Pad0;
+        public uint Pad1;
     }
 }

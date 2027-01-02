@@ -124,7 +124,7 @@ public struct TerrainSurfaceParamsGpu
     public Vector4 NeighborQuads;
     /// <summary>x = morphStart, y = morphInvRange, z = texSize (388), w = gutterCenter (2.5).</summary>
     public Vector4 MorphTexGutter;
-    /// <summary>x = demMinY, y = demScaleSpan, z = demGridRes, w = mapSize.</summary>
+    /// <summary>x = demMinY, y = demScaleSpan, z = mapSize, w = demGridRes.</summary>
     public Vector4 DemInfo;
     /// <summary>x = heightMin, y = heightMax, z = hasDelta, w = hasLeadr.</summary>
     public Vector4 BoundsAndFlags;

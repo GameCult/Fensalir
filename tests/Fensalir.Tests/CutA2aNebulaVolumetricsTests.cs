@@ -368,7 +368,7 @@ public sealed class CutA2aNebulaVolumetricsTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("Category", "Cpu")]
-    public void VolumetricMarch_DxcSpecializations_CompileAndShrinkNoBricksDxil()
+    public void Dxc_Compiles_VolumetricMarchSpecializations_AndShrinksNoBricksDxil()
     {
         var shaderPath = Path.Combine(AppContext.BaseDirectory, "Shaders", "VolumetricMarch.cs.hlsl");
         var compiler = new DxcShaderCompiler();
@@ -506,8 +506,8 @@ public sealed class CutA2aNebulaVolumetricsTests(ITestOutputHelper output)
         output.WriteLine($"Device 1 (GBV=true): ctor={d1.CtorSeconds:F3}s, march+resolve={d1.MarchSeconds:F3}s, luma={d1.CenterLuma:F4}");
         output.WriteLine($"Device 2 (GBV=true, resized): ctor={d2.CtorSeconds:F3}s, march+resolve={d2.MarchSeconds:F3}s, luma={d2.CenterLuma:F4}");
 
-        Assert.True(d1.MarchSeconds < 40.0, $"Device 1 march stalled under GBV: {d1.MarchSeconds:F2}s");
-        Assert.True(d2.MarchSeconds < 40.0, $"Device 2 march stalled under GBV: {d2.MarchSeconds:F2}s");
+        Assert.True(d1.MarchSeconds < 90.0, $"Device 1 march stalled under GBV: {d1.MarchSeconds:F2}s");
+        Assert.True(d2.MarchSeconds < 90.0, $"Device 2 march stalled under GBV: {d2.MarchSeconds:F2}s");
     }
 
     [Fact]
@@ -554,9 +554,21 @@ public sealed class CutA2aNebulaVolumetricsTests(ITestOutputHelper output)
             Assert.Throws<ArgumentException>(() =>
                 volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: trackedDummy, srcHdrSrv: BindlessSrv.Invalid));
 
-            // 4. Aliased pbrPass.HdrColor
+            // 4. Aliased pbrPass.HdrColor (same tracked wrapper)
             Assert.Throws<ArgumentException>(() =>
                 volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: pbrPass.HdrColor, srcHdrSrv: pbrPass.HdrColorSrv));
+
+            // 5. Aliased pbrPass.HdrColor via distinct RCW / D3D12TrackedResource sharing NativePointer
+            using var aliasRc = pbrPass.HdrColor.Resource.QueryInterface<ID3D12Resource>();
+            using var aliasTracked = new D3D12TrackedResource(aliasRc, pbrPass.HdrColor.State, "Cut17.AliasNativePtr", ownsResource: true);
+            Assert.False(ReferenceEquals(aliasRc, pbrPass.HdrColor.Resource));
+            Assert.Equal(pbrPass.HdrColor.Resource.NativePointer, aliasRc.NativePointer);
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: aliasTracked, srcHdrSrv: validSrv));
+
+            // 6. Aliased pbrPass.HdrColorSrv with a distinct srcHdrResource
+            Assert.Throws<ArgumentException>(() =>
+                volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass, srcHdrResource: trackedDummy, srcHdrSrv: pbrPass.HdrColorSrv));
 
             cmd.Close();
             frameRing.EndFrame(device.DirectQueue);

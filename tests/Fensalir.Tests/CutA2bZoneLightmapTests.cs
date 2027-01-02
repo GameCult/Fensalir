@@ -100,9 +100,9 @@ public sealed class CutA2bZoneLightmapTests
                 using var rbNegPos = CreateReadback(device.Device, hdrBytes);
                 using var rbPosPos = CreateReadback(device.Device, hdrBytes);
 
-                var center = new Vector2(12.0f, -8.0f);
+                var center = new Vector2(50.0f, -50.0f);
                 const float gridWorldSize = 160.0f;
-                const float qOffset = 40.0f; // +-0.25 * gridWorldSize -> uv (0.25 / 0.75)
+                const float qOffset = 40.0f; // +-0.25 * gridWorldSize -> uv (0.25 / 0.75); |center| > qOffset so zero/negated center fails
                 var zoneParams = ZoneLightmapParams.FromAetheria(
                     quadSrv,
                     center,

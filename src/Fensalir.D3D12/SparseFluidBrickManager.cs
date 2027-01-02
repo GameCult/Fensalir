@@ -183,6 +183,16 @@ public sealed class SparseFluidBrickManager
         budget = SparseFluidQualityBudgets.Get(SparseFluidQualityBudgets.Sanitize(tier));
         capacity = budget.BrickCap;
 
+        var maxGen = generationEpoch;
+        for (var i = 0; i < slotGeneration.Length; i++)
+        {
+            if (slotGeneration[i] > maxGen)
+            {
+                maxGen = slotGeneration[i];
+            }
+        }
+        generationEpoch = maxGen + 1u;
+
         slots = new BrickSlotRecord[capacity];
         slotGeneration = new uint[capacity];
         freeStack = new ushort[capacity];

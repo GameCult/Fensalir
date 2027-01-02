@@ -72,16 +72,17 @@ public sealed class Cut8MultiresBrickmapTests
 
         CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
 
-        volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.CopySource);
-        cmd.CopyBufferRegion(counterReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
-        volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.Common);
+        var allocCounter = volumetricPass.GetBrickAllocCounter(slot.Index);
+        allocCounter.Transition(cmd, ResourceStates.CopySource);
+        cmd.CopyBufferRegion(counterReadback, 0, allocCounter.Resource, 0, 4);
+        allocCounter.Transition(cmd, ResourceStates.Common);
 
-        var grid0 = volumetricPass.GetIndirectionGrid(0);
+        var grid0 = volumetricPass.GetIndirectionGrid(slot.Index, 0);
         grid0.Transition(cmd, ResourceStates.CopySource);
         cmd.CopyTextureRegion(new TextureCopyLocation(ind0Readback, indFootprint), 0, 0, 0, new TextureCopyLocation(grid0.Resource, 0), null);
         grid0.Transition(cmd, ResourceStates.Common);
 
-        var grid2 = volumetricPass.GetIndirectionGrid(2);
+        var grid2 = volumetricPass.GetIndirectionGrid(slot.Index, 2);
         grid2.Transition(cmd, ResourceStates.CopySource);
         cmd.CopyTextureRegion(new TextureCopyLocation(ind2Readback, indFootprint), 0, 0, 0, new TextureCopyLocation(grid2.Resource, 0), null);
         grid2.Transition(cmd, ResourceStates.Common);
@@ -187,14 +188,15 @@ public sealed class Cut8MultiresBrickmapTests
 
         CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
 
-        volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.CopySource);
-        cmd.CopyBufferRegion(counterReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
-        volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.Common);
+        var allocCounter = volumetricPass.GetBrickAllocCounter(slot.Index);
+        allocCounter.Transition(cmd, ResourceStates.CopySource);
+        cmd.CopyBufferRegion(counterReadback, 0, allocCounter.Resource, 0, 4);
+        allocCounter.Transition(cmd, ResourceStates.Common);
 
         var indReadbacks = new[] { ind0Readback, ind1Readback, ind2Readback };
         for (var c = 0; c < VolumetricBrickmapConfig.CascadeCount; c++)
         {
-            var g = volumetricPass.GetIndirectionGrid(c);
+            var g = volumetricPass.GetIndirectionGrid(slot.Index, c);
             g.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyTextureRegion(new TextureCopyLocation(indReadbacks[c], indFootprint), 0, 0, 0, new TextureCopyLocation(g.Resource, 0), null);
             g.Transition(cmd, ResourceStates.Common);

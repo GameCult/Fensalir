@@ -403,7 +403,7 @@ public sealed class Cut10cRestirDenoiserTests
                     viewProjJittered: viewProjJittered,
                     jitterNdc: jitterNdc,
                     prevJitterNdc: prevJitterNdc);
-                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor, frameSlotIndex: slot.Index);
 
                 // ReSTIR DI -> demodulated raw irradiance -> SVGF spatiotemporal A-Trous denoiser -> re-modulated into HdrColor.
                 restirDenoiser.PrepareRawTarget(cmd);

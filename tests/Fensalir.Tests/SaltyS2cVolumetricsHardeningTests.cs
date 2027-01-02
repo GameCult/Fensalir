@@ -173,6 +173,62 @@ public sealed class SaltyS2cVolumetricsHardeningTests
 
     [Fact]
     [Trait("Category", "Cpu")]
+    public void SparseFluidBrickManager_Reconfigure_PreservesMonotonicSlotGeneration()
+    {
+        var mgr = new SparseFluidBrickManager(SparseFluidQualityTier.Low);
+        var camPos = new Vector3(2f, 6f, 16f);
+        const float pixelAngle = 0.001f;
+        const float dt = 1f / 60f;
+        var injPos = new Vector3(2f, 6f, 2f);
+        var inj = new[]
+        {
+            SparseFluidInjectorGpu.Create(
+                SparseFluidInjectorMode.Sphere,
+                injPos,
+                injPos,
+                radius: 0.4f,
+                velDir: Vector3.UnitY,
+                speed: 1f,
+                soot: 4f,
+                dust: 0f,
+                temp: 0f,
+                fuel: 0f,
+                dustTint: Vector3.One,
+                minLod: 0,
+                maxLod: 0,
+                priority: 180),
+        };
+
+        var maxObservedGen = 0u;
+        for (var cycle = 0; cycle < 8; cycle++)
+        {
+            mgr.StepLifecycle(camPos, pixelAngle, dt, inj, ReadOnlySpan<SparseFluidActivityGpu>.Empty);
+            Assert.True(mgr.ActiveBrickCount > 0);
+            var slot = (int)mgr.ActiveBrickIds[0];
+            maxObservedGen = Math.Max(maxObservedGen, mgr.SlotGenerations[slot]);
+
+            mgr.StepLifecycle(
+                new Vector3(800f, 6f, 800f),
+                pixelAngle,
+                dt,
+                ReadOnlySpan<SparseFluidInjectorGpu>.Empty,
+                ReadOnlySpan<SparseFluidActivityGpu>.Empty);
+            Assert.Equal(0, mgr.ActiveBrickCount);
+            maxObservedGen = Math.Max(maxObservedGen, mgr.SlotGenerations[slot]);
+        }
+
+        mgr.Reconfigure(SparseFluidQualityTier.Medium);
+        Assert.True(mgr.Capacity > 0);
+        for (var i = 0; i < mgr.Capacity; i++)
+        {
+            Assert.True(
+                mgr.SlotGenerations[i] > maxObservedGen,
+                $"Expected Reconfigure() slotGeneration[{i}]={mgr.SlotGenerations[i]} > oldEvictedGen={maxObservedGen}.");
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
     public void AtmosphereAndVolumetric_SlotIndexingContracts_AndSignatures()
     {
         var atmoType = typeof(AtmospherePass);
@@ -194,11 +250,22 @@ public sealed class SaltyS2cVolumetricsHardeningTests
 
         var volType = typeof(VolumetricPass);
         Assert.NotNull(volType.GetMethod(nameof(VolumetricPass.Resize), [typeof(uint), typeof(uint)]));
+        Assert.NotNull(volType.GetProperty(nameof(VolumetricPass.HasMarchHistory)));
         Assert.NotNull(volType.GetMethod(nameof(VolumetricPass.GetIndirectionGrid), [typeof(int)]));
         Assert.NotNull(volType.GetMethod(nameof(VolumetricPass.GetIndirectionGrid), [typeof(int), typeof(int)]));
         Assert.NotNull(volType.GetMethod(nameof(VolumetricPass.GetCoarseDensityTex), [typeof(int)]));
         Assert.NotNull(volType.GetMethod(nameof(VolumetricPass.GetCoarseColorTex), [typeof(int)]));
         Assert.NotNull(volType.GetMethod(nameof(VolumetricPass.GetBrickAllocCounter), [typeof(int)]));
+
+        var skyRecord = typeof(SkyPass).GetMethod(nameof(SkyPass.Record));
+        Assert.NotNull(skyRecord);
+        var skyParams = skyRecord!.GetParameters();
+        var skySlotParam = skyParams.LastOrDefault();
+        Assert.NotNull(skySlotParam);
+        Assert.Equal("frameSlotIndex", skySlotParam!.Name);
+        Assert.Equal(typeof(int), skySlotParam.ParameterType);
+        Assert.True(skySlotParam.HasDefaultValue);
+        Assert.Equal(0, skySlotParam.DefaultValue);
 
         var fluidType = typeof(SparseFluidPass);
         Assert.NotNull(fluidType.GetMethod(nameof(SparseFluidPass.GetActivitySlotGenerations), [typeof(int)]));
@@ -239,6 +306,12 @@ public sealed class SaltyS2cVolumetricsHardeningTests
             var source = File.ReadAllText(path);
             var dxil = compiler.CompileSource(source, path, entry, profile, shaderDir, defines: defines);
             Assert.False(dxil.IsEmpty, $"{file}:{entry} ({profile}) produced empty DXIL");
+            if (file == "VolumetricResolve.cs.hlsl" && defines is ["VOL_ENABLE_BRICKS=1"])
+            {
+                Assert.True(
+                    dxil.Length < 52_000,
+                    $"Expected VolumetricResolve (VOL_ENABLE_BRICKS=1) DXIL < 52000 bytes (single brick segment loop), got {dxil.Length} bytes.");
+            }
         }
     }
 
@@ -277,6 +350,7 @@ public sealed class SaltyS2cVolumetricsHardeningTests
         };
         var clouds = CloudParamsGpu.Cumulus();
 
+        Assert.False(volumetricPass.HasMarchHistory);
         for (var f = 0; f < 2; f++)
         {
             var slot = frameRing.BeginFrame();
@@ -288,7 +362,7 @@ public sealed class SaltyS2cVolumetricsHardeningTests
             pbrPass1.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass1.DepthDsv, ClearFlags.Depth, 0f, 0);
             cmd.ClearRenderTargetView(pbrPass1.HdrRtv, new Color4(0f, 0f, 0f, 1f));
-            skyPass.Record(cmd, pbrPass1, invViewProj, atmospherePass, sunDir);
+            skyPass.Record(cmd, pbrPass1, invViewProj, atmospherePass, sunDir, frameSlotIndex: slot.Index);
 
             pbrPass1.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
@@ -301,9 +375,11 @@ public sealed class SaltyS2cVolumetricsHardeningTests
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
         }
+        Assert.True(volumetricPass.HasMarchHistory);
 
         // Resize viewport targets without recreating PSOs or 3D cloud noise.
         volumetricPass.Resize(w2, h2);
+        Assert.False(volumetricPass.HasMarchHistory);
         Assert.Equal(w2, volumetricPass.ViewportWidth);
         Assert.Equal(h2, volumetricPass.ViewportHeight);
         Assert.Equal(w2 / 2u, volumetricPass.MarchWidth);
@@ -327,7 +403,7 @@ public sealed class SaltyS2cVolumetricsHardeningTests
             pbrPass2.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass2.DepthDsv, ClearFlags.Depth, 0f, 0);
             cmd.ClearRenderTargetView(pbrPass2.HdrRtv, new Color4(0f, 0f, 0f, 1f));
-            skyPass.Record(cmd, pbrPass2, invViewProj2, atmospherePass, sunDir);
+            skyPass.Record(cmd, pbrPass2, invViewProj2, atmospherePass, sunDir, frameSlotIndex: slot.Index);
 
             pbrPass2.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
             volumetricPass.RecordAsyncCompute(
@@ -345,6 +421,7 @@ public sealed class SaltyS2cVolumetricsHardeningTests
             device.DirectQueue.ExecuteCommandList(cmd);
             frameRing.EndFrame(device.DirectQueue);
         }
+        Assert.True(volumetricPass.HasMarchHistory);
 
         device.WaitForIdle();
         AssertNoDebugErrors(device);
@@ -597,7 +674,7 @@ public sealed class SaltyS2cVolumetricsHardeningTests
                     pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
                     cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0f, 0);
                     cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
-                    skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity: 18f, skyExposure: 1.4f);
+                    skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity: 18f, skyExposure: 1.4f, frameSlotIndex: slot.Index);
 
                     pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
                     volumetricPass.RecordAsyncCompute(
@@ -825,19 +902,53 @@ public sealed class SaltyS2cVolumetricsHardeningTests
                 Flags = 0u,
             },
         };
+        var finiteHugeVelObb = new[]
+        {
+            new RigidDebrisObbColliderGpu
+            {
+                Center = new Vector3(0f, 4f, 2f),
+                Restitution = 0.35f,
+                Rotation = Quaternion.Identity,
+                HalfExtents = new Vector3(0.5f, 0.5f, 0.5f),
+                Friction = 0.55f,
+                Velocity = new Vector3(0f, 0f, 1e38f),
+                Flags = 0u,
+            },
+        };
+
+        var actScratch = new SparseFluidActivityGpu[mgr.Capacity];
+        var slotGensScratch = new uint[mgr.Capacity];
+        var budget = fluidPass.CurrentBudget;
+        var velFp = GetPlacedFootprint3D(Format.R16G16B16A16_Float, 8, (uint)budget.AtlasTexelX, (uint)budget.AtlasTexelY, (uint)budget.AtlasTexelZ, out var velBytes);
+        using var rbVel = CreateReadback(device.Device, velBytes);
 
         var hdrFp = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrBytes);
         using var rbHdr = CreateReadback(device.Device, hdrBytes);
 
+        var totalFrames = frameRing.FrameCount + 1;
+        for (var f = 0; f < totalFrames; f++)
         {
             var slot = frameRing.BeginFrame();
-            mgr.StepLifecycle(camPos, 0.008f, dt, poisonedInj, ReadOnlySpan<SparseFluidActivityGpu>.Empty, poisonedObb);
-            var fp = SparseFluidParamsGpu.Default(dt, dt);
+            var hasAct = fluidPass.TryConsumeActivity(slot.Index, actScratch, slotGensScratch, out var actCnt);
+            if (f == frameRing.FrameCount)
+            {
+                Assert.True(hasAct && actCnt > 0, "Expected 4-arg TryConsumeActivity to return valid GPU activity & slot generations on slot wrap.");
+            }
+
+            mgr.StepLifecycle(
+                camPos,
+                0.008f,
+                dt,
+                poisonedInj,
+                hasAct ? actScratch.AsSpan(0, actCnt) : ReadOnlySpan<SparseFluidActivityGpu>.Empty,
+                f == 0 ? poisonedObb : finiteHugeVelObb,
+                activitySlotGens: hasAct ? slotGensScratch.AsSpan(0, actCnt) : ReadOnlySpan<uint>.Empty);
+            var fp = SparseFluidParamsGpu.Default(dt, (f + 1) * dt);
             var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj, viewProj, viewProj, camPos, Vector2.Zero, Vector2.Zero);
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
 
             atmospherePass.RecordComputeIfDirty(cmd, slot.Index);
-            fluidPass.RecordStep(cmd, slot.Index, mgr, in fp, poisonedInj, poisonedObb);
+            fluidPass.RecordStep(cmd, slot.Index, mgr, in fp, poisonedInj, f == 0 ? poisonedObb : finiteHugeVelObb);
 
             pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
@@ -848,9 +959,14 @@ public sealed class SaltyS2cVolumetricsHardeningTests
             volumetricPass.RecordAsyncCompute(
                 cmd, slot.Index, camSrv, pbrPass.DepthSrv, atmospherePass,
                 HeightFogParamsGpu.None, CloudParamsGpu.None, [],
-                sunDir, sunIntensity: 18f, frameIndex: 0u, timeSeconds: 0.1f, cameraPos: camPos, fluidPass: fluidPass);
+                sunDir, sunIntensity: 18f, frameIndex: (uint)f, timeSeconds: 0.1f * (f + 1), cameraPos: camPos, fluidPass: fluidPass);
             volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
-            CopyTex2D(cmd, pbrPass.HdrColor, rbHdr, hdrFp);
+
+            if (f == totalFrames - 1)
+            {
+                CopyTex2D(cmd, pbrPass.HdrColor, rbHdr, hdrFp);
+                CopyTexture3DToReadback(cmd, fluidPass.VelocityAtlas, rbVel, velFp);
+            }
 
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
@@ -865,6 +981,20 @@ public sealed class SaltyS2cVolumetricsHardeningTests
         {
             Assert.True(p.X <= 65504f && p.Y <= 65504f && p.Z <= 65504f, $"Expected FP16 clamped HDR, got {p}");
         }
+
+        var vel3d = ReadRgba16f3D(rbVel, velFp, budget.AtlasTexelX, budget.AtlasTexelY, budget.AtlasTexelZ);
+        var clampedSolidCells = 0;
+        foreach (var v in vel3d)
+        {
+            Assert.True(float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z) && float.IsFinite(v.W),
+                $"Expected finite VelocityAtlas texel after 1e38f clamp, got {v}");
+            Assert.True(MathF.Abs(v.Z) <= 120.5f, $"Expected finite 1e38f velocity clamped <= 120, got {v}");
+            if (v.W >= 0.98f && v.Z >= 119.0f && v.Z <= 120.5f)
+            {
+                clampedSolidCells++;
+            }
+        }
+        Assert.True(clampedSolidCells > 0, "Expected finite Velocity=(0,0,1e38f) solid cells clamped to ~120.");
     }
 
     // ========================================================================

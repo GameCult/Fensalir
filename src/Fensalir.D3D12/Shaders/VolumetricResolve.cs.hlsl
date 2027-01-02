@@ -431,40 +431,46 @@ void MarchFullResBricks(
     }
 
     // Fast path when no valid fluid sample precedes viewZ (dFluidHit >= 1e29f).
-    if (!hasFluidSample || dFluidHit >= 1e29f)
+    bool validFluid = hasFluidSample && dFluidHit < 1e29f;
+    if (validFluid && dFluidHit <= dBrickEnter)
     {
-        MarchFullResBricksSegment(
-            cam.CameraPos, rayDir, cosFwd, pixelAngle,
-            dBrickEnter, dBrickExit, poolSaturated, params, L_out, T_out);
-        return;
+        L_out = max(fluidSample.rgb, 0.0f);
+        T_out = saturate(fluidSample.a);
     }
 
-    // Depth-ordered split: front bricks [zNear, dFluidHit] over fluidSample over back bricks [dFluidHit, viewZ].
-    float dSplit = clamp(dFluidHit, dNearStart, dNearEnd);
+    bool splitFluid = validFluid && (dFluidHit > dBrickEnter) && (dFluidHit < dBrickExit);
+    float dSplit = splitFluid ? dFluidHit : dBrickExit;
+    uint passCount = splitFluid ? 2u : 1u;
 
-    float3 L_front = 0.0f;
-    float3 T_front = 1.0f;
-    float dFrontExit = min(dBrickExit, dSplit);
-    if (dFrontExit > dBrickEnter + 1e-4f)
+    // Single brickmarch segment loop (mirrors VolumetricMarch.cs.hlsl) so DXC emits only one inlined raymarch body.
+    [loop]
+    for (uint passIdx = 0u; passIdx < passCount; ++passIdx)
     {
-        MarchFullResBricksSegment(
-            cam.CameraPos, rayDir, cosFwd, pixelAngle,
-            dBrickEnter, dFrontExit, poolSaturated, params, L_front, T_front);
+        float segEnter = (passIdx == 0u) ? dBrickEnter : dSplit;
+        float segExit = (passIdx == 0u) ? dSplit : dBrickExit;
+
+        if (segExit > segEnter + 1e-4f && max(T_out.x, max(T_out.y, T_out.z)) >= 0.02f)
+        {
+            float3 L_seg;
+            float3 T_seg;
+            MarchFullResBricksSegment(
+                cam.CameraPos, rayDir, cosFwd, pixelAngle,
+                segEnter, segExit, poolSaturated, params, L_seg, T_seg);
+            L_out += T_out * L_seg;
+            T_out *= T_seg;
+        }
+
+        if (passIdx == 0u && splitFluid)
+        {
+            L_out += T_out * max(fluidSample.rgb, 0.0f);
+            T_out *= saturate(fluidSample.a);
+        }
     }
 
-    L_out = L_front + T_front * max(fluidSample.rgb, 0.0f);
-    T_out = T_front * saturate(fluidSample.a);
-
-    float dBackEnter = max(dBrickEnter, dSplit);
-    if (dBrickExit > dBackEnter + 1e-4f)
+    if (validFluid && dFluidHit >= dBrickExit)
     {
-        float3 L_back;
-        float3 T_back;
-        MarchFullResBricksSegment(
-            cam.CameraPos, rayDir, cosFwd, pixelAngle,
-            dBackEnter, dBrickExit, poolSaturated, params, L_back, T_back);
-        L_out += T_out * L_back;
-        T_out *= T_back;
+        L_out += T_out * max(fluidSample.rgb, 0.0f);
+        T_out *= saturate(fluidSample.a);
     }
 }
 #endif
@@ -583,6 +589,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float wLum = lerp(1.0f, exp(-dLogLum * dLogLum * 1.45f), lumActive);
 
                 float wVerse = 1.0f;
+                bool verseMatches = true;
                 if (hasVerse)
                 {
                     Texture2D<uint2> verseTex = ResourceDescriptorHeap[gRoot.VerseIdSrv];
@@ -603,7 +610,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     if (d11 > maxTapD) { maxTapD = d11; tapFullPx = p11; }
 
                     uint halfVid = verseTex.Load(int3(tapFullPx, 0)).x;
-                    if (halfVid == vid)
+                    verseMatches = (halfVid == vid);
+                    if (verseMatches)
                     {
                         matchedVerseW += wSpatial * wDepth * wSky;
                     }
@@ -618,7 +626,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 accum += tapSample * w;
                 totalW += w;
 
-                if (hasFluid)
+                if (hasFluid && verseMatches)
                 {
                     Texture2D<float4> fluidScatterTex = ResourceDescriptorHeap[params.FluidScatterSrv];
                     Texture2D<float> fluidSpanTex = ResourceDescriptorHeap[params.FluidSpanSrv];
@@ -650,10 +658,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         float4 fluidSample = float4(0.0f, 0.0f, 0.0f, 1.0f);
         bool hasFluidSample = false;
-        if (hasFluid && bestFluidHitW > 0.0f && fluidTotalW > 0.0f)
+        if (hasFluid && !(hasVerse && matchedVerseW <= 0.0f) && bestFluidHitW > 0.0f && fluidTotalW > 0.0f)
         {
             fluidSample = SanitizeVolumetricRgba(fluidAccum / fluidTotalW);
             hasFluidSample = isfinite(dFluidHit) && (dFluidHit < 1e29f) && (dFluidHit < dNearEndCheck) && (fluidSample.a < 0.9999f || any(fluidSample.rgb > 1e-6f));
+            if (!hasFluidSample)
+            {
+                fluidSample = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
         }
 
 #if VOL_ENABLE_BRICKS

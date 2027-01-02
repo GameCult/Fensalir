@@ -151,7 +151,7 @@ public sealed class Cut8FireHillClimbTests
                         jitterNdc: Vector2.Zero,
                         prevJitterNdc: Vector2.Zero);
 
-                    skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
+                    skyPass.Record(cmd, pbrPass, invViewProj, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor, frameSlotIndex: slot.Index);
 
                     var vpls = SponzaShowcaseRunner.BuildBrazierVpls(cornerBasins, distantCourtyardBowls, timeSeconds);
                     restirPass.Record(cmd, slot.Index, camSrv, pbrPass, vpls, frameIdx, zNear: zNear, zFar: zFar);

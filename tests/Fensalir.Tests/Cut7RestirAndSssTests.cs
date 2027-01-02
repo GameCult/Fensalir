@@ -491,7 +491,7 @@ public sealed class Cut7RestirAndSssTests
                 pbrPass.Record(
                     cmd, slot.Index, viewProjUnjittered, camPos, drawItems, new Color4(0f, 0f, 0f, 1f), ibl, shadowSrv,
                     usedDepthPrepass: true, aoSrv: gtaoPass.AoSrv, contactShadowSrv: contactShadowPass.ContactShadowSrv);
-                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor, frameSlotIndex: slot.Index);
                 CopyTex2D(cmd, pbrPass.HdrColor, hdrOffReadback, hdrFootprint);
                 gtaoPass.AoFinal.Transition(cmd, ResourceStates.Common);
                 contactShadowPass.MaskTarget.Transition(cmd, ResourceStates.Common);
@@ -557,7 +557,7 @@ public sealed class Cut7RestirAndSssTests
                     viewProjJittered: viewProjJittered,
                     jitterNdc: jitterNdc,
                     prevJitterNdc: prevJitterNdc);
-                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, sunIntensity, 0.85f, sunColor, frameSlotIndex: slot.Index);
 
                 // Shade all 64 dynamic brazier flame-voxel VPLs via unbiased pairwise-MIS ReSTIR DI.
                 restirPass.Record(cmd, slot.Index, camSrv, pbrPass, vpls, frameIndex, zNear: zNear, zFar: zFar);
@@ -823,17 +823,18 @@ public sealed class Cut7RestirAndSssTests
                     viewProjJittered: viewProjJittered,
                     jitterNdc: jitterNdc,
                     prevJitterNdc: prevJitterNdc);
-                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 14f, 1.15f, sunColor);
+                skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, sunDir, 14f, 1.15f, sunColor, frameSlotIndex: slot.Index);
                 restirPass.Record(cmd, slot.Index, camSrv, pbrPass, fireballLights, frameIndex, zNear: zNear, zFar: zFar);
                 volumetricPass.RecordResolve(cmd, slot.Index, camSrv, pbrPass);
 
                 if (frameIndex == 7)
                 {
                     CopyTex2D(cmd, pbrPass.HdrColor, hdrReadback, hdrFootprint);
-                    var prevAllocState = volumetricPass.BrickAllocCounter.State;
-                    volumetricPass.BrickAllocCounter.Transition(cmd, ResourceStates.CopySource);
-                    cmd.CopyBufferRegion(allocReadback, 0, volumetricPass.BrickAllocCounter.Resource, 0, 4);
-                    volumetricPass.BrickAllocCounter.Transition(cmd, prevAllocState);
+                    var allocCounter = volumetricPass.GetBrickAllocCounter(slot.Index);
+                    var prevAllocState = allocCounter.State;
+                    allocCounter.Transition(cmd, ResourceStates.CopySource);
+                    cmd.CopyBufferRegion(allocReadback, 0, allocCounter.Resource, 0, 4);
+                    allocCounter.Transition(cmd, prevAllocState);
                 }
 
                 taaPass.Record(

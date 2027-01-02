@@ -83,7 +83,7 @@ public sealed class Cut6AtmosphereTests
                 CommandListType.Direct, slot.DirectAllocator);
 
             Assert.True(atmospherePass.RecordComputeIfDirty(cmd, slot.Index));
-            Assert.False(atmospherePass.IsDirty);
+            Assert.False(atmospherePass.IsSlotDirty(slot.Index));
             Assert.False(atmospherePass.RecordComputeIfDirty(cmd, slot.Index));
 
             // Render SkyPass with depth cleared to Reverse-Z far (0.0f) so every pixel shades sky.
@@ -91,12 +91,12 @@ public sealed class Cut6AtmosphereTests
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0);
             cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
-            skyPass.Record(cmd, pbrPass, invViewProjNoon, atmospherePass, noonSunDir, sunIntensity: 18f, skyExposure: 1.4f);
+            skyPass.Record(cmd, pbrPass, invViewProjNoon, atmospherePass, noonSunDir, sunIntensity: 18f, skyExposure: 1.4f, frameSlotIndex: slot.Index);
 
             // Copy all 3 LUTs for numeric verification (starting from Common, restoring to Common).
-            CopyLut(cmd, atmospherePass.TransmittanceTex, tReadback, tFootprint);
-            CopyLut(cmd, atmospherePass.MultiScatteringTex, mReadback, mFootprint);
-            CopyLut(cmd, atmospherePass.SkyViewTex, sNoonReadback, sFootprint);
+            CopyLut(cmd, atmospherePass.GetTransmittanceTex(slot.Index), tReadback, tFootprint);
+            CopyLut(cmd, atmospherePass.GetMultiScatteringTex(slot.Index), mReadback, mFootprint);
+            CopyLut(cmd, atmospherePass.GetSkyViewTex(slot.Index), sNoonReadback, sFootprint);
 
             cmd.Close();
             device.DirectQueue.ExecuteCommandList(cmd);
@@ -120,7 +120,7 @@ public sealed class Cut6AtmosphereTests
             var bakeToken = asyncCompute.SubmitAfterDirect(slot, bindless, directDone, cmdCompute =>
             {
                 Assert.True(atmospherePass.RecordComputeIfDirty(cmdCompute, slot.Index));
-                Assert.False(atmospherePass.IsDirty);
+                Assert.False(atmospherePass.IsSlotDirty(slot.Index));
             });
             asyncCompute.WaitOnDirectQueue(bakeToken);
 
@@ -131,9 +131,9 @@ public sealed class Cut6AtmosphereTests
             pbrPass.HdrColor.Transition(cmd, ResourceStates.RenderTarget);
             cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0);
             cmd.ClearRenderTargetView(pbrPass.HdrRtv, new Color4(0f, 0f, 0f, 1f));
-            skyPass.Record(cmd, pbrPass, invViewProjSunset, atmospherePass, sunsetSunDir, sunIntensity: 18f, skyExposure: 1.4f);
+            skyPass.Record(cmd, pbrPass, invViewProjSunset, atmospherePass, sunsetSunDir, sunIntensity: 18f, skyExposure: 1.4f, frameSlotIndex: slot.Index);
 
-            CopyLut(cmd, atmospherePass.SkyViewTex, sSunsetReadback, sFootprint);
+            CopyLut(cmd, atmospherePass.GetSkyViewTex(slot.Index), sSunsetReadback, sFootprint);
             pbrPass.HdrColor.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyTextureRegion(
                 new TextureCopyLocation(hdrSunsetReadback, hdrFootprint),

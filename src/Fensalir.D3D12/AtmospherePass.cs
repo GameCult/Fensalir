@@ -115,7 +115,6 @@ public sealed unsafe class AtmospherePass : IDisposable
     private readonly int frameCount;
 
     private AtmospherePreset preset;
-    private int activeSlot;
     private bool disposed;
 
     public AtmospherePass(
@@ -236,18 +235,18 @@ public sealed unsafe class AtmospherePass : IDisposable
     }
 
     public int FrameCount => frameCount;
-    public D3D12TrackedResource TransmittanceTex => GetTransmittanceTex(activeSlot);
-    public D3D12TrackedResource MultiScatteringTex => GetMultiScatteringTex(activeSlot);
-    public D3D12TrackedResource SkyViewTex => GetSkyViewTex(activeSlot);
-    public BindlessSrv TransmittanceSrv => GetTransmittanceSrv(activeSlot);
-    public BindlessSrv MultiScatteringSrv => GetMultiScatteringSrv(activeSlot);
-    public BindlessSrv SkyViewSrv => GetSkyViewSrv(activeSlot);
+    public D3D12TrackedResource TransmittanceTex => GetTransmittanceTex(0);
+    public D3D12TrackedResource MultiScatteringTex => GetMultiScatteringTex(0);
+    public D3D12TrackedResource SkyViewTex => GetSkyViewTex(0);
+    public BindlessSrv TransmittanceSrv => GetTransmittanceSrv(0);
+    public BindlessSrv MultiScatteringSrv => GetMultiScatteringSrv(0);
+    public BindlessSrv SkyViewSrv => GetSkyViewSrv(0);
     public BindlessSampler ClampSampler => clampSampler;
     public uint ClampSamplerIdx => clampSampler.Index;
     public BindlessSampler SkyViewSampler => skyViewSampler;
     public uint SkyViewSamplerIdx => skyViewSampler.Index;
     public AtmospherePreset Preset => preset;
-    public bool IsDirty => dirtyFlags[activeSlot];
+    public bool IsDirty => dirtyFlags[0];
 
     public D3D12TrackedResource GetTransmittanceTex(int frameSlotIndex = 0)
     {
@@ -316,7 +315,7 @@ public sealed unsafe class AtmospherePass : IDisposable
         return Vector3.Normalize(dir);
     }
 
-    public AtmosphereParamsGpu Params => GetParams(activeSlot);
+    public AtmosphereParamsGpu Params => GetParams(0);
 
     public AtmosphereParamsGpu GetParams(int frameSlotIndex = 0)
     {
@@ -381,7 +380,6 @@ public sealed unsafe class AtmospherePass : IDisposable
         ArgumentNullException.ThrowIfNull(commandList);
         ValidateFrameSlot(frameSlotIndex);
 
-        activeSlot = frameSlotIndex;
         if (!dirtyFlags[frameSlotIndex])
         {
             return false;

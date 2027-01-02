@@ -1142,7 +1142,7 @@ public static class SponzaShowcaseRunner
                             skyVisWorldSizeXZ: skyVisWorldSizeXZ,
                             iblTint: preset.IblTint);
 
-                        skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, preset.SunDir, preset.SunIntensity, preset.SkyExposure, preset.SunColor);
+                        skyPass.Record(cmd, pbrPass, invViewProjUnjittered, atmospherePass, preset.SunDir, preset.SunIntensity, preset.SkyExposure, preset.SunColor, frameSlotIndex: slot.Index);
                         directProfiler.EndScope(cmd, "PBR+Sky");
 
                         if (restirEnabled)

@@ -67,16 +67,19 @@ public sealed unsafe class SkyPass : IDisposable
         Vector3 directionToSun,
         float sunIntensity = 18.0f,
         float skyExposure = 1.45f,
-        Vector3? sunColor = null)
+        Vector3? sunColor = null,
+        int frameSlotIndex = 0)
     {
         ArgumentNullException.ThrowIfNull(commandList);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentNullException.ThrowIfNull(atmospherePass);
 
-        atmospherePass.SkyViewTex.Transition(
+        var skyViewTex = atmospherePass.GetSkyViewTex(frameSlotIndex);
+        var transmittanceTex = atmospherePass.GetTransmittanceTex(frameSlotIndex);
+        skyViewTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
-        atmospherePass.TransmittanceTex.Transition(
+        transmittanceTex.Transition(
             commandList,
             ResourceStates.PixelShaderResource | ResourceStates.NonPixelShaderResource);
 
@@ -92,14 +95,14 @@ public sealed unsafe class SkyPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(pso!);
 
-        var atmoParams = atmospherePass.Params;
+        var atmoParams = atmospherePass.GetParams(frameSlotIndex);
         var rc = new SkyRootConstants
         {
             InvViewProj = invViewProj,
             SunDir = AtmospherePass.SafeNormalizeDirection(directionToSun),
             SunIntensity = sunIntensity,
-            SkyViewSrv = atmospherePass.SkyViewSrv.Index,
-            TransmittanceSrv = atmospherePass.TransmittanceSrv.Index,
+            SkyViewSrv = atmospherePass.GetSkyViewSrv(frameSlotIndex).Index,
+            TransmittanceSrv = atmospherePass.GetTransmittanceSrv(frameSlotIndex).Index,
             ClampSamplerIdx = atmospherePass.ClampSamplerIdx,
             SkyViewSamplerIdx = atmospherePass.SkyViewSamplerIdx,
             SunColor = sunColor ?? new Vector3(1.0f, 0.98f, 0.94f),
@@ -113,8 +116,8 @@ public sealed unsafe class SkyPass : IDisposable
         commandList.DrawInstanced(3, 1, 0, 0);
 
         // Restore LUTs to Common so AsyncComputeQueue can re-bake cleanly on any future frame.
-        atmospherePass.SkyViewTex.Transition(commandList, ResourceStates.Common);
-        atmospherePass.TransmittanceTex.Transition(commandList, ResourceStates.Common);
+        skyViewTex.Transition(commandList, ResourceStates.Common);
+        transmittanceTex.Transition(commandList, ResourceStates.Common);
     }
 
     public void Dispose()

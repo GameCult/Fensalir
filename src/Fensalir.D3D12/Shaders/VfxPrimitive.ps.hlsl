@@ -10,6 +10,7 @@ static const uint KIND_CONE_SHELL   = 2u;
 static const uint KIND_CYLINDER_VEIL = 3u;
 static const uint KIND_RING_DISC    = 4u;
 
+static const uint BLEND_ADDITIVE = 0u;
 static const uint BLEND_ALPHA = 1u;
 
 static const uint SHAPE_SOFT_DISC     = 0u;
@@ -288,7 +289,14 @@ float4 main(PsIn input) : SV_Target0
         rgb = lerp(rgb, float3(luma, luma, luma) * 1.35f, hot * 0.65f);
     }
 
-    float alpha = saturate(saturate(baseColor.a) * mask * max(inst.AlphaScale, 0.0f) * softFade);
+    float rawAlpha = saturate(baseColor.a) * mask * max(inst.AlphaScale, 0.0f) * softFade;
+    if (isnan(rawAlpha) || isinf(rawAlpha))
+    {
+        discard;
+    }
+    float alpha = (inst.BlendMode == BLEND_ALPHA)
+        ? saturate(rawAlpha)
+        : clamp(rawAlpha, 0.0f, 65504.0f);
 
     if (any(isnan(rgb)) || any(isinf(rgb)) || isnan(alpha) || isinf(alpha) || alpha < 0.002f)
     {

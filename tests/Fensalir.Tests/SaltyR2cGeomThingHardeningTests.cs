@@ -178,6 +178,13 @@ public sealed class SaltyR2cGeomThingHardeningTests
             targetHeight: 1080u,
             out _));
 
+        Assert.False(ThingOverlayPass.TryComputeScissorRect(
+            new ThingRect { x = float.NegativeInfinity, y = 0f, w = float.PositiveInfinity, h = 100f },
+            scale: 1f,
+            targetWidth: 1920u,
+            targetHeight: 1080u,
+            out _));
+
         // 5. ImageSrvResolver BindlessSrv validation
         Assert.False(ThingOverlayPass.IsValidBindlessSrv(BindlessSrv.Invalid));
         Assert.False(ThingOverlayPass.IsValidBindlessSrv(new BindlessSrv(BindlessHeap.MaxResourceDescriptors)));
@@ -288,6 +295,16 @@ public sealed class SaltyR2cGeomThingHardeningTests
         Assert.False(ClusterPageCachePolicy.SelectEvictionVictim(
             slots, currentFrame: 20UL, evictionGraceFrames: 4, hasCamera: true, Vector3.Zero, requestedPageDistWorld: 10f, out _));
 
+        // Even when evictionGraceFrames == 0, age == 0 same-frame uploads are protected in Pass 1 and Pass 2,
+        // while age == 1 (prior GPU feedback frame) is evictable.
+        slots[1].LastUsedFrame = 19UL;
+        Assert.True(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, currentFrame: 20UL, evictionGraceFrames: 0, hasCamera: true, Vector3.Zero, requestedPageDistWorld: 10f, out victim));
+        Assert.Equal(1u, victim);
+        slots[1].LastUsedFrame = 20UL;
+        Assert.False(ClusterPageCachePolicy.SelectEvictionVictim(
+            slots, currentFrame: 20UL, evictionGraceFrames: 0, hasCamera: true, Vector3.Zero, requestedPageDistWorld: 10f, out _));
+
         // TransformPageBounds sanitizes NaN model
         var nanMatrix = new Matrix4x4(
             float.NaN, 0f, 0f, 0f,
@@ -336,6 +353,15 @@ public sealed class SaltyR2cGeomThingHardeningTests
                 Assert.Equal((0, 0), streamer.GetFailureCountsForAsset(2, 5u));
                 Assert.Equal(EnqueueResult.Enqueued, streamer.TryEnqueue(in req));
                 SpinWaitUntil(() => streamer.PendingIoCount == 0, timeoutMs: 2000);
+
+                // In-flight PurgeAsset while request is queued/running must prevent worker catch blocks from re-inserting stale failures.
+                using var gate = new ManualResetEventSlim(false);
+                using var gatedStreamer = new ClusterPageStreamer(ClusterPageStreamer.DefaultIoChannelCapacity, gate);
+                Assert.Equal(EnqueueResult.Enqueued, gatedStreamer.TryEnqueue(in req));
+                gatedStreamer.PurgeAsset(2, 5u);
+                gate.Set();
+                SpinWaitUntil(() => gatedStreamer.PendingIoCount == 0, timeoutMs: 2000);
+                Assert.Equal((0, 0), gatedStreamer.GetFailureCountsForAsset(2, 5u));
             }
 
             // 2. Concurrent ReadPage + Dispose never crashes or leaks unhandled handle race.
@@ -406,10 +432,13 @@ public sealed class SaltyR2cGeomThingHardeningTests
         Assert.Equal(0.55f, safeColl.Friction);
         Assert.Equal(1f, safeColl.Restitution);
 
-        // FireworksPass deltaTime clamp [0, 0.1]
+        // FireworksPass deltaTime clamp [0, 60]
         Assert.Equal(0f, FireworksPass.SanitizeDeltaTime(float.NaN));
+        Assert.Equal(0f, FireworksPass.SanitizeDeltaTime(float.PositiveInfinity));
         Assert.Equal(0f, FireworksPass.SanitizeDeltaTime(-0.5f));
-        Assert.Equal(0.1f, FireworksPass.SanitizeDeltaTime(10f));
+        Assert.Equal(60f, FireworksPass.SanitizeDeltaTime(1e30f));
+        Assert.Equal(60f, FireworksPass.SanitizeDeltaTime(100f));
+        Assert.Equal(1.5f, FireworksPass.SanitizeDeltaTime(1.5f));
         Assert.Equal(0.016f, FireworksPass.SanitizeDeltaTime(0.016f));
 
         // VfxPrimitivePass instance sanitizer
@@ -470,7 +499,7 @@ public sealed class SaltyR2cGeomThingHardeningTests
         }
 
         using var tooManyPinned = ClodAssetLoader.Open(new MemoryStream(BuildMultiPageClod(16, compressPages: false, onlyFirstPinned: false), writable: false));
-        Assert.Throws<InvalidOperationException>(() => clusterPass.RegisterAsset(tooManyPinned));
+        Assert.Throws<InvalidOperationException>(() => clusterPass.RegisterAsset(tooManyPinned, materialTableSrv: null, enableStreaming: true));
 
         device.WaitForIdle();
         AssertNoDebugErrors(device);

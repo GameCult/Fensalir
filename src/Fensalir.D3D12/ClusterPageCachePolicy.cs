@@ -103,7 +103,7 @@ public static class ClusterPageCachePolicy
             }
 
             var age = currentFrame >= slot.LastUsedFrame ? (currentFrame - slot.LastUsedFrame) : 0UL;
-            if (age < minGrace)
+            if (age < minGrace || slot.LastUsedFrame >= currentFrame)
             {
                 continue;
             }

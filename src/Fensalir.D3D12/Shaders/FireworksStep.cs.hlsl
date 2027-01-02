@@ -100,7 +100,7 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
         }
         else if (st.MaxLife > 0.0f)
         {
-            float dt = isfinite(p.DeltaTime) ? clamp(p.DeltaTime, 0.0f, 0.1f) : 0.0f;
+            float dt = isfinite(p.DeltaTime) ? clamp(p.DeltaTime, 0.0f, 60.0f) : 0.0f;
             float age = st.Age + dt;
             if (dt > 0.0f && !(age < st.MaxLife))
             {

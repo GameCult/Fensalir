@@ -1172,38 +1172,39 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         uint targetHeight,
         out RectI rect)
     {
-        if (float.IsNaN(scissor.x) || float.IsNaN(scissor.y) || float.IsNaN(scissor.w) || float.IsNaN(scissor.h) ||
+        if (!float.IsFinite(scissor.x) || !float.IsFinite(scissor.y) ||
+            float.IsNaN(scissor.w) || float.IsNaN(scissor.h) ||
             scissor.w <= 0f || scissor.h <= 0f || targetWidth == 0u || targetHeight == 0u)
         {
             rect = default;
             return false;
         }
 
-        var safeScale = scale > 0f && float.IsFinite(scale) ? scale : 1f;
-        var maxW = (float)Math.Min(targetWidth, (uint)int.MaxValue);
-        var maxH = (float)Math.Min(targetHeight, (uint)int.MaxValue);
+        var safeScale = scale > 0f && float.IsFinite(scale) ? (double)scale : 1.0;
+        var maxW = (double)Math.Min(targetWidth, (uint)int.MaxValue);
+        var maxH = (double)Math.Min(targetHeight, (uint)int.MaxValue);
 
-        var rawLeft = scissor.x * safeScale;
-        var rawTop = scissor.y * safeScale;
-        var rawRight = float.IsPositiveInfinity(scissor.w) ? maxW : (scissor.x + scissor.w) * safeScale;
-        var rawBottom = float.IsPositiveInfinity(scissor.h) ? maxH : (scissor.y + scissor.h) * safeScale;
-        if (float.IsNaN(rawRight) || float.IsNaN(rawBottom))
+        var rawLeft = (double)scissor.x * safeScale;
+        var rawTop = (double)scissor.y * safeScale;
+        var rawRight = float.IsPositiveInfinity(scissor.w) ? maxW : ((double)scissor.x + scissor.w) * safeScale;
+        var rawBottom = float.IsPositiveInfinity(scissor.h) ? maxH : ((double)scissor.y + scissor.h) * safeScale;
+        if (double.IsNaN(rawRight) || double.IsNaN(rawBottom))
         {
             rect = default;
             return false;
         }
 
-        var leftF = Math.Clamp(MathF.Floor(rawLeft), 0f, maxW);
-        var topF = Math.Clamp(MathF.Floor(rawTop), 0f, maxH);
-        var rightF = Math.Clamp(MathF.Ceiling(rawRight), leftF, maxW);
-        var bottomF = Math.Clamp(MathF.Ceiling(rawBottom), topF, maxH);
+        var leftD = Math.Clamp(Math.Floor(rawLeft), 0.0, maxW);
+        var topD = Math.Clamp(Math.Floor(rawTop), 0.0, maxH);
+        var rightD = Math.Clamp(Math.Ceiling(rawRight), leftD, maxW);
+        var bottomD = Math.Clamp(Math.Ceiling(rawBottom), topD, maxH);
 
         var maxWInt = (int)Math.Min(targetWidth, (uint)int.MaxValue);
         var maxHInt = (int)Math.Min(targetHeight, (uint)int.MaxValue);
-        var left = Math.Clamp((int)leftF, 0, maxWInt);
-        var top = Math.Clamp((int)topF, 0, maxHInt);
-        var right = Math.Clamp((int)rightF, left, maxWInt);
-        var bottom = Math.Clamp((int)bottomF, top, maxHInt);
+        var left = Math.Clamp((int)leftD, 0, maxWInt);
+        var top = Math.Clamp((int)topD, 0, maxHInt);
+        var right = Math.Clamp((int)rightD, left, maxWInt);
+        var bottom = Math.Clamp((int)bottomD, top, maxHInt);
         if (right <= left || bottom <= top)
         {
             rect = default;
@@ -1551,6 +1552,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
             ID3D12Resource? tex = null;
             ID3D12Resource? uploadBuf = null;
+            var srv = BindlessSrv.Invalid;
             var addedToSlotUploads = false;
             try
             {
@@ -1596,7 +1598,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 commandList.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
                 commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(tex, ResourceStates.CopyDest, ResourceStates.PixelShaderResource));
 
-                var srv = bindless.AllocateSrv(tex, new ShaderResourceViewDescription
+                srv = bindless.AllocateSrv(tex, new ShaderResourceViewDescription
                 {
                     Format = Format.R8G8B8A8_UNorm,
                     ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
@@ -1611,6 +1613,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 if (!addedToSlotUploads)
                 {
                     uploadBuf?.Dispose();
+                }
+                if (srv.IsValid)
+                {
+                    bindless.Retire(srv);
                 }
                 bindless.RetireResource(tex);
                 throw;

@@ -343,7 +343,7 @@ public sealed unsafe class FireworksPass : IDisposable
     /// <see cref="RecordStep"/> and resets the ring cursor and high-water mark.
     /// </summary>
     internal static float SanitizeDeltaTime(float deltaTime) =>
-        float.IsFinite(deltaTime) ? Math.Clamp(deltaTime, 0f, 0.1f) : 0f;
+        float.IsFinite(deltaTime) ? Math.Clamp(deltaTime, 0f, 60f) : 0f;
 
     public void Clear()
     {

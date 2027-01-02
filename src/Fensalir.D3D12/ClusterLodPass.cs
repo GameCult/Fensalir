@@ -590,7 +590,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(asset);
 
-        if (asset.PinnedPageCount > pagePool!.SlotCount)
+        if (enableStreaming && asset.PinnedPageCount > pagePool!.SlotCount)
         {
             throw new InvalidOperationException(
                 $"ClodAsset '{asset.SourcePath ?? "<stream>"}' requires {asset.PinnedPageCount} pinned pages, exceeding PagePool capacity ({pagePool.SlotCount} slots).");
@@ -1393,6 +1393,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
 
     private void ProcessFeedbackReadback(ReadOnlySpan<uint> usedPageWords, ReadOnlySpan<uint> requestedGroupWords)
     {
+        ulong feedbackFrame = frameNumber > 1 ? frameNumber - 1 : 0;
         var channelFull = false;
         for (var i = 0; i < assets.Count; i++)
         {
@@ -1426,7 +1427,7 @@ public sealed unsafe class ClusterLodPass : IDisposable
                     var slot = pageResidentCpu[rec.PageOffset + (uint)p];
                     if (slot != ClusterLodConstants.InvalidIndex)
                     {
-                        pagePool!.TouchSlot(slot, frameNumber);
+                        pagePool!.TouchSlot(slot, feedbackFrame);
                     }
                 }
             }

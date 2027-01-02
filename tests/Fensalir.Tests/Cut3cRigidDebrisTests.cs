@@ -408,7 +408,7 @@ public sealed class Cut3cRigidDebrisTests
                 new Vector3(0.15f, 0.15f, 0.15f),
                 Vector3.Zero,
                 Vector3.Zero,
-                maxLife: 1.0f,
+                maxLife: 0.1f,
                 seed: (uint)(i + 1));
         }
 
@@ -432,7 +432,7 @@ public sealed class Cut3cRigidDebrisTests
         {
             var slot = frameRing.BeginFrame();
             using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
-            wrapPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 1.5f, 1.52f, in noDem, groundY: 0f);
+            wrapPass.RecordStep(cmd, slot.Index, ReadOnlySpan<RigidDebrisSpawnGpu>.Empty, ReadOnlySpan<RigidDebrisObbColliderGpu>.Empty, 0.1f, 0.12f, in noDem, groundY: 0f);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.CopySource);
             cmd.CopyBufferRegion(wrapDeadRb, 0, wrapPass.IndirectArgsBuffer.Resource, 0, argsSize);
             wrapPass.IndirectArgsBuffer.Transition(cmd, ResourceStates.Common);

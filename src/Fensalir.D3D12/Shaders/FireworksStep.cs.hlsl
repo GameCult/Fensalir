@@ -90,14 +90,24 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
     if (id.x < p.ActiveCount)
     {
         FireworksParticle st = states[id.x];
-        if (st.MaxLife > 0.0f)
+        if (!isfinite(st.MaxLife) || !isfinite(st.Age) || st.Age < 0.0f)
         {
-            float dt = max(0.0f, p.DeltaTime);
+            st.MaxLife = 0.0f;
+            st.Age = 0.0f;
+            st.Position = all(isfinite(st.Position)) ? st.Position : float3(0.0f, 0.0f, 0.0f);
+            st.Velocity = all(isfinite(st.Velocity)) ? st.Velocity : float3(0.0f, 0.0f, 0.0f);
+            states[id.x] = st;
+        }
+        else if (st.MaxLife > 0.0f)
+        {
+            float dt = isfinite(p.DeltaTime) ? max(0.0f, p.DeltaTime) : 0.0f;
             float age = st.Age + dt;
             if (dt > 0.0f && !(age < st.MaxLife))
             {
                 st.Age = age;
                 st.MaxLife = 0.0f;
+                st.Position = all(isfinite(st.Position)) ? st.Position : float3(0.0f, 0.0f, 0.0f);
+                st.Velocity = all(isfinite(st.Velocity)) ? st.Velocity : float3(0.0f, 0.0f, 0.0f);
                 states[id.x] = st;
             }
             else
@@ -106,7 +116,13 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                 {
                     st.Age = age;
                     float ageNorm = clamp(age / st.MaxLife, 0.0f, 1.0f);
-                    if (st.Subtype >= 6u)
+                    if (!all(isfinite(st.Position)) || !all(isfinite(st.Velocity)))
+                    {
+                        st.Position = all(isfinite(st.Position)) ? st.Position : float3(0.0f, 0.0f, 0.0f);
+                        st.Velocity = float3(0.0f, 0.0f, 0.0f);
+                        st.MaxLife = 0.0f;
+                    }
+                    else if (st.Subtype >= 6u)
                     {
                         // Type 6: BurstFlashHalo stays anchored at burst apex.
                         st.Velocity = float3(0.0f, 1.0f, 0.0f);
@@ -114,24 +130,28 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                     else
                     {
                         float pSeed = (float)(st.PackedSeeds & 0xFFFFu) / 65535.0f;
-                        float3 windVel = float3(p.WindX, 0.0f, p.WindZ) * 0.55f;
+                        float windX = isfinite(p.WindX) ? p.WindX : 0.0f;
+                        float windZ = isfinite(p.WindZ) ? p.WindZ : 0.0f;
+                        float3 windVel = float3(windX, 0.0f, windZ) * 0.55f;
                         float3 vRel = st.Velocity - windVel;
                         float relSpeed = length(vRel);
 
                         bool isTrail = (st.Subtype == 1u);
                         float quadCoef = isTrail ? 0.0068f : 0.0042f;
                         float linCoef = isTrail ? 0.30f : 0.18f;
-                        float dragStep = min(0.65f, (st.Drag * quadCoef * relSpeed + st.Drag * linCoef) * dt);
+                        float safeDrag = isfinite(st.Drag) ? max(0.0f, st.Drag) : 0.0f;
+                        float dragStep = min(0.65f, (safeDrag * quadCoef * relSpeed + safeDrag * linCoef) * dt);
                         float3 vel = st.Velocity - vRel * dragStep;
 
                         float grav = 12.5f;
+                        float simT = isfinite(p.SimTime) ? p.SimTime : 0.0f;
                         if (isTrail)
                         {
                             // TrailGlitter / GoldenWillow droops gracefully with alpine flutter.
                             grav = 9.5f;
-                            float flutter = sin(p.SimTime * (5.0f + pSeed * 4.0f) + pSeed * 25.13f);
+                            float flutter = sin(simT * (5.0f + pSeed * 4.0f) + pSeed * 25.13f);
                             vel.x += flutter * 0.85f * dt;
-                            vel.z += cos(p.SimTime * (4.3f + pSeed * 3.5f) + pSeed * 18.84f) * 0.85f * dt;
+                            vel.z += cos(simT * (4.3f + pSeed * 3.5f) + pSeed * 18.84f) * 0.85f * dt;
                         }
                         else if (st.Subtype == 2u)
                         {
@@ -156,12 +176,13 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                         }
 
                         vel.y -= grav * dt;
-                        st.Position += vel * dt;
-                        st.Velocity = vel;
+                        float3 nextPos = st.Position + vel * dt;
+                        st.Position = all(isfinite(nextPos)) ? nextPos : float3(0.0f, 0.0f, 0.0f);
+                        st.Velocity = all(isfinite(vel)) ? vel : float3(0.0f, 0.0f, 0.0f);
                     }
                     states[id.x] = st;
                 }
-                alive = (st.Age < st.MaxLife);
+                alive = (st.MaxLife > 0.0f) && (st.Age < st.MaxLife);
             }
         }
     }

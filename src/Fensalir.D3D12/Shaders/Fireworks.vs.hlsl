@@ -79,7 +79,9 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     uint poolIdx = aliveIndices[instanceId];
     FireworksParticle st = states[poolIdx];
 
-    if (st.MaxLife <= 0.0001f || st.Age >= st.MaxLife)
+    if (!all(isfinite(st.Position)) || !all(isfinite(st.Velocity)) || !all(isfinite(st.Color)) ||
+        !isfinite(st.Age) || !isfinite(st.MaxLife) ||
+        st.MaxLife <= 0.0001f || st.Age < 0.0f || st.Age >= st.MaxLife)
     {
         return EmitDegenerate(st.Subtype);
     }
@@ -89,22 +91,22 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     float toCamLen2 = dot(toCamVec, toCamVec);
     float distToCam = sqrt(max(toCamLen2, 1e-6f));
     float camFade = smoothstep(2.5f, 8.0f, distToCam);
-    if (distToCam < 2.5f)
+    if (!isfinite(distToCam) || distToCam < 2.5f)
     {
         return EmitDegenerate(st.Subtype);
     }
 
     float2 uvC = kQuadCorners[vertexId % 6u];
-    float baseSizeM = max(0.08f, st.BaseSizeM);
+    float baseSizeM = isfinite(st.BaseSizeM) ? max(0.08f, st.BaseSizeM) : 0.08f;
     float safeMaxLife = max(0.02f, st.MaxLife);
     float ageNorm = clamp(st.Age / safeMaxLife, 0.0f, 1.0f);
     float seed01 = (float)(st.PackedSeeds & 0xFFFFu) / 65535.0f;
     float sizeRand = (float)((st.PackedSeeds >> 16u) & 0xFFFFu) / 65535.0f;
-    float initTemp = clamp(st.InitTemp, 0.05f, 1.0f);
+    float initTemp = isfinite(st.InitTemp) ? clamp(st.InitTemp, 0.05f, 1.0f) : 0.5f;
 
-    float oneMinus = max(1e-5f, 1.0f - ageNorm);
+    float oneMinus = 1.0f - ageNorm;
     float coolExp = (st.Subtype >= 6u) ? 1.85f : ((st.Subtype == 1u) ? 1.05f : 0.82f);
-    float temp = clamp(pow(oneMinus, coolExp) * initTemp, 0.0f, 1.0f);
+    float temp = clamp(pow(max(1e-6f, oneMinus), coolExp) * initTemp, 0.0f, 1.0f);
 
     float3 toCam = toCamVec / distToCam;
     float3 upRef = abs(toCam.y) > 0.99f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);

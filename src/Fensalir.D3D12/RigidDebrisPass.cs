@@ -21,6 +21,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
     public const uint DefaultMaxColliders = 64;
     public const uint CubeVertexCount = 36;
     private const uint ThreadGroupSize = 64;
+    public const uint MaxDispatchableCapacity = 65_535u * ThreadGroupSize;
 
     private readonly BindlessHeap bindless;
     private readonly ID3D12PipelineState? spawnPso;
@@ -74,22 +75,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
     {
         ArgumentNullException.ThrowIfNull(fensalirDevice);
         this.bindless = bindless ?? throw new ArgumentNullException(nameof(bindless));
-        if (frameCount < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
-        }
-        if (maxDebris < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxDebris), maxDebris, "maxDebris must be >= 1.");
-        }
-        if (maxSpawnsPerFrame < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxSpawnsPerFrame), maxSpawnsPerFrame, "maxSpawnsPerFrame must be >= 1.");
-        }
-        if (maxColliders < 1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxColliders), maxColliders, "maxColliders must be >= 1.");
-        }
+        ValidateConstructorArgs(frameCount, maxDebris, maxSpawnsPerFrame, maxColliders);
 
         this.frameCount = frameCount;
         this.maxDebris = maxDebris;
@@ -160,6 +146,13 @@ public sealed unsafe class RigidDebrisPass : IDisposable
 
             var stateStride = (uint)Unsafe.SizeOf<RigidDebrisStateGpu>();
             var stateBytes = (ulong)stateStride * maxDebris;
+            if (stateBytes > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maxDebris),
+                    maxDebris,
+                    $"State buffer size ({stateBytes} bytes) exceeds maximum single-upload limit ({int.MaxValue} bytes).");
+            }
             var stateRes = device.CreateCommittedResource(
                 HeapType.Default,
                 ResourceDescription.Buffer(stateBytes, ResourceFlags.AllowUnorderedAccess),
@@ -290,6 +283,44 @@ public sealed unsafe class RigidDebrisPass : IDisposable
         }
     }
 
+    internal static void ValidateConstructorArgs(
+        int frameCount,
+        uint maxDebris,
+        uint maxSpawnsPerFrame,
+        uint maxColliders)
+    {
+        if (frameCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(frameCount), frameCount, "frameCount must be >= 1.");
+        }
+        if (maxDebris < 1 || maxDebris > MaxDispatchableCapacity)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxDebris),
+                maxDebris,
+                $"maxDebris must be in [1, {MaxDispatchableCapacity}].");
+        }
+        if (maxSpawnsPerFrame < 1 || maxSpawnsPerFrame > MaxDispatchableCapacity)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxSpawnsPerFrame),
+                maxSpawnsPerFrame,
+                $"maxSpawnsPerFrame must be in [1, {MaxDispatchableCapacity}].");
+        }
+        if (maxColliders < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxColliders), maxColliders, "maxColliders must be >= 1.");
+        }
+        var stateBytes = (ulong)Unsafe.SizeOf<RigidDebrisStateGpu>() * maxDebris;
+        if (stateBytes > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxDebris),
+                maxDebris,
+                $"State buffer size ({stateBytes} bytes) exceeds maximum single-upload limit ({int.MaxValue} bytes).");
+        }
+    }
+
     private static GraphicsPipelineStateDescription CreateDrawPsoDesc(
         ID3D12RootSignature rootSignature,
         byte[] vsBytecode,
@@ -391,13 +422,19 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             bounds = new System.Numerics.Vector4(0f, 0f, -1e4f, 1e4f);
         }
 
+        var safeDt = float.IsFinite(deltaTime) ? Math.Clamp(deltaTime, 0f, 0.1f) : 0f;
+        var safeTime = float.IsFinite(timeSeconds) ? timeSeconds : 0f;
+        var safeGravity = float.IsFinite(gravity) ? gravity : -20f;
+        var safeGroundY = float.IsFinite(groundY) ? groundY : -1e5f;
+        var safeFade = float.IsFinite(fadeDuration) ? MathF.Max(0f, fadeDuration) : 1.2f;
+
         var pMapped = paramBuffers[frameSlotIndex]!.Map<RigidDebrisStepParamsGpu>(0, 1);
         pMapped[0] = new RigidDebrisStepParamsGpu
         {
-            DeltaTime = deltaTime,
-            TimeSeconds = timeSeconds,
-            Gravity = gravity,
-            GroundY = groundY,
+            DeltaTime = safeDt,
+            TimeSeconds = safeTime,
+            Gravity = safeGravity,
+            GroundY = safeGroundY,
             SpawnCount = spawnCount,
             MaxDebris = maxDebris,
             ColliderCount = colliderCount,
@@ -409,7 +446,7 @@ public sealed unsafe class RigidDebrisPass : IDisposable
             DemInfo = dem.DemInfo,
             DeltaTileOriginSizeInner = dem.DeltaTileOriginSizeInner,
             DeltaTexGutterBounds = bounds,
-            FadeDuration = fadeDuration,
+            FadeDuration = safeFade,
             SleepLinSpeed = 0.35f,
             SleepAngSpeed = 0.55f,
             SleepFrameThreshold = 12u,

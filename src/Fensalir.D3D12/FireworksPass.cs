@@ -44,10 +44,14 @@ public sealed unsafe class FireworksPass : IDisposable
     private readonly BindlessSrv[] paramSrvs;
     private readonly ID3D12Resource?[] emitBuffers;
     private readonly BindlessSrv[] emitSrvs;
+    private readonly ID3D12Resource?[] aliveCountReadbacks;
+    private readonly ulong[] readbackEmitGen;
+    private readonly bool[] readbackValid;
 
     private readonly int frameCount;
     private readonly uint maxParticles;
     private readonly uint maxEmitsPerFrame;
+    private ulong emitGeneration;
     private uint writeCursor;
     private uint highWaterMark;
     private bool needsClear = true;
@@ -80,6 +84,9 @@ public sealed unsafe class FireworksPass : IDisposable
         paramSrvs = new BindlessSrv[frameCount];
         emitBuffers = new ID3D12Resource?[frameCount];
         emitSrvs = new BindlessSrv[frameCount];
+        aliveCountReadbacks = new ID3D12Resource?[frameCount];
+        readbackEmitGen = new ulong[frameCount];
+        readbackValid = new bool[frameCount];
         Array.Fill(paramSrvs, BindlessSrv.Invalid);
         Array.Fill(emitSrvs, BindlessSrv.Invalid);
 
@@ -246,6 +253,13 @@ public sealed unsafe class FireworksPass : IDisposable
                     Shader4ComponentMapping = ShaderComponentMapping.Default,
                     Buffer = new BufferShaderResourceView { FirstElement = 0, NumElements = maxEmitsPerFrame, StructureByteStride = emitStride },
                 });
+
+                var rb = device.CreateCommittedResource(
+                    HeapType.Readback,
+                    ResourceDescription.Buffer(sizeof(uint)),
+                    ResourceStates.CopyDest);
+                rb.Name = $"Fensalir.FireworksAliveCountReadback[{i}]";
+                aliveCountReadbacks[i] = rb;
             }
         }
         catch
@@ -331,6 +345,8 @@ public sealed unsafe class FireworksPass : IDisposable
     public void Clear()
     {
         ObjectDisposedException.ThrowIf(disposed, this);
+        emitGeneration++;
+        Array.Clear(readbackValid);
         needsClear = true;
         writeCursor = 0;
         highWaterMark = 0;
@@ -364,6 +380,28 @@ public sealed unsafe class FireworksPass : IDisposable
                 $"Emit batch size ({spawns.Length}) exceeds MaxEmitsPerFrame ({maxEmitsPerFrame}).");
         }
 
+        if (readbackValid[frameSlotIndex])
+        {
+            var rb = aliveCountReadbacks[frameSlotIndex]!;
+            var rbMapped = rb.Map<uint>(0, 1);
+            uint aliveCount;
+            try
+            {
+                aliveCount = rbMapped[0];
+            }
+            finally
+            {
+                rb.Unmap(0, new Vortice.Direct3D12.Range(0, 0));
+                readbackValid[frameSlotIndex] = false;
+            }
+
+            if (aliveCount == 0u && readbackEmitGen[frameSlotIndex] == emitGeneration)
+            {
+                highWaterMark = 0u;
+                writeCursor = 0u;
+            }
+        }
+
         var safeDt = float.IsFinite(deltaTime) && deltaTime > 0f ? deltaTime : 0f;
         var emitCount = (uint)spawns.Length;
         var runClear = needsClear;
@@ -373,6 +411,7 @@ public sealed unsafe class FireworksPass : IDisposable
         var emitStartSlot = writeCursor;
         if (emitCount > 0u)
         {
+            emitGeneration++;
             writeCursor = (uint)(((ulong)writeCursor + emitCount) % maxParticles);
             highWaterMark = (uint)Math.Min(maxParticles, (ulong)highWaterMark + emitCount);
         }
@@ -455,6 +494,19 @@ public sealed unsafe class FireworksPass : IDisposable
             commandList.ResourceBarrier(ResourceBarrier.BarrierUnorderedAccessView(indirectArgsBuffer.Resource));
         }
 
+        if (runClear || runStep)
+        {
+            indirectArgsBuffer.Transition(commandList, ResourceStates.CopySource);
+            commandList.CopyBufferRegion(
+                aliveCountReadbacks[frameSlotIndex]!,
+                0ul,
+                indirectArgsBuffer.Resource,
+                sizeof(uint),
+                sizeof(uint));
+            readbackEmitGen[frameSlotIndex] = emitGeneration;
+            readbackValid[frameSlotIndex] = true;
+        }
+
         if (restoreToCommon)
         {
             stateBuffer.Transition(commandList, ResourceStates.Common);
@@ -522,6 +574,9 @@ public sealed unsafe class FireworksPass : IDisposable
         if (indirectArgsUav.IsValid) bindless.Free(indirectArgsUav);
         for (var i = 0; i < frameCount; i++)
         {
+            aliveCountReadbacks[i]?.Dispose();
+            aliveCountReadbacks[i] = null;
+
             if (paramSrvs[i].IsValid) bindless.Free(paramSrvs[i]);
             paramBuffers[i]?.Dispose();
             paramBuffers[i] = null;

@@ -192,7 +192,7 @@ def irradiance_face(env: np.ndarray, face: int, size: int, sample_count: int) ->
         )
         result += sample_latlong(env, direction)
 
-    return result * (math.pi / sample_count)
+    return result / sample_count
 
 
 def dds_header(width: int, height: int, mip_count: int) -> bytes:

@@ -205,29 +205,54 @@ struct PbrPsOut
     float4 AlbedoMetallic : SV_Target3;
 };
 
+float3 Fensalir_SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
 float3 PerturbNormal(float3 worldPos, float3 baseN, float2 uv, float3 mapNormal, float scale)
 {
-    float3 n = normalize(baseN);
+    float baseNLen2 = dot(baseN, baseN);
+    float3 n = (baseNLen2 > 1e-12f && isfinite(baseNLen2)) ? (baseN * rsqrt(baseNLen2)) : float3(0.0f, 1.0f, 0.0f);
     float3 dp1 = ddx(worldPos);
     float3 dp2 = ddy(worldPos);
     float2 duv1 = ddx(uv);
     float2 duv2 = ddy(uv);
 
     float det = duv1.x * duv2.y - duv1.y * duv2.x;
-    if (abs(det) < 1e-8f)
+    if (abs(det) < 1e-8f || !isfinite(det))
     {
         return n;
     }
 
     float invSign = (det < 0.0f) ? -1.0f : 1.0f;
-    float3 t = normalize((dp1 * duv2.y - dp2 * duv1.y) * invSign);
-    t = normalize(t - n * dot(n, t));
+    float3 rawT = (dp1 * duv2.y - dp2 * duv1.y) * invSign;
+    float rawTLen2 = dot(rawT, rawT);
+    if (rawTLen2 <= 1e-12f || !isfinite(rawTLen2))
+    {
+        return n;
+    }
+    float3 t = rawT * rsqrt(rawTLen2);
+
+    float3 orthoT = t - n * dot(n, t);
+    float orthoTLen2 = dot(orthoT, orthoT);
+    if (orthoTLen2 <= 1e-12f || !isfinite(orthoTLen2))
+    {
+        return n;
+    }
+    t = orthoT * rsqrt(orthoTLen2);
     float3 b = cross(n, t) * invSign;
 
     float3 tsN = mapNormal * 2.0f - 1.0f;
     tsN.xy *= scale;
-    tsN = normalize(tsN);
-    return normalize(t * tsN.x + b * tsN.y + n * tsN.z);
+    float tsLen2 = dot(tsN, tsN);
+    if (tsLen2 <= 1e-12f || !isfinite(tsLen2))
+    {
+        return n;
+    }
+    tsN *= rsqrt(tsLen2);
+    return Fensalir_SafeNormalize(t * tsN.x + b * tsN.y + n * tsN.z, n);
 }
 
 float3 EvalDirectionalLight(float3 n, float3 v, float3 l, float3 radiance, float3 albedo, float metallic, float roughness, float3 f0)
@@ -238,7 +263,9 @@ float3 EvalDirectionalLight(float3 n, float3 v, float3 l, float3 radiance, float
         return 0.0f;
     }
 
-    float3 h = normalize(v + l);
+    float3 hSum = v + l;
+    float hLen2 = dot(hSum, hSum);
+    float3 h = (hLen2 > 1e-12f && isfinite(hLen2)) ? (hSum * rsqrt(hLen2)) : n;
     float nDotV = max(dot(n, v), 1e-4f);
     float nDotH = saturate(dot(n, h));
     float vDotH = saturate(dot(v, h));
@@ -282,7 +309,7 @@ float SampleShadowCascade(ShadowDataGpu sd, float3 worldPos, float3 geomNormal, 
     else if (viewDepth < sd.SplitDistances.y) { cascade = 1u; }
     else if (viewDepth < sd.SplitDistances.z) { cascade = 2u; }
 
-    float3 lightDir = normalize(sd.LightDirAndNormalOffset.xyz);
+    float3 lightDir = Fensalir_SafeNormalize(sd.LightDirAndNormalOffset.xyz, float3(0.0f, 1.0f, 0.0f));
     float nDotL = saturate(dot(geomNormal, lightDir));
     float normalOffset = sd.LightDirAndNormalOffset.w * (1.0f + float(cascade) * 0.6f);
     float3 offsetPos = worldPos + geomNormal * (normalOffset * (1.0f - nDotL * 0.5f));
@@ -355,8 +382,12 @@ bool Fensalir_ShouldClipVerseAndPortal(PbrRootConstants root, float4 svPosition,
 float2 Fensalir_ComputeVelocityUv(float4 currClip, float4 prevClip)
 {
     // Jitter-free screen-space motion vector in UV delta (currUv - prevUv).
-    float2 currNdc = currClip.xy / max(currClip.w, 1e-6f);
-    float2 prevNdc = prevClip.xy / max(prevClip.w, 1e-6f);
+    if (currClip.w <= 1e-6f || prevClip.w <= 1e-6f || !all(isfinite(currClip)) || !all(isfinite(prevClip)))
+    {
+        return float2(0.0f, 0.0f);
+    }
+    float2 currNdc = currClip.xy / currClip.w;
+    float2 prevNdc = prevClip.xy / prevClip.w;
     return (currNdc - prevNdc) * float2(0.5f, -0.5f);
 }
 
@@ -380,7 +411,7 @@ void Fensalir_SampleStandardMaterial(
     baseColor = mat.BaseColorFactor;
     if (mat.BaseColorSrv != INVALID_BINDLESS)
     {
-        Texture2D<float4> baseTex = ResourceDescriptorHeap[mat.BaseColorSrv];
+        Texture2D<float4> baseTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.BaseColorSrv)];
         baseColor *= baseTex.Sample(smp, uv);
     }
 
@@ -393,7 +424,7 @@ void Fensalir_SampleStandardMaterial(
     roughness = mat.RoughnessFactor;
     if (mat.MetallicRoughnessSrv != INVALID_BINDLESS)
     {
-        Texture2D<float4> mrTex = ResourceDescriptorHeap[mat.MetallicRoughnessSrv];
+        Texture2D<float4> mrTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.MetallicRoughnessSrv)];
         float4 mr = mrTex.Sample(smp, uv);
         roughness *= mr.g;
         metallic *= mr.b;
@@ -401,7 +432,7 @@ void Fensalir_SampleStandardMaterial(
     roughness = clamp(roughness, 0.05f, 1.0f);
     metallic = saturate(metallic);
 
-    geomN = normalize(worldNormal);
+    geomN = Fensalir_SafeNormalize(worldNormal, float3(0.0f, 1.0f, 0.0f));
     if (mat.DoubleSided != 0u && !isFrontFace)
     {
         geomN = -geomN;
@@ -410,7 +441,7 @@ void Fensalir_SampleStandardMaterial(
     n = geomN;
     if (mat.NormalSrv != INVALID_BINDLESS)
     {
-        Texture2D<float4> normTex = ResourceDescriptorHeap[mat.NormalSrv];
+        Texture2D<float4> normTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.NormalSrv)];
         float3 normSample = normTex.Sample(smp, uv).xyz;
         n = PerturbNormal(worldPos, geomN, uv, normSample, mat.NormalScale);
     }
@@ -418,7 +449,7 @@ void Fensalir_SampleStandardMaterial(
     emissive = mat.EmissiveFactorAndMetallic.rgb;
     if (mat.EmissiveSrv != INVALID_BINDLESS)
     {
-        Texture2D<float4> emTex = ResourceDescriptorHeap[mat.EmissiveSrv];
+        Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.EmissiveSrv)];
         emissive *= emTex.Sample(smp, uv).rgb;
     }
 }
@@ -442,7 +473,7 @@ float3 Fensalir_EvaluatePbrLightingWithMaterial(
 {
     SamplerState clampSmp = SamplerDescriptorHeap[root.ClampSamplerIdx];
 
-    float3 v = normalize(cam.CameraPos - worldPos);
+    float3 v = Fensalir_SafeNormalize(cam.CameraPos - worldPos, float3(0.0f, 0.0f, 1.0f));
     float nDotV = max(dot(n, v), 1e-4f);
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), baseColorRgb, metallic);
     bool isCloth = (materialFlags & MAT_FLAG_CLOTH) != 0u;
@@ -494,7 +525,7 @@ float3 Fensalir_EvaluatePbrLightingWithMaterial(
     {
         StructuredBuffer<ShadowDataGpu> shadowDatas = ResourceDescriptorHeap[fl.ShadowDataSrv];
         ShadowDataGpu sd = shadowDatas[0];
-        float3 sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
+        float3 sunDir = Fensalir_SafeNormalize(sd.LightDirAndNormalOffset.xyz, float3(0.0f, 1.0f, 0.0f));
         float3 sunRadiance = sd.LightColorAndIntensity.rgb * sd.LightColorAndIntensity.w;
         float shadow = SampleShadowCascade(sd, worldPos, geomN, viewDepth, svPosition.xy, root.ClampSamplerIdx) * contactShadow;
         [branch]
@@ -568,7 +599,7 @@ float3 Fensalir_EvaluatePbrLightingWithMaterial(
 
             if (light.Type == 1u)
             {
-                float cosAngle = dot(-l, normalize(light.Direction));
+                float cosAngle = dot(-l, Fensalir_SafeNormalize(light.Direction, float3(0.0f, -1.0f, 0.0f)));
                 float spotFactor = saturate((cosAngle - light.OuterCos) / max(light.InnerCos - light.OuterCos, 1e-4f));
                 atten *= spotFactor * spotFactor;
             }

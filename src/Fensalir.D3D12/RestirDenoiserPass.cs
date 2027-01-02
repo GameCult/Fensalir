@@ -205,12 +205,15 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
         float zNear = 0.25f,
         float zFar = 500.0f,
         bool demodulateAlbedo = true,
-        BindlessSrv? frameCameraSrv = null)
+        BindlessSrv? frameCameraSrv = null,
+        RestirDiPass? sourcePass = null,
+        RestirScale? expectedScale = null)
     {
         ArgumentNullException.ThrowIfNull(cmd);
         ArgumentNullException.ThrowIfNull(pbrPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ValidateScale(sourcePass, expectedScale);
 
         var resolvedCamSrv = frameCameraSrv ?? pbrPass.GetFrameCameraSrv(frameSlotIndex);
         var prevIdx = 1 - currIdx;
@@ -360,6 +363,43 @@ public sealed unsafe class RestirDenoiserPass : IDisposable
 
         hasHistory = true;
         currIdx = prevIdx;
+    }
+
+    internal void ValidateScale(RestirDiPass? sourcePass, RestirScale? expectedScale) =>
+        ValidateCompatibility(
+            Scale, Width, Height, FullWidth, FullHeight,
+            expectedScale,
+            sourcePass?.Scale, sourcePass?.Width, sourcePass?.Height, sourcePass?.FullWidth, sourcePass?.FullHeight);
+
+    internal static void ValidateCompatibility(
+        RestirScale denoiserScale,
+        uint denoiserWidth,
+        uint denoiserHeight,
+        uint denoiserFullWidth,
+        uint denoiserFullHeight,
+        RestirScale? expectedScale,
+        RestirScale? sourceScale = null,
+        uint? sourceWidth = null,
+        uint? sourceHeight = null,
+        uint? sourceFullWidth = null,
+        uint? sourceFullHeight = null)
+    {
+        if (expectedScale.HasValue && expectedScale.Value != denoiserScale)
+        {
+            throw new InvalidOperationException(
+                $"RestirDenoiserPass scale mismatch: denoiser scale is {denoiserScale} ({denoiserWidth}x{denoiserHeight}), expected {expectedScale.Value}.");
+        }
+        if (sourceScale.HasValue &&
+            (sourceScale.Value != denoiserScale ||
+             sourceWidth != denoiserWidth ||
+             sourceHeight != denoiserHeight ||
+             sourceFullWidth != denoiserFullWidth ||
+             sourceFullHeight != denoiserFullHeight))
+        {
+            throw new InvalidOperationException(
+                $"RestirDenoiserPass mismatch with RestirDiPass: denoiser is {denoiserScale} ({denoiserWidth}x{denoiserHeight}, full {denoiserFullWidth}x{denoiserFullHeight}), " +
+                $"but RestirDiPass is {sourceScale} ({sourceWidth}x{sourceHeight}, full {sourceFullWidth}x{sourceFullHeight}).");
+        }
     }
 
     private (D3D12TrackedResource Tex, BindlessSrv Srv, BindlessUav Uav) CreateTex2D(

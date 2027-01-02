@@ -62,7 +62,8 @@ float3 ReconstructViewNormal(Texture2D<float> depthTex, int2 px, float3 centerPo
     float len2 = dot(n, n);
     if (len2 < 1e-20f)
     {
-        return normalize(-centerPos);
+        float cLen2 = dot(centerPos, centerPos);
+        return (cLen2 > 1e-12f && isfinite(cLen2)) ? (-centerPos * rsqrt(cLen2)) : float3(0.0f, 0.0f, 1.0f);
     }
     return n * rsqrt(len2);
 }
@@ -90,7 +91,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float2 centerUv = (float2(px) + 0.5f) * invSize;
     float3 viewPos = ReconstructViewPos(centerUv, centerDepth);
     float3 viewNormal = ReconstructViewNormal(depthTex, int2(px), viewPos, invSize);
-    float3 viewDir = normalize(-viewPos);
+    float vpLen2 = dot(viewPos, viewPos);
+    float3 viewDir = (vpLen2 > 1e-12f && isfinite(vpLen2)) ? (-viewPos * rsqrt(vpLen2)) : float3(0.0f, 0.0f, 1.0f);
 
     // Screen-space radius scaled by projected distance derived from InvProj._22 (= tan(fovY * 0.5)).
     float dist = max(-viewPos.z, 0.1f);
@@ -118,7 +120,13 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         }
         orthoDir /= orthoLen;
 
-        float3 axisVec = normalize(cross(viewDir, orthoDir));
+        float3 axisRaw = cross(viewDir, orthoDir);
+        float axisLen2 = dot(axisRaw, axisRaw);
+        if (axisLen2 < 1e-12f || !isfinite(axisLen2))
+        {
+            continue;
+        }
+        float3 axisVec = axisRaw * rsqrt(axisLen2);
         float3 projNormal = viewNormal - axisVec * dot(viewNormal, axisVec);
         float projNormalLen = length(projNormal);
         if (projNormalLen < 1e-4f)
@@ -152,7 +160,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                     if (len0 > 1e-3f && len0 < gRoot.Radius * 2.5f)
                     {
                         float falloff = saturate(1.0f - len0 / max(gRoot.FalloffRange, 0.01f));
-                        float cosH = dot(delta0 / len0, viewDir);
+                        float cosH = clamp(dot(delta0 / len0, viewDir), -1.0f, 1.0f);
                         cosH = lerp(-1.0f, cosH, falloff);
                         maxCosH0 = max(maxCosH0, cosH);
                     }
@@ -172,7 +180,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                     if (len1 > 1e-3f && len1 < gRoot.Radius * 2.5f)
                     {
                         float falloff = saturate(1.0f - len1 / max(gRoot.FalloffRange, 0.01f));
-                        float cosH = dot(delta1 / len1, viewDir);
+                        float cosH = clamp(dot(delta1 / len1, viewDir), -1.0f, 1.0f);
                         cosH = lerp(-1.0f, cosH, falloff);
                         maxCosH1 = max(maxCosH1, cosH);
                     }
@@ -194,6 +202,6 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float ao = (validSlices > 0.0f) ? (visibility / validSlices) : 1.0f;
     ao = saturate(ao);
-    ao = lerp(1.0f, pow(ao, max(gRoot.Power, 0.1f)), saturate(gRoot.Intensity));
+    ao = lerp(1.0f, pow(max(1e-6f, ao), max(gRoot.Power, 0.1f)), saturate(gRoot.Intensity));
     outAo[px] = clamp(ao, 0.0f, 1.0f);
 }

@@ -43,7 +43,7 @@ PbrPsOut main(PbrVsOut input, bool isFrontFace : SV_IsFrontFace)
 
     if (input.MaterialSrv != INVALID_BINDLESS)
     {
-        StructuredBuffer<PbrMaterial> materials = ResourceDescriptorHeap[input.MaterialSrv];
+        StructuredBuffer<PbrMaterial> materials = ResourceDescriptorHeap[NonUniformResourceIndex(input.MaterialSrv)];
         PbrMaterial mat = materials[input.MaterialIndex];
         Fensalir_SampleStandardMaterial(
             mat,
@@ -77,7 +77,7 @@ PbrPsOut main(PbrVsOut input, bool isFrontFace : SV_IsFrontFace)
     PbrPsOut o = (PbrPsOut)0;
     o.Color = float4(color, 1.0f);
     o.Velocity = Fensalir_ComputeVelocityUv(input.CurrClip, input.PrevClip);
-    o.NormalRoughness = float4(normalize(n), roughness);
+    o.NormalRoughness = float4(Fensalir_SafeNormalize(n, float3(0.0f, 1.0f, 0.0f)), roughness);
     o.AlbedoMetallic = float4(saturate(baseColor.rgb), metallic);
     return o;
 }

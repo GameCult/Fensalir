@@ -751,12 +751,12 @@ float4 main(WaterVsOut input) : SV_Target0
     float3 skyAmbient;
     if (pmremSrv != INVALID_BINDLESS)
     {
-        TextureCube<float4> pmremTex = ResourceDescriptorHeap[pmremSrv];
+        TextureCube<float4> pmremTex = ResourceDescriptorHeap[NonUniformResourceIndex(pmremSrv)];
         float maxMip = max(float(pmremMipCount) - 1.0f, 0.0f);
         skyRefl = pmremTex.SampleLevel(clampSmp, reflDir, baseRough * maxMip).rgb * (iblTint * skyVis * iblIntensity);
         if (irradianceSrv != INVALID_BINDLESS)
         {
-            TextureCube<float4> irrTex = ResourceDescriptorHeap[irradianceSrv];
+            TextureCube<float4> irrTex = ResourceDescriptorHeap[NonUniformResourceIndex(irradianceSrv)];
             skyAmbient = irrTex.SampleLevel(clampSmp, waterWn, 0.0f).rgb * (iblTint * skyVis * iblIntensity);
         }
         else

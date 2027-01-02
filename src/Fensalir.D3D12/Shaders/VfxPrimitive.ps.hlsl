@@ -232,7 +232,7 @@ float4 main(PsIn input) : SV_Target0
         {
             float2 texUv = (inst.Kind < KIND_CONE_SHELL) ? (input.Uv * 0.5f + 0.5f) : input.Uv;
             texUv *= max(inst.UvScale, 1e-3f);
-            Texture2D<float4> tex = ResourceDescriptorHeap[inst.TextureSrv];
+            Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(inst.TextureSrv)];
             SamplerState smp = SamplerDescriptorHeap[gRoot.LinearClampSampler];
             float4 sampled = tex.Sample(smp, texUv);
             baseColor = float4(inst.Color.rgb * sampled.rgb, inst.Color.a);

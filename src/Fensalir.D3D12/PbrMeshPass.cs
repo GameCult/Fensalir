@@ -134,10 +134,15 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private readonly byte[] depthVsBytecode;
     private readonly byte[] depthPsBytecode;
     private readonly ID3D12PipelineState? opaquePso;
+    private readonly ID3D12PipelineState? opaqueCwPso;
     private readonly ID3D12PipelineState? doubleSidedPso;
+    private readonly ID3D12PipelineState? doubleSidedCwPso;
     private readonly ID3D12PipelineState? opaquePrepassShadedPso;
+    private readonly ID3D12PipelineState? opaquePrepassShadedCwPso;
     private readonly ID3D12PipelineState? doubleSidedPrepassShadedPso;
+    private readonly ID3D12PipelineState? doubleSidedPrepassShadedCwPso;
     private readonly ID3D12PipelineState? depthPrepassOpaquePso;
+    private readonly ID3D12PipelineState? depthPrepassOpaqueCwPso;
     private readonly ID3D12PipelineState? depthPrepassMaskPso;
     private readonly ID3D12PipelineState? indirectDepthPrepassOpaquePso;
     private readonly List<CustomMaterialSlot> customMaterialSlots = [];
@@ -253,21 +258,41 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.Back, ReverseZDepthWrite));
             opaquePso.Name = "Fensalir.PbrMeshOpaquePso";
 
+            opaqueCwPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.Back, ReverseZDepthWrite, frontCounterClockwise: false));
+            opaqueCwPso.Name = "Fensalir.PbrMeshOpaqueCwPso";
+
             doubleSidedPso = device.CreateGraphicsPipelineState(
                 CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.None, ReverseZDepthWrite));
             doubleSidedPso.Name = "Fensalir.PbrMeshDoubleSidedPso";
+
+            doubleSidedCwPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.None, ReverseZDepthWrite, frontCounterClockwise: false));
+            doubleSidedCwPso.Name = "Fensalir.PbrMeshDoubleSidedCwPso";
 
             opaquePrepassShadedPso = device.CreateGraphicsPipelineState(
                 CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.Back, ReverseZDepthReadOnly));
             opaquePrepassShadedPso.Name = "Fensalir.PbrMeshOpaquePrepassShadedPso";
 
+            opaquePrepassShadedCwPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.Back, ReverseZDepthReadOnly, frontCounterClockwise: false));
+            opaquePrepassShadedCwPso.Name = "Fensalir.PbrMeshOpaquePrepassShadedCwPso";
+
             doubleSidedPrepassShadedPso = device.CreateGraphicsPipelineState(
                 CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.None, ReverseZDepthReadOnly));
             doubleSidedPrepassShadedPso.Name = "Fensalir.PbrMeshDoubleSidedPrepassShadedPso";
 
+            doubleSidedPrepassShadedCwPso = device.CreateGraphicsPipelineState(
+                CreatePbrPsoDesc(pbrVsBytecode, pbrPsBytecode, CullMode.None, ReverseZDepthReadOnly, frontCounterClockwise: false));
+            doubleSidedPrepassShadedCwPso.Name = "Fensalir.PbrMeshDoubleSidedPrepassShadedCwPso";
+
             depthPrepassOpaquePso = device.CreateGraphicsPipelineState(
                 CreateDepthPrepassPsoDesc(depthVsBytecode, null, CullMode.Back));
             depthPrepassOpaquePso.Name = "Fensalir.DepthPrepassOpaquePso";
+
+            depthPrepassOpaqueCwPso = device.CreateGraphicsPipelineState(
+                CreateDepthPrepassPsoDesc(depthVsBytecode, null, CullMode.Back, frontCounterClockwise: false));
+            depthPrepassOpaqueCwPso.Name = "Fensalir.DepthPrepassOpaqueCwPso";
 
             depthPrepassMaskPso = device.CreateGraphicsPipelineState(
                 CreateDepthPrepassPsoDesc(depthVsBytecode, depthPsBytecode, CullMode.None));
@@ -415,7 +440,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
     public CpuDescriptorHandle AlbedoMetallicRtv => rtvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)(rtvIncrementSize * 3u);
     public CpuDescriptorHandle DepthDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart();
     public CpuDescriptorHandle DepthReadOnlyDsv => dsvHeap!.GetCPUDescriptorHandleForHeapStart() + (int)dsvIncrementSize;
-    public BindlessSrv GetFrameCameraSrv(int frameSlotIndex) => frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame];
+    public BindlessSrv GetFrameCameraSrv(int frameSlotIndex, int passSlice = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(passSlice);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(passSlice, MaxPassSlicesPerFrame);
+        return frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame + passSlice];
+    }
     public BindlessSrv GetFrameLightingSrv(int frameSlotIndex) => frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame];
 
     public BindlessSrv UpdateFrameLighting(int frameSlotIndex, in FrameLightingDataGpu lighting)
@@ -718,7 +750,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         byte[] vsBytecode,
         byte[] psBytecode,
         CullMode cullMode,
-        DepthStencilDescription depthState) => new()
+        DepthStencilDescription depthState,
+        bool frontCounterClockwise = true) => new()
     {
         RootSignature = bindless.RootSignature,
         VertexShader = vsBytecode,
@@ -729,7 +762,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         {
             FillMode = FillMode.Solid,
             CullMode = cullMode,
-            FrontCounterClockwise = true,
+            FrontCounterClockwise = frontCounterClockwise,
             DepthClipEnable = true,
         },
         DepthStencilState = depthState,
@@ -743,7 +776,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
     private GraphicsPipelineStateDescription CreateDepthPrepassPsoDesc(
         byte[] vertexShaderBytecode,
         byte[]? pixelShaderBytecode,
-        CullMode cullMode) => new()
+        CullMode cullMode,
+        bool frontCounterClockwise = true) => new()
     {
         RootSignature = bindless.RootSignature,
         VertexShader = vertexShaderBytecode,
@@ -754,7 +788,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
         {
             FillMode = FillMode.Solid,
             CullMode = cullMode,
-            FrontCounterClockwise = true,
+            FrontCounterClockwise = frontCounterClockwise,
             DepthClipEnable = true,
         },
         DepthStencilState = ReverseZDepthWrite,
@@ -772,10 +806,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
         Matrix4x4 viewProjJittered,
         Vector3 cameraPos,
         Vector2 jitterNdc,
-        Vector2 prevJitterNdc) =>
+        Vector2 prevJitterNdc,
+        int passSlice = 0) =>
         UpdateFrameCameraSlice(
             frameSlotIndex,
-            0,
+            passSlice,
             viewProjUnjittered,
             prevViewProjUnjittered,
             viewProjJittered,
@@ -844,7 +879,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         Vector2 skyVisWorldMinXZ = default,
         Vector2 skyVisWorldSizeXZ = default,
         Vector3? iblTint = null,
-        ZoneLightmapParams? zoneLightmap = null)
+        ZoneLightmapParams? zoneLightmap = null,
+        BindlessSrv? frameCameraSrv = null)
     {
         var invSizeXZ = (skyVisWorldSizeXZ.X > 1e-5f && skyVisWorldSizeXZ.Y > 1e-5f)
             ? new Vector2(1.0f / skyVisWorldSizeXZ.X, 1.0f / skyVisWorldSizeXZ.Y)
@@ -943,6 +979,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
 
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
+        var opaqueCwCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
         var maskCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 2);
         var customDepthGroups = new Dictionary<uint, (ID3D12PipelineState Pso, List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance, BindlessSrv? CustomDataSrv, uint CustomDataIndex, CustomRootConstants64 CustomInline)> Cmds)>();
 
@@ -980,12 +1017,13 @@ public sealed unsafe class PbrMeshPass : IDisposable
                     VerseMask = item.VerseMask,
                 });
 
+                var isNegativeScale = world.GetDeterminant() < 0f;
                 if (customSlot is not null)
                 {
                     switch (customSlot.DepthMode)
                     {
                         case CustomShaderDepthMode.StandardOpaque:
-                            opaqueCommands.Add((item.Mesh, sub, baseInst));
+                            (isNegativeScale ? opaqueCwCommands : opaqueCommands).Add((item.Mesh, sub, baseInst));
                             break;
                         case CustomShaderDepthMode.StandardMask:
                             maskCommands.Add((item.Mesh, sub, baseInst));
@@ -1011,7 +1049,7 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 }
                 else
                 {
-                    opaqueCommands.Add((item.Mesh, sub, baseInst));
+                    (isNegativeScale ? opaqueCwCommands : opaqueCommands).Add((item.Mesh, sub, baseInst));
                 }
             }
         }
@@ -1049,53 +1087,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
         bindless.Bind(commandList);
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
 
-        if (opaqueCommands.Count > 0)
-        {
-            commandList.SetPipelineState(depthPrepassOpaquePso!);
-            foreach (var (mesh, sub, baseInst) in opaqueCommands)
-            {
-                var rc = new DepthPrepassRootConstants
-                {
-                    ViewProj = viewProj,
-                    VertexSrv = mesh.VertexSrv.Index,
-                    IndexSrv = mesh.IndexSrv.Index,
-                    MaterialSrv = mesh.MaterialSrv.Index,
-                    InstanceSrv = instSrv.Index,
-                    SamplerIdx = anisoWrapSampler.Index,
-                    FirstIndex = sub.FirstIndex,
-                    BaseInstance = baseInst,
-                    ActiveVerse = activeVerse,
-                    CustomDataSrv = uint.MaxValue,
-                    CustomDataIndex = 0u,
-                };
-                commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
-                commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-            }
-        }
-
-        if (maskCommands.Count > 0)
-        {
-            commandList.SetPipelineState(depthPrepassMaskPso!);
-            foreach (var (mesh, sub, baseInst) in maskCommands)
-            {
-                var rc = new DepthPrepassRootConstants
-                {
-                    ViewProj = viewProj,
-                    VertexSrv = mesh.VertexSrv.Index,
-                    IndexSrv = mesh.IndexSrv.Index,
-                    MaterialSrv = mesh.MaterialSrv.Index,
-                    InstanceSrv = instSrv.Index,
-                    SamplerIdx = anisoWrapSampler.Index,
-                    FirstIndex = sub.FirstIndex,
-                    BaseInstance = baseInst,
-                    ActiveVerse = activeVerse,
-                    CustomDataSrv = uint.MaxValue,
-                    CustomDataIndex = 0u,
-                };
-                commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
-                commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-            }
-        }
+        RecordDepthPrepassBatch(commandList, depthPrepassOpaquePso!, opaqueCommands, viewProj, instSrv.Index, activeVerse);
+        RecordDepthPrepassBatch(commandList, depthPrepassOpaqueCwPso!, opaqueCwCommands, viewProj, instSrv.Index, activeVerse);
+        RecordDepthPrepassBatch(commandList, depthPrepassMaskPso!, maskCommands, viewProj, instSrv.Index, activeVerse);
 
         if (customDepthGroups.Count > 0)
         {
@@ -1160,11 +1154,15 @@ public sealed unsafe class PbrMeshPass : IDisposable
         IndirectDrawPass indirectPass,
         uint maxCommandCount,
         bool clearDepth = true,
-        bool transitionForComputeRead = true)
+        bool transitionForComputeRead = true,
+        BindlessSrv? frameCameraSrv = null,
+        int passSlice = 0)
     {
         ArgumentNullException.ThrowIfNull(indirectPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
+        ArgumentOutOfRangeException.ThrowIfNegative(passSlice);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(passSlice, MaxPassSlicesPerFrame);
         depthTarget!.Transition(commandList, ResourceStates.DepthWrite);
 
         var dsv = dsvHeap!.GetCPUDescriptorHandleForHeapStart();
@@ -1181,10 +1179,14 @@ public sealed unsafe class PbrMeshPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(indirectDepthPrepassOpaquePso!);
 
+        var resolvedCamSrv = frameCameraSrv is { IsValid: true } fcs
+            ? fcs
+            : frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame + passSlice];
+
         var rc = new PbrRootConstants
         {
-            FrameCameraSrv = frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame].Index,
-            FrameLightingSrv = frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame].Index,
+            FrameCameraSrv = resolvedCamSrv.Index,
+            FrameLightingSrv = frameLightingSrvs[frameSlotIndex * MaxPassSlicesPerFrame + passSlice].Index,
             VertexSrv = indirectPass.GetTemplateSrv(frameSlotIndex).Index,
             IndexSrv = 0u,
             MaterialSrv = 0u,
@@ -1245,7 +1247,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         BindlessSrv? verseIdSrv = null,
         BindlessSrv? portalBufferSrv = null,
         bool clearTargets = true,
-        ZoneLightmapParams? zoneLightmap = null)
+        ZoneLightmapParams? zoneLightmap = null,
+        BindlessSrv? frameCameraSrv = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(frameSlotIndex, frameCount);
@@ -1298,7 +1301,9 @@ public sealed unsafe class PbrMeshPass : IDisposable
         var baseInstanceOffset = instanceWriteOffsets[frameSlotIndex];
         var instances = new List<PbrInstanceGpu>(drawItems.Count * 4);
         var opaqueCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
+        var opaqueCwCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 4);
         var doubleSidedCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 2);
+        var doubleSidedCwCommands = new List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)>(drawItems.Count * 2);
         var customGroups = new Dictionary<uint, (CustomMaterialSlot Slot, List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance, BindlessSrv? CustomDataSrv, uint CustomDataIndex, CustomRootConstants64 CustomInline)> Cmds)>();
 
         foreach (var item in drawItems)
@@ -1342,11 +1347,11 @@ public sealed unsafe class PbrMeshPass : IDisposable
                 }
                 else if (sub.DoubleSided || sub.AlphaMode == 1u)
                 {
-                    doubleSidedCommands.Add((item.Mesh, sub, baseInst));
+                    (world.GetDeterminant() < 0f ? doubleSidedCwCommands : doubleSidedCommands).Add((item.Mesh, sub, baseInst));
                 }
                 else
                 {
-                    opaqueCommands.Add((item.Mesh, sub, baseInst));
+                    (world.GetDeterminant() < 0f ? opaqueCwCommands : opaqueCommands).Add((item.Mesh, sub, baseInst));
                 }
             }
         }
@@ -1415,67 +1420,16 @@ public sealed unsafe class PbrMeshPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
 
         var activeOpaquePso = usedDepthPrepass ? opaquePrepassShadedPso! : opaquePso!;
+        var activeOpaqueCwPso = usedDepthPrepass ? opaquePrepassShadedCwPso! : opaqueCwPso!;
         var activeDoubleSidedPso = usedDepthPrepass ? doubleSidedPrepassShadedPso! : doubleSidedPso!;
+        var activeDoubleSidedCwPso = usedDepthPrepass ? doubleSidedPrepassShadedCwPso! : doubleSidedCwPso!;
         var resolvedVerseIdSrv = verseIdSrv is { IsValid: true } vs ? vs.Index : uint.MaxValue;
         var resolvedPortalSrv = portalBufferSrv is { IsValid: true } ps ? ps.Index : uint.MaxValue;
 
-        if (opaqueCommands.Count > 0)
-        {
-            commandList.SetPipelineState(activeOpaquePso);
-            foreach (var (mesh, sub, baseInst) in opaqueCommands)
-            {
-                var rc = new PbrRootConstants
-                {
-                    FrameCameraSrv = camSrv.Index,
-                    FrameLightingSrv = flSrv.Index,
-                    VertexSrv = mesh.VertexSrv.Index,
-                    IndexSrv = mesh.IndexSrv.Index,
-                    MaterialSrv = mesh.MaterialSrv.Index,
-                    InstanceSrv = instSrv.Index,
-                    SamplerIdx = anisoWrapSampler.Index,
-                    ClampSamplerIdx = linearClampSampler.Index,
-                    FirstIndex = sub.FirstIndex,
-                    BaseInstance = baseInst,
-                    IndirectMode = 0u,
-                    ActiveVerse = activeVerse,
-                    VerseIdSrv = resolvedVerseIdSrv,
-                    PortalBufferSrv = resolvedPortalSrv,
-                    CustomDataSrv = uint.MaxValue,
-                    CustomDataIndex = 0u,
-                };
-                commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
-                commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-            }
-        }
-
-        if (doubleSidedCommands.Count > 0)
-        {
-            commandList.SetPipelineState(activeDoubleSidedPso);
-            foreach (var (mesh, sub, baseInst) in doubleSidedCommands)
-            {
-                var rc = new PbrRootConstants
-                {
-                    FrameCameraSrv = camSrv.Index,
-                    FrameLightingSrv = flSrv.Index,
-                    VertexSrv = mesh.VertexSrv.Index,
-                    IndexSrv = mesh.IndexSrv.Index,
-                    MaterialSrv = mesh.MaterialSrv.Index,
-                    InstanceSrv = instSrv.Index,
-                    SamplerIdx = anisoWrapSampler.Index,
-                    ClampSamplerIdx = linearClampSampler.Index,
-                    FirstIndex = sub.FirstIndex,
-                    BaseInstance = baseInst,
-                    IndirectMode = 0u,
-                    ActiveVerse = activeVerse,
-                    VerseIdSrv = resolvedVerseIdSrv,
-                    PortalBufferSrv = resolvedPortalSrv,
-                    CustomDataSrv = uint.MaxValue,
-                    CustomDataIndex = 0u,
-                };
-                commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
-                commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
-            }
-        }
+        RecordStandardDrawBatch(commandList, activeOpaquePso, opaqueCommands, camSrv.Index, flSrv.Index, instSrv.Index, activeVerse, resolvedVerseIdSrv, resolvedPortalSrv);
+        RecordStandardDrawBatch(commandList, activeOpaqueCwPso, opaqueCwCommands, camSrv.Index, flSrv.Index, instSrv.Index, activeVerse, resolvedVerseIdSrv, resolvedPortalSrv);
+        RecordStandardDrawBatch(commandList, activeDoubleSidedPso, doubleSidedCommands, camSrv.Index, flSrv.Index, instSrv.Index, activeVerse, resolvedVerseIdSrv, resolvedPortalSrv);
+        RecordStandardDrawBatch(commandList, activeDoubleSidedCwPso, doubleSidedCwCommands, camSrv.Index, flSrv.Index, instSrv.Index, activeVerse, resolvedVerseIdSrv, resolvedPortalSrv);
 
         foreach (var (_, (slot, cmds)) in customGroups)
         {
@@ -1533,7 +1487,8 @@ public sealed unsafe class PbrMeshPass : IDisposable
         uint tileCountX = 0u,
         uint lightCount = 0u,
         bool clearTargets = true,
-        ZoneLightmapParams? zoneLightmap = null)
+        ZoneLightmapParams? zoneLightmap = null,
+        BindlessSrv? frameCameraSrv = null)
     {
         ArgumentNullException.ThrowIfNull(indirectPass);
         ArgumentOutOfRangeException.ThrowIfNegative(frameSlotIndex);
@@ -1606,9 +1561,13 @@ public sealed unsafe class PbrMeshPass : IDisposable
         commandList.SetGraphicsRootSignature(bindless.RootSignature);
         commandList.SetPipelineState(usedDepthPrepass ? opaquePrepassShadedPso! : opaquePso!);
 
+        var resolvedCamSrv = frameCameraSrv is { IsValid: true } fcs
+            ? fcs
+            : frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame + passSlice];
+
         var rc = new PbrRootConstants
         {
-            FrameCameraSrv = frameCameraSrvs[frameSlotIndex * MaxPassSlicesPerFrame].Index,
+            FrameCameraSrv = resolvedCamSrv.Index,
             FrameLightingSrv = flSrv.Index,
             VertexSrv = indirectPass.GetTemplateSrv(frameSlotIndex).Index,
             IndexSrv = 0u,
@@ -1897,10 +1856,15 @@ public sealed unsafe class PbrMeshPass : IDisposable
         rtvHeap?.Dispose();
         indirectDepthPrepassOpaquePso?.Dispose();
         depthPrepassMaskPso?.Dispose();
+        depthPrepassOpaqueCwPso?.Dispose();
         depthPrepassOpaquePso?.Dispose();
+        doubleSidedPrepassShadedCwPso?.Dispose();
         doubleSidedPrepassShadedPso?.Dispose();
+        opaquePrepassShadedCwPso?.Dispose();
         opaquePrepassShadedPso?.Dispose();
+        doubleSidedCwPso?.Dispose();
         doubleSidedPso?.Dispose();
+        opaqueCwPso?.Dispose();
         opaquePso?.Dispose();
 
         lock (customMaterialSync)
@@ -1919,6 +1883,82 @@ public sealed unsafe class PbrMeshPass : IDisposable
             }
             customMaterialSlots.Clear();
             freeCustomMaterialSlots.Clear();
+        }
+    }
+
+    private void RecordDepthPrepassBatch(
+        ID3D12GraphicsCommandList commandList,
+        ID3D12PipelineState pso,
+        List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)> commands,
+        Matrix4x4 viewProj,
+        uint instanceSrvIdx,
+        uint activeVerse)
+    {
+        if (commands.Count == 0)
+        {
+            return;
+        }
+        commandList.SetPipelineState(pso);
+        foreach (var (mesh, sub, baseInst) in commands)
+        {
+            var rc = new DepthPrepassRootConstants
+            {
+                ViewProj = viewProj,
+                VertexSrv = mesh.VertexSrv.Index,
+                IndexSrv = mesh.IndexSrv.Index,
+                MaterialSrv = mesh.MaterialSrv.Index,
+                InstanceSrv = instanceSrvIdx,
+                SamplerIdx = anisoWrapSampler.Index,
+                FirstIndex = sub.FirstIndex,
+                BaseInstance = baseInst,
+                ActiveVerse = activeVerse,
+                CustomDataSrv = uint.MaxValue,
+                CustomDataIndex = 0u,
+            };
+            commandList.SetGraphicsRoot32BitConstants(0, 26, &rc, 0);
+            commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
+        }
+    }
+
+    private void RecordStandardDrawBatch(
+        ID3D12GraphicsCommandList commandList,
+        ID3D12PipelineState pso,
+        List<(GltfGpuMesh Mesh, PbrSubMesh SubMesh, uint BaseInstance)> commands,
+        uint camSrvIdx,
+        uint flSrvIdx,
+        uint instanceSrvIdx,
+        uint activeVerse,
+        uint resolvedVerseIdSrv,
+        uint resolvedPortalSrv)
+    {
+        if (commands.Count == 0)
+        {
+            return;
+        }
+        commandList.SetPipelineState(pso);
+        foreach (var (mesh, sub, baseInst) in commands)
+        {
+            var rc = new PbrRootConstants
+            {
+                FrameCameraSrv = camSrvIdx,
+                FrameLightingSrv = flSrvIdx,
+                VertexSrv = mesh.VertexSrv.Index,
+                IndexSrv = mesh.IndexSrv.Index,
+                MaterialSrv = mesh.MaterialSrv.Index,
+                InstanceSrv = instanceSrvIdx,
+                SamplerIdx = anisoWrapSampler.Index,
+                ClampSamplerIdx = linearClampSampler.Index,
+                FirstIndex = sub.FirstIndex,
+                BaseInstance = baseInst,
+                IndirectMode = 0u,
+                ActiveVerse = activeVerse,
+                VerseIdSrv = resolvedVerseIdSrv,
+                PortalBufferSrv = resolvedPortalSrv,
+                CustomDataSrv = uint.MaxValue,
+                CustomDataIndex = 0u,
+            };
+            commandList.SetGraphicsRoot32BitConstants(0, 16, &rc, 0);
+            commandList.DrawInstanced(sub.IndexCount, 1, 0, 0);
         }
     }
 

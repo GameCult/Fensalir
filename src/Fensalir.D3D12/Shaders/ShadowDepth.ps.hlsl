@@ -13,7 +13,7 @@ void main(ShadowVsOut input)
         float alpha = mat.BaseColorFactor.a;
         if (mat.BaseColorSrv != INVALID_BINDLESS)
         {
-            Texture2D<float4> baseTex = ResourceDescriptorHeap[mat.BaseColorSrv];
+            Texture2D<float4> baseTex = ResourceDescriptorHeap[NonUniformResourceIndex(mat.BaseColorSrv)];
             SamplerState smp = SamplerDescriptorHeap[gShadowRoot.SamplerIdx];
             alpha *= baseTex.Sample(smp, input.Uv).a;
         }

@@ -50,13 +50,13 @@ float GeometrySmith(float nDotV, float nDotL, float roughness)
 
 float3 FresnelSchlick(float cosTheta, float3 f0)
 {
-    return f0 + (1.0f - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
+    return f0 + (1.0f - f0) * pow(max(1e-6f, saturate(1.0f - cosTheta)), 5.0f);
 }
 
 float3 FresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
 {
     float invR = 1.0f - roughness;
-    return f0 + (max(float3(invR, invR, invR), f0) - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
+    return f0 + (max(float3(invR, invR, invR), f0) - f0) * pow(max(1e-6f, saturate(1.0f - cosTheta)), 5.0f);
 }
 
 // --- Estevez & Kulla 2017 Charlie NDF (alpha = r * r) ---

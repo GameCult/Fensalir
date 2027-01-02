@@ -99,6 +99,12 @@ struct VsOut
     nointerpolation float4 Custom : TEXCOORD6;
 };
 
+float3 SafeNormalize(float3 v, float3 fallback)
+{
+    float len2 = dot(v, v);
+    return (len2 > 1e-12f && isfinite(len2)) ? (v * rsqrt(len2)) : fallback;
+}
+
 float DistributionGgx(float nDotH, float roughness)
 {
     float a = roughness * roughness;
@@ -121,13 +127,13 @@ float GeometrySmith(float nDotV, float nDotL, float roughness)
 
 float3 FresnelSchlick(float cosTheta, float3 f0)
 {
-    return f0 + (1.0f - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
+    return f0 + (1.0f - f0) * pow(max(1e-6f, saturate(1.0f - cosTheta)), 5.0f);
 }
 
 float3 FresnelSchlickRoughness(float cosTheta, float3 f0, float roughness)
 {
     float invR = 1.0f - roughness;
-    return f0 + (max(float3(invR, invR, invR), f0) - f0) * pow(saturate(1.0f - cosTheta), 5.0f);
+    return f0 + (max(float3(invR, invR, invR), f0) - f0) * pow(max(1e-6f, saturate(1.0f - cosTheta)), 5.0f);
 }
 
 float3 EvalDirectionalLight(float3 n, float3 v, float3 l, float3 radiance, float3 albedo, float metallic, float roughness, float3 f0)
@@ -138,7 +144,9 @@ float3 EvalDirectionalLight(float3 n, float3 v, float3 l, float3 radiance, float
         return 0.0f;
     }
 
-    float3 h = normalize(v + l);
+    float3 hSum = v + l;
+    float hLen2 = dot(hSum, hSum);
+    float3 h = (hLen2 > 1e-12f && isfinite(hLen2)) ? (hSum * rsqrt(hLen2)) : n;
     float nDotV = max(dot(n, v), 1e-4f);
     float nDotH = saturate(dot(n, h));
     float vDotH = saturate(dot(v, h));
@@ -182,7 +190,7 @@ float SampleShadowCascade(ShadowDataGpu sd, float3 worldPos, float3 geomNormal, 
     else if (viewDepth < sd.SplitDistances.y) { cascade = 1u; }
     else if (viewDepth < sd.SplitDistances.z) { cascade = 2u; }
 
-    float3 lightDir = normalize(sd.LightDirAndNormalOffset.xyz);
+    float3 lightDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, float3(0.0f, 1.0f, 0.0f));
     float nDotL = saturate(dot(geomNormal, lightDir));
     float normalOffset = sd.LightDirAndNormalOffset.w * (1.0f + float(cascade) * 0.6f);
     float3 offsetPos = worldPos + geomNormal * (normalOffset * (1.0f - nDotL * 0.5f));
@@ -256,11 +264,11 @@ float4 main(VsOut input) : SV_Target0
     StructuredBuffer<PbrFrameCameraGpu> camBuf = ResourceDescriptorHeap[gRoot.FrameCameraSrv];
     PbrFrameCameraGpu cam = camBuf[0];
 
-    float3 v = normalize(cam.CameraPos - input.WorldPos);
-    float3 t_dir = normalize(input.WorldTangent);
-    float3 b_dir = normalize(input.WorldBitangent);
-    float3 n_dir = normalize(input.WorldNormal);
-    float3 view_ts = normalize(float3(dot(v, t_dir), dot(v, b_dir), dot(v, n_dir)));
+    float3 v = SafeNormalize(cam.CameraPos - input.WorldPos, float3(0.0f, 0.0f, 1.0f));
+    float3 n_dir = SafeNormalize(input.WorldNormal, float3(0.0f, 1.0f, 0.0f));
+    float3 t_dir = SafeNormalize(input.WorldTangent, float3(1.0f, 0.0f, 0.0f));
+    float3 b_dir = SafeNormalize(input.WorldBitangent, cross(n_dir, t_dir));
+    float3 view_ts = SafeNormalize(float3(dot(v, t_dir), dot(v, b_dir), dot(v, n_dir)), float3(0.0f, 0.0f, 1.0f));
 
     // Clamp grazing Z so oblique rays stay well-behaved without sliding out of the tile.
     float vz = max(view_ts.z, 0.22f);
@@ -336,8 +344,8 @@ float4 main(VsOut input) : SV_Target0
     // Tangent-space normal perturbation.
     float3 tsN = nrm_sample * 2.0f - 1.0f;
     tsN.xy *= gRoot.NormalDepth;
-    tsN = normalize(tsN);
-    float3 n = normalize(t_dir * tsN.x + b_dir * tsN.y + n_dir * tsN.z);
+    tsN = SafeNormalize(tsN, float3(0.0f, 0.0f, 1.0f));
+    float3 n = SafeNormalize(t_dir * tsN.x + b_dir * tsN.y + n_dir * tsN.z, n_dir);
 
     float ao = lerp(1.0f, saturate(ormh.r), 0.85f);
     float roughness = clamp(ormh.g, 0.12f, 0.98f);
@@ -359,7 +367,7 @@ float4 main(VsOut input) : SV_Target0
         {
             StructuredBuffer<ShadowDataGpu> shadowDatas = ResourceDescriptorHeap[fl.ShadowDataSrv];
             ShadowDataGpu sd = shadowDatas[0];
-            float3 sunDir = normalize(sd.LightDirAndNormalOffset.xyz);
+            float3 sunDir = SafeNormalize(sd.LightDirAndNormalOffset.xyz, float3(0.0f, 1.0f, 0.0f));
             float3 sunRadiance = sd.LightColorAndIntensity.rgb * sd.LightColorAndIntensity.w;
             float shadow = SampleShadowCascade(sd, input.WorldPos, n_dir, input.ViewDepth, input.Position.xy);
             color += EvalDirectionalLight(n, v, sunDir, sunRadiance, baseColor, metallic, roughness, f0) * shadow;

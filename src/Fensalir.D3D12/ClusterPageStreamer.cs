@@ -30,6 +30,7 @@ internal sealed class ClusterPageStreamer : IDisposable
     private readonly ConcurrentQueue<CompletedPage> completed = new();
     private readonly object sync = new();
     private readonly HashSet<(int AssetIndex, uint Generation, ushort PageId)> queued = [];
+    private readonly HashSet<(int AssetIndex, uint Generation, ushort PageId)> purgedInFlight = [];
     private readonly HashSet<(int AssetIndex, uint Generation, ushort PageId)> permanentFailed = [];
     private readonly Dictionary<(int AssetIndex, uint Generation, ushort PageId), int> retryCounts = [];
     private int pendingIoCount;
@@ -122,6 +123,75 @@ internal sealed class ClusterPageStreamer : IDisposable
         }
     }
 
+    public void DiscardCompleted()
+    {
+        while (completed.TryDequeue(out _))
+        {
+        }
+    }
+
+    public void PurgeAsset(int assetIndex, uint generation)
+    {
+        lock (sync)
+        {
+            foreach (var k in queued)
+            {
+                if (k.AssetIndex == assetIndex && k.Generation == generation)
+                {
+                    purgedInFlight.Add(k);
+                }
+            }
+
+            permanentFailed.RemoveWhere(k => k.AssetIndex == assetIndex && k.Generation == generation);
+            if (retryCounts.Count > 0)
+            {
+                List<(int AssetIndex, uint Generation, ushort PageId)>? toRemove = null;
+                foreach (var k in retryCounts.Keys)
+                {
+                    if (k.AssetIndex == assetIndex && k.Generation == generation)
+                    {
+                        toRemove ??= [];
+                        toRemove.Add(k);
+                    }
+                }
+
+                if (toRemove is not null)
+                {
+                    for (var i = 0; i < toRemove.Count; i++)
+                    {
+                        retryCounts.Remove(toRemove[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    internal (int PermanentFailed, int Retrying) GetFailureCountsForAsset(int assetIndex, uint generation)
+    {
+        lock (sync)
+        {
+            var perm = 0;
+            foreach (var k in permanentFailed)
+            {
+                if (k.AssetIndex == assetIndex && k.Generation == generation)
+                {
+                    perm++;
+                }
+            }
+
+            var retrying = 0;
+            foreach (var k in retryCounts.Keys)
+            {
+                if (k.AssetIndex == assetIndex && k.Generation == generation)
+                {
+                    retrying++;
+                }
+            }
+
+            return (perm, retrying);
+        }
+    }
+
     private async Task RunWorkerAsync()
     {
         var ct = cts.Token;
@@ -138,12 +208,22 @@ internal sealed class ClusterPageStreamer : IDisposable
                         break;
                     }
 
-                    var bytes = req.Asset.ReadPage(req.PageId);
-                    if (!ct.IsCancellationRequested)
+                    bool isPurged;
+                    lock (sync)
                     {
-                        completed.Enqueue(new CompletedPage(req.AssetIndex, req.Generation, req.PageId, bytes));
-                        lock (sync)
+                        isPurged = purgedInFlight.Contains(key);
+                    }
+                    if (isPurged)
+                    {
+                        continue;
+                    }
+
+                    var bytes = req.Asset.ReadPage(req.PageId);
+                    lock (sync)
+                    {
+                        if (!ct.IsCancellationRequested && !purgedInFlight.Contains(key))
                         {
+                            completed.Enqueue(new CompletedPage(req.AssetIndex, req.Generation, req.PageId, bytes));
                             retryCounts.Remove(key);
                         }
                     }
@@ -156,34 +236,41 @@ internal sealed class ClusterPageStreamer : IDisposable
                 {
                     lock (sync)
                     {
-                        permanentFailed.Add(key);
-                        retryCounts.Remove(key);
-                        failedIoCount++;
-                        lastIoError = ex.Message;
+                        if (!purgedInFlight.Contains(key))
+                        {
+                            permanentFailed.Add(key);
+                            retryCounts.Remove(key);
+                            failedIoCount++;
+                            lastIoError = ex.Message;
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     lock (sync)
                     {
-                        var attempts = retryCounts.GetValueOrDefault(key) + 1;
-                        if (attempts >= MaxRetries)
+                        if (!purgedInFlight.Contains(key))
                         {
-                            permanentFailed.Add(key);
-                            retryCounts.Remove(key);
+                            var attempts = retryCounts.GetValueOrDefault(key) + 1;
+                            if (attempts >= MaxRetries)
+                            {
+                                permanentFailed.Add(key);
+                                retryCounts.Remove(key);
+                            }
+                            else
+                            {
+                                retryCounts[key] = attempts;
+                            }
+                            failedIoCount++;
+                            lastIoError = ex.Message;
                         }
-                        else
-                        {
-                            retryCounts[key] = attempts;
-                        }
-                        failedIoCount++;
-                        lastIoError = ex.Message;
                     }
                 }
                 finally
                 {
                     lock (sync)
                     {
+                        purgedInFlight.Remove(key);
                         queued.Remove(key);
                         if (pendingIoCount > 0)
                         {

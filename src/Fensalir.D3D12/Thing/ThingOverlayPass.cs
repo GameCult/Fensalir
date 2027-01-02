@@ -49,9 +49,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     private readonly FensalirDevice fensalirDevice;
     private readonly BindlessHeap bindless;
     private readonly uint totalTexels;
-    private readonly uint width;
-    private readonly uint height;
+    private uint width;
+    private uint height;
     private readonly bool targetIsSrgb;
+    private bool disposed;
 
     private ThingHostHandle* host;
     private ID3D12RootSignature? uiRootSignature;
@@ -202,6 +203,15 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public string HarfBuzzVersion { get; }
     public uint Width => width;
     public uint Height => height;
+
+    public void Resize(int width, int height)
+    {
+        EnsureAlive();
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(width, 0);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(height, 0);
+        this.width = (uint)width;
+        this.height = (uint)height;
+    }
     public ulong CurrentAtlasEpoch => currentAtlasEpoch;
     public uint? PrimaryFontId { get; private set; }
     public uint LastBatchCount { get; private set; }
@@ -927,7 +937,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         LastInstanceCount = gpu->instances_len;
         LastAtlasChunkCount = gpu->atlas_delta.chunks_len;
 
-        if (gpu->batches_len == 0u || gpu->instances_len == 0u)
+        if (gpu->batches_len == 0u || gpu->instances_len == 0u || gpu->batches_ptr == null || gpu->instances_ptr == null)
         {
             return;
         }
@@ -947,7 +957,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         for (uint i = 0; i < gpu->batches_len; i++)
         {
             var batch = gpu->batches_ptr[i];
-            if (batch.count == 0u)
+            if (batch.count == 0u || !IsBatchRangeInBounds(batch.start, batch.count, gpu->instances_len))
             {
                 continue;
             }
@@ -955,20 +965,14 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             RectI currentScissor;
             if (batch.has_scissor != 0u)
             {
-                var left = Math.Clamp((int)MathF.Floor(batch.scissor.x * safeScale), 0, (int)width);
-                var top = Math.Clamp((int)MathF.Floor(batch.scissor.y * safeScale), 0, (int)height);
-                var right = Math.Clamp((int)MathF.Ceiling((batch.scissor.x + batch.scissor.w) * safeScale), left, (int)width);
-                var bottom = Math.Clamp((int)MathF.Ceiling((batch.scissor.y + batch.scissor.h) * safeScale), top, (int)height);
-                if (right <= left || bottom <= top)
+                if (!TryComputeScissorRect(batch.scissor, safeScale, width, height, out currentScissor))
                 {
                     continue;
                 }
-
-                currentScissor = new RectI(left, top, right - left, bottom - top);
             }
             else
             {
-                currentScissor = new RectI(0, 0, (int)width, (int)height);
+                currentScissor = new RectI(0, 0, (int)Math.Min(width, (uint)int.MaxValue), (int)Math.Min(height, (uint)int.MaxValue));
             }
 
             commandList.RSSetScissorRect(currentScissor);
@@ -1014,7 +1018,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     private void DrawImageBatch(ID3D12GraphicsCommandList commandList, ThingGpuFrameView* gpu, in ThingGpuBatch batch)
     {
-        if (ImageSrvResolver is null || gpu->images_ptr == null)
+        if (ImageSrvResolver is null || gpu->images_ptr == null || gpu->instances_ptr == null ||
+            !IsBatchRangeInBounds(batch.start, batch.count, gpu->instances_len))
         {
             SkippedImageCount += batch.count;
             return;
@@ -1023,8 +1028,9 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         commandList.SetPipelineState(imagePso!);
         for (uint j = 0; j < batch.count; j++)
         {
-            var instIdx = batch.start + j;
-            var inst = gpu->instances_ptr[instIdx];
+            var instIdx64 = (ulong)batch.start + j;
+            var instIdx = (uint)instIdx64;
+            var inst = gpu->instances_ptr[instIdx64];
             if (inst.data_offset >= gpu->images_len)
             {
                 SkippedImageCount++;
@@ -1034,7 +1040,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             var img = gpu->images_ptr[inst.data_offset];
             var uri = ReadGpuString(gpu, img.uri);
             var srv = ImageSrvResolver(uri);
-            if (!srv.IsValid)
+            if (!IsValidBindlessSrv(srv))
             {
                 SkippedImageCount++;
                 continue;
@@ -1048,12 +1054,18 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     private void DrawBitmapGlyphBatch(ID3D12GraphicsCommandList commandList, ThingGpuFrameView* gpu, in ThingGpuBatch batch)
     {
+        if (gpu->instances_ptr == null || !IsBatchRangeInBounds(batch.start, batch.count, gpu->instances_len))
+        {
+            return;
+        }
+
         commandList.SetPipelineState(imagePso!);
         for (uint j = 0; j < batch.count; j++)
         {
-            var instIdx = batch.start + j;
-            var inst = gpu->instances_ptr[instIdx];
-            if (!bitmapTextures.TryGetValue(inst.data_offset, out var entry) || !entry.Srv.IsValid)
+            var instIdx64 = (ulong)batch.start + j;
+            var instIdx = (uint)instIdx64;
+            var inst = gpu->instances_ptr[instIdx64];
+            if (!bitmapTextures.TryGetValue(inst.data_offset, out var entry) || !IsValidBindlessSrv(entry.Srv))
             {
                 continue;
             }
@@ -1073,7 +1085,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         ThingGpuFrameView* gpu,
         in ThingGpuBatch batch)
     {
-        if (EmbedCallback is null || gpu->embeds_ptr == null)
+        if (EmbedCallback is null || gpu->embeds_ptr == null || gpu->instances_ptr == null ||
+            !IsBatchRangeInBounds(batch.start, batch.count, gpu->instances_len))
         {
             SkippedEmbedCount += batch.count;
             return;
@@ -1081,8 +1094,8 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         for (uint j = 0; j < batch.count; j++)
         {
-            var instIdx = batch.start + j;
-            var inst = gpu->instances_ptr[instIdx];
+            var instIdx64 = (ulong)batch.start + j;
+            var inst = gpu->instances_ptr[instIdx64];
             if (inst.data_offset >= gpu->embeds_len)
             {
                 SkippedEmbedCount++;
@@ -1145,6 +1158,119 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     internal static bool IsSpanInBounds(ThingSpan span, ulong bytesLen) =>
         (ulong)span.off + span.len <= bytesLen && span.len <= (ulong)int.MaxValue;
+
+    internal static bool IsBatchRangeInBounds(uint start, uint count, uint instancesLen) =>
+        (ulong)start + count <= instancesLen;
+
+    internal static bool IsValidBindlessSrv(BindlessSrv srv) =>
+        srv.IsValid && srv.Index < BindlessHeap.MaxResourceDescriptors;
+
+    internal static bool TryComputeScissorRect(
+        ThingRect scissor,
+        float scale,
+        uint targetWidth,
+        uint targetHeight,
+        out RectI rect)
+    {
+        if (!float.IsFinite(scissor.x) || !float.IsFinite(scissor.y) ||
+            float.IsNaN(scissor.w) || float.IsNaN(scissor.h) ||
+            scissor.w <= 0f || scissor.h <= 0f || targetWidth == 0u || targetHeight == 0u)
+        {
+            rect = default;
+            return false;
+        }
+
+        var safeScale = scale > 0f && float.IsFinite(scale) ? (double)scale : 1.0;
+        var maxW = (double)Math.Min(targetWidth, (uint)int.MaxValue);
+        var maxH = (double)Math.Min(targetHeight, (uint)int.MaxValue);
+
+        var rawLeft = (double)scissor.x * safeScale;
+        var rawTop = (double)scissor.y * safeScale;
+        var rawRight = float.IsPositiveInfinity(scissor.w) ? maxW : ((double)scissor.x + scissor.w) * safeScale;
+        var rawBottom = float.IsPositiveInfinity(scissor.h) ? maxH : ((double)scissor.y + scissor.h) * safeScale;
+        if (double.IsNaN(rawRight) || double.IsNaN(rawBottom))
+        {
+            rect = default;
+            return false;
+        }
+
+        var leftD = Math.Clamp(Math.Floor(rawLeft), 0.0, maxW);
+        var topD = Math.Clamp(Math.Floor(rawTop), 0.0, maxH);
+        var rightD = Math.Clamp(Math.Ceiling(rawRight), leftD, maxW);
+        var bottomD = Math.Clamp(Math.Ceiling(rawBottom), topD, maxH);
+
+        var maxWInt = (int)Math.Min(targetWidth, (uint)int.MaxValue);
+        var maxHInt = (int)Math.Min(targetHeight, (uint)int.MaxValue);
+        var left = Math.Clamp((int)leftD, 0, maxWInt);
+        var top = Math.Clamp((int)topD, 0, maxHInt);
+        var right = Math.Clamp((int)rightD, left, maxWInt);
+        var bottom = Math.Clamp((int)bottomD, top, maxHInt);
+        if (right <= left || bottom <= top)
+        {
+            rect = default;
+            return false;
+        }
+
+        rect = new RectI(left, top, right - left, bottom - top);
+        return true;
+    }
+
+    internal static bool ValidateAtlasChunk(
+        in ThingAtlasChunk chunk,
+        uint stagingBytesLen,
+        bool hasStagingPtr,
+        uint totalTexels)
+    {
+        if (chunk.texel_len == 0u || chunk.byte_len == 0u || !hasStagingPtr)
+        {
+            return false;
+        }
+
+        var expectedByteLen = (ulong)chunk.texel_len * (ulong)BytesPerTexel;
+        if ((ulong)chunk.byte_len != expectedByteLen)
+        {
+            return false;
+        }
+
+        if ((ulong)chunk.byte_offset + (ulong)chunk.byte_len > (ulong)stagingBytesLen)
+        {
+            return false;
+        }
+
+        var dstOffsetBytes = (ulong)chunk.dst_texel_offset * (ulong)BytesPerTexel;
+        var atlasTotalBytes = (ulong)totalTexels * (ulong)BytesPerTexel;
+        return dstOffsetBytes + (ulong)chunk.byte_len <= atlasTotalBytes;
+    }
+
+    internal static bool ValidateBitmapGlyphUpload(
+        in ThingBitmapGlyphUpload upload,
+        uint stagingBytesLen,
+        bool hasStagingPtr,
+        out ulong srcRowBytes,
+        out ulong alignedRowPitch,
+        out ulong totalUploadBytes)
+    {
+        srcRowBytes = 0UL;
+        alignedRowPitch = 0UL;
+        totalUploadBytes = 0UL;
+
+        if (!hasStagingPtr || upload.width == 0u || upload.height == 0u || upload.width > 16384u || upload.height > 16384u)
+        {
+            return false;
+        }
+
+        srcRowBytes = (ulong)upload.width * 4UL;
+        var requiredBytes = srcRowBytes * (ulong)upload.height;
+        if ((ulong)upload.byte_len < requiredBytes || (ulong)upload.byte_offset + (ulong)upload.byte_len > (ulong)stagingBytesLen)
+        {
+            srcRowBytes = 0UL;
+            return false;
+        }
+
+        alignedRowPitch = (srcRowBytes + 255UL) & ~255UL;
+        totalUploadBytes = alignedRowPitch * (ulong)upload.height;
+        return true;
+    }
 
     internal static void EnqueueBoundedOutbound(
         Queue<byte[]> pendingOutbound,
@@ -1341,22 +1467,29 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 $"Thing atlas epoch changed from {currentAtlasEpoch} to {delta.epoch} without full_reset.");
         }
 
-        if (delta.chunks_len == 0u || delta.chunks_ptr == null || delta.staging_bytes_ptr == null)
+        if (delta.chunks_len == 0u || delta.chunks_ptr == null)
         {
             return;
         }
 
-        atlasTracked!.Transition(commandList, ResourceStates.CopyDest);
+        var hasStagingPtr = delta.staging_bytes_ptr != null;
+        var transitionedForCopy = false;
 
         for (uint i = 0; i < delta.chunks_len; i++)
         {
             var chunk = delta.chunks_ptr[i];
-            if (chunk.texel_len == 0u || chunk.byte_len == 0u)
+            if (!ValidateAtlasChunk(in chunk, delta.staging_bytes_len, hasStagingPtr, totalTexels))
             {
                 continue;
             }
 
-            var dstOffsetBytes = (ulong)chunk.dst_texel_offset * BytesPerTexel;
+            if (!transitionedForCopy)
+            {
+                atlasTracked!.Transition(commandList, ResourceStates.CopyDest);
+                transitionedForCopy = true;
+            }
+
+            var dstOffsetBytes = (ulong)chunk.dst_texel_offset * (ulong)BytesPerTexel;
             var uploadSize = ((ulong)chunk.byte_len + 255UL) & ~255UL;
             var uploadBuf = fensalirDevice.Device.CreateCommittedResource(
                 HeapType.Upload,
@@ -1382,7 +1515,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             commandList.CopyBufferRegion(atlasBuffer!, dstOffsetBytes, uploadBuf, 0, chunk.byte_len);
         }
 
-        atlasTracked!.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
+        if (transitionedForCopy)
+        {
+            atlasTracked!.Transition(commandList, ResourceStates.NonPixelShaderResource | ResourceStates.PixelShaderResource);
+        }
     }
 
     private void UploadBitmapGlyphs(
@@ -1398,71 +1534,93 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         for (uint i = 0; i < gpu->bitmap_uploads_len; i++)
         {
             var upload = gpu->bitmap_uploads_ptr[i];
-            if (upload.width == 0u || upload.height == 0u || bitmapTextures.ContainsKey(upload.bitmap_id))
+            if (bitmapTextures.ContainsKey(upload.bitmap_id))
             {
                 continue;
             }
 
-            var srcRowBytes = upload.width * 4u;
-            var requiredBytes = (ulong)srcRowBytes * upload.height;
-            if (upload.byte_len < requiredBytes || (ulong)upload.byte_offset + upload.byte_len > gpu->bitmap_staging_len)
+            if (!ValidateBitmapGlyphUpload(
+                    in upload,
+                    gpu->bitmap_staging_len,
+                    gpu->bitmap_staging_ptr != null,
+                    out var srcRowBytes,
+                    out var alignedRowPitch,
+                    out var uploadSize))
             {
                 continue;
             }
 
-            var alignedRowPitch = (srcRowBytes + 255u) & ~255u;
-            var uploadSize = (ulong)alignedRowPitch * upload.height;
-
-            // Straight-alpha RGBA8_UNorm (NOT _SRGB, NOT premultiplied — fs_image converts & premultiplies).
-            var tex = fensalirDevice.Device.CreateCommittedResource(
-                HeapType.Default,
-                ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, upload.width, upload.height, mipLevels: 1),
-                ResourceStates.CopyDest);
-            tex.Name = $"Fensalir.ThingBitmapGlyph.{upload.bitmap_id}";
-
-            var uploadBuf = fensalirDevice.Device.CreateCommittedResource(
-                HeapType.Upload,
-                ResourceDescription.Buffer(uploadSize),
-                ResourceStates.GenericRead);
-            uploadBuf.Name = $"Fensalir.ThingBitmapGlyphUpload.{upload.bitmap_id}";
-            slotUploads.Add(uploadBuf);
-
-            var mapped = (byte*)uploadBuf.Map<byte>(0);
+            ID3D12Resource? tex = null;
+            ID3D12Resource? uploadBuf = null;
+            var srv = BindlessSrv.Invalid;
+            var addedToSlotUploads = false;
             try
             {
-                var srcBase = gpu->bitmap_staging_ptr + upload.byte_offset;
-                for (uint row = 0; row < upload.height; row++)
+                // Straight-alpha RGBA8_UNorm (NOT _SRGB, NOT premultiplied — fs_image converts & premultiplies).
+                tex = fensalirDevice.Device.CreateCommittedResource(
+                    HeapType.Default,
+                    ResourceDescription.Texture2D(Format.R8G8B8A8_UNorm, upload.width, upload.height, mipLevels: 1),
+                    ResourceStates.CopyDest);
+                tex.Name = $"Fensalir.ThingBitmapGlyph.{upload.bitmap_id}";
+
+                uploadBuf = fensalirDevice.Device.CreateCommittedResource(
+                    HeapType.Upload,
+                    ResourceDescription.Buffer(uploadSize),
+                    ResourceStates.GenericRead);
+                uploadBuf.Name = $"Fensalir.ThingBitmapGlyphUpload.{upload.bitmap_id}";
+                slotUploads.Add(uploadBuf);
+                addedToSlotUploads = true;
+
+                var mapped = (byte*)uploadBuf.Map<byte>(0);
+                try
                 {
-                    Buffer.MemoryCopy(
-                        srcBase + (ulong)row * srcRowBytes,
-                        mapped + (ulong)row * alignedRowPitch,
-                        alignedRowPitch,
-                        srcRowBytes);
+                    var srcBase = gpu->bitmap_staging_ptr + upload.byte_offset;
+                    for (uint row = 0; row < upload.height; row++)
+                    {
+                        Buffer.MemoryCopy(
+                            srcBase + (ulong)row * srcRowBytes,
+                            mapped + (ulong)row * alignedRowPitch,
+                            alignedRowPitch,
+                            srcRowBytes);
+                    }
                 }
+                finally
+                {
+                    uploadBuf.Unmap(0, null);
+                }
+
+                var srcLoc = new TextureCopyLocation(uploadBuf, new PlacedSubresourceFootPrint
+                {
+                    Offset = 0,
+                    Footprint = new SubresourceFootPrint(Format.R8G8B8A8_UNorm, upload.width, upload.height, 1, (uint)alignedRowPitch),
+                });
+                var dstLoc = new TextureCopyLocation(tex, 0);
+                commandList.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
+                commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(tex, ResourceStates.CopyDest, ResourceStates.PixelShaderResource));
+
+                srv = bindless.AllocateSrv(tex, new ShaderResourceViewDescription
+                {
+                    Format = Format.R8G8B8A8_UNorm,
+                    ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+                    Shader4ComponentMapping = ShaderComponentMapping.Default,
+                    Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
+                });
+
+                bitmapTextures[upload.bitmap_id] = new BitmapTextureEntry(tex, srv);
             }
-            finally
+            catch
             {
-                uploadBuf.Unmap(0, null);
+                if (!addedToSlotUploads)
+                {
+                    uploadBuf?.Dispose();
+                }
+                if (srv.IsValid)
+                {
+                    bindless.Retire(srv);
+                }
+                bindless.RetireResource(tex);
+                throw;
             }
-
-            var srcLoc = new TextureCopyLocation(uploadBuf, new PlacedSubresourceFootPrint
-            {
-                Offset = 0,
-                Footprint = new SubresourceFootPrint(Format.R8G8B8A8_UNorm, upload.width, upload.height, 1, alignedRowPitch),
-            });
-            var dstLoc = new TextureCopyLocation(tex, 0);
-            commandList.CopyTextureRegion(dstLoc, 0, 0, 0, srcLoc, null);
-            commandList.ResourceBarrier(ResourceBarrier.BarrierTransition(tex, ResourceStates.CopyDest, ResourceStates.PixelShaderResource));
-
-            var srv = bindless.AllocateSrv(tex, new ShaderResourceViewDescription
-            {
-                Format = Format.R8G8B8A8_UNorm,
-                ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
-                Shader4ComponentMapping = ShaderComponentMapping.Default,
-                Texture2D = new Texture2DShaderResourceView { MipLevels = 1, MostDetailedMip = 0 },
-            });
-
-            bitmapTextures[upload.bitmap_id] = new BitmapTextureEntry(tex, srv);
         }
     }
 
@@ -1912,7 +2070,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     private void EnsureAlive()
     {
-        if (host == null)
+        if (disposed || host == null)
         {
             throw new ObjectDisposedException(nameof(ThingOverlayPass));
         }
@@ -1920,6 +2078,12 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     public void Dispose()
     {
+        if (disposed)
+        {
+            return;
+        }
+        disposed = true;
+
         foreach (var entry in bitmapTextures.Values)
         {
             entry.Dispose(bindless);
@@ -1943,7 +2107,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         {
             foreach (var res in list)
             {
-                res.Dispose();
+                bindless.RetireResource(res);
             }
 
             list.Clear();
@@ -1959,35 +2123,35 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         if (fallbackImageSrv.IsValid)
         {
-            bindless.Free(fallbackImageSrv);
+            bindless.Retire(fallbackImageSrv);
             fallbackImageSrv = BindlessSrv.Invalid;
         }
 
-        fallbackImageUpload?.Dispose();
+        bindless.RetireResource(fallbackImageUpload);
         fallbackImageUpload = null;
-        fallbackImageTex?.Dispose();
+        bindless.RetireResource(fallbackImageTex);
         fallbackImageTex = null;
         fallbackImageTracked = null;
 
         if (atlasSrv.IsValid)
         {
-            bindless.Free(atlasSrv);
+            bindless.Retire(atlasSrv);
             atlasSrv = BindlessSrv.Invalid;
         }
 
-        atlasBuffer?.Dispose();
+        bindless.RetireResource(atlasBuffer);
         atlasBuffer = null;
         atlasTracked = null;
 
-        imagePso?.Dispose();
+        bindless.RetireResource(imagePso);
         imagePso = null;
-        hbPaintPso?.Dispose();
+        bindless.RetireResource(hbPaintPso);
         hbPaintPso = null;
-        hbDrawPso?.Dispose();
+        bindless.RetireResource(hbDrawPso);
         hbDrawPso = null;
-        rectPso?.Dispose();
+        bindless.RetireResource(rectPso);
         rectPso = null;
-        uiRootSignature?.Dispose();
+        bindless.RetireResource(uiRootSignature);
         uiRootSignature = null;
 
         if (host != null)
@@ -2003,10 +2167,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         {
             if (Srv.IsValid)
             {
-                heap.Free(Srv);
+                heap.Retire(Srv);
             }
 
-            Texture.Dispose();
+            heap.RetireResource(Texture);
         }
     }
 
@@ -2127,12 +2291,12 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
         public void Dispose()
         {
-            bindless.Free(InstanceSrv);
-            bindless.Free(ClipSrv);
-            bindless.Free(StopSrv);
-            stopBuffer.Dispose();
-            clipBuffer.Dispose();
-            instanceBuffer.Dispose();
+            bindless.Retire(InstanceSrv);
+            bindless.Retire(ClipSrv);
+            bindless.Retire(StopSrv);
+            bindless.RetireResource(stopBuffer);
+            bindless.RetireResource(clipBuffer);
+            bindless.RetireResource(instanceBuffer);
         }
     }
 }

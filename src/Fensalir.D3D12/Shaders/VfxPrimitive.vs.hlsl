@@ -109,6 +109,12 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     PbrFrameCameraGpu cam = camBuf[0];
     VfxPrimitiveInstanceGpu inst = instances[instIdx];
 
+    if (!all(isfinite(inst.Start)) || !all(isfinite(inst.End)) ||
+        !isfinite(inst.RadiusStart) || !isfinite(inst.RadiusEnd) || !isfinite(inst.Phase))
+    {
+        return EmitDegenerate(instIdx);
+    }
+
     if (inst.Kind == KIND_BILLBOARD_QUAD)
     {
         float r = max(inst.RadiusStart, 0.0f);

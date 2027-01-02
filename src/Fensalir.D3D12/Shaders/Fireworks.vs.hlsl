@@ -88,8 +88,19 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 
     float3 worldPos = st.Position;
     float3 toCamVec = cam.CameraPos - worldPos;
-    float toCamLen2 = dot(toCamVec, toCamVec);
-    float distToCam = sqrt(max(toCamLen2, 1e-6f));
+    float toCamMax = max(abs(toCamVec.x), max(abs(toCamVec.y), abs(toCamVec.z)));
+    float distToCam = 0.0f;
+    float3 toCam = float3(0.0f, 0.0f, 1.0f);
+    if (toCamMax > 0.0f && isfinite(toCamMax))
+    {
+        float3 toCamScaled = toCamVec / toCamMax;
+        float scaledLen = length(toCamScaled);
+        distToCam = scaledLen * toCamMax;
+        if (isfinite(scaledLen) && scaledLen > 1e-6f)
+        {
+            toCam = toCamScaled / scaledLen;
+        }
+    }
     float camFade = smoothstep(2.5f, 8.0f, distToCam);
     if (!isfinite(distToCam) || distToCam < 2.5f)
     {
@@ -108,7 +119,6 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     float coolExp = (st.Subtype >= 6u) ? 1.85f : ((st.Subtype == 1u) ? 1.05f : 0.82f);
     float temp = clamp(pow(max(1e-6f, oneMinus), coolExp) * initTemp, 0.0f, 1.0f);
 
-    float3 toCam = toCamVec / distToCam;
     float3 upRef = abs(toCam.y) > 0.99f ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
     float3 camRight = normalize(cross(upRef, toCam));
     float3 camUp = cross(toCam, camRight);
@@ -138,12 +148,26 @@ VsOut main(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 
         float3 velWorld = st.Velocity;
         float3 vProj = velWorld - toCam * dot(velWorld, toCam);
-        float vProjLen2 = dot(vProj, vProj);
-        float vProjSpeed = sqrt(vProjLen2);
-        float3 axisWorld = vProjLen2 > 1e-4f ? (vProj / vProjSpeed) : camRight;
+        float vProjMax = max(abs(vProj.x), max(abs(vProj.y), abs(vProj.z)));
+        float vProjSpeed = 0.0f;
+        float3 axisWorld = camRight;
+        if (vProjMax > 0.0f && isfinite(vProjMax))
+        {
+            float3 vProjScaled = vProj / vProjMax;
+            float scaledLen = length(vProjScaled);
+            vProjSpeed = scaledLen * vProjMax;
+            if (vProjSpeed > 1e-2f && isfinite(scaledLen) && scaledLen > 1e-6f)
+            {
+                axisWorld = vProjScaled / scaledLen;
+            }
+        }
+        if (!isfinite(vProjSpeed))
+        {
+            vProjSpeed = 1e30f;
+        }
         float3 rawPerp = cross(toCam, axisWorld);
         float rawPerpLen2 = dot(rawPerp, rawPerp);
-        float3 perpWorld = rawPerpLen2 > 1e-6f ? (rawPerp * rsqrt(rawPerpLen2)) : camUp;
+        float3 perpWorld = (isfinite(rawPerpLen2) && rawPerpLen2 > 1e-6f) ? (rawPerp * rsqrt(rawPerpLen2)) : camUp;
 
         float shutterSec = 0.024f;
         float maxStretchMul = 3.2f;

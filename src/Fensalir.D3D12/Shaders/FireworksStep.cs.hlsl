@@ -100,7 +100,7 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
         }
         else if (st.MaxLife > 0.0f)
         {
-            float dt = isfinite(p.DeltaTime) ? max(0.0f, p.DeltaTime) : 0.0f;
+            float dt = isfinite(p.DeltaTime) ? clamp(p.DeltaTime, 0.0f, 60.0f) : 0.0f;
             float age = st.Age + dt;
             if (dt > 0.0f && !(age < st.MaxLife))
             {
@@ -134,7 +134,16 @@ void StepAndCompact(uint3 id : SV_DispatchThreadID)
                         float windZ = isfinite(p.WindZ) ? p.WindZ : 0.0f;
                         float3 windVel = float3(windX, 0.0f, windZ) * 0.55f;
                         float3 vRel = st.Velocity - windVel;
-                        float relSpeed = length(vRel);
+                        float vRelMax = max(abs(vRel.x), max(abs(vRel.y), abs(vRel.z)));
+                        float relSpeed = 0.0f;
+                        if (vRelMax > 0.0f && isfinite(vRelMax))
+                        {
+                            relSpeed = length(vRel / vRelMax) * vRelMax;
+                        }
+                        if (!isfinite(relSpeed))
+                        {
+                            relSpeed = 1e30f;
+                        }
 
                         bool isTrail = (st.Subtype == 1u);
                         float quadCoef = isTrail ? 0.0068f : 0.0042f;

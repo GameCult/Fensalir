@@ -10,6 +10,7 @@ static const uint KIND_CONE_SHELL   = 2u;
 static const uint KIND_CYLINDER_VEIL = 3u;
 static const uint KIND_RING_DISC    = 4u;
 
+static const uint BLEND_ADDITIVE = 0u;
 static const uint BLEND_ALPHA = 1u;
 
 static const uint SHAPE_SOFT_DISC     = 0u;
@@ -82,6 +83,13 @@ struct PsIn
     nointerpolation uint InstIdx : TEXCOORD4;
 };
 
+float SafePow(float baseVal, float expVal)
+{
+    float b = saturate(baseVal);
+    float e = isfinite(expVal) ? clamp(expVal, 0.01f, 64.0f) : 1.0f;
+    return (b > 1e-6f) ? pow(b, e) : 0.0f;
+}
+
 float EvalSoftDisc(VfxPrimitiveInstanceGpu inst, float2 uv, out float4 outColor)
 {
     float r;
@@ -104,9 +112,9 @@ float EvalSoftDisc(VfxPrimitiveInstanceGpu inst, float2 uv, out float4 outColor)
         return 0.0f;
     }
 
-    float falloffPower = max(inst.Param0, 0.25f);
+    float falloffPower = isfinite(inst.Param0) ? max(inst.Param0, 0.25f) : 1.0f;
     outColor = lerp(inst.Color, inst.SecondaryColor, saturate(r));
-    return pow(saturate(1.0f - r), falloffPower);
+    return SafePow(1.0f - r, falloffPower);
 }
 
 float4 main(PsIn input) : SV_Target0
@@ -134,8 +142,8 @@ float4 main(PsIn input) : SV_Target0
         {
             angle += inst.Phase;
         }
-        float petalWave = pow(abs(cos(angle * petals * 0.5f)), 2.2f);
-        float radialEnv = pow(saturate(1.0f - r), 1.35f);
+        float petalWave = SafePow(abs(cos(angle * petals * 0.5f)), 2.2f);
+        float radialEnv = SafePow(1.0f - r, 1.35f);
         float coreRadius = clamp(inst.Param1 > 0.0f ? inst.Param1 : 0.35f, 0.05f, 0.95f);
         float core = 1.0f - smoothstep(0.0f, coreRadius, r);
         mask = saturate(max(core, petalWave * radialEnv));
@@ -146,10 +154,10 @@ float4 main(PsIn input) : SV_Target0
         if (inst.Kind == KIND_RING_DISC)
         {
             float t = saturate(input.Uv.y);
-            float sharpness = max(inst.Param0, 0.25f);
-            float feather = clamp(inst.Param1, 0.01f, 0.49f);
+            float sharpness = isfinite(inst.Param0) ? max(inst.Param0, 0.25f) : 1.0f;
+            float feather = isfinite(inst.Param1) ? clamp(inst.Param1, 0.01f, 0.49f) : 0.1f;
             float edge = smoothstep(0.0f, feather, t) * (1.0f - smoothstep(1.0f - feather, 1.0f, t));
-            mask = pow(saturate(edge), sharpness);
+            mask = SafePow(edge, sharpness);
             baseColor = lerp(inst.Color, inst.SecondaryColor, t);
         }
         else
@@ -183,8 +191,8 @@ float4 main(PsIn input) : SV_Target0
             {
                 discard;
             }
-            float corePow = max(inst.Param0, 0.25f);
-            float core = pow(saturate(1.0f - normDist), corePow);
+            float corePow = isfinite(inst.Param0) ? max(inst.Param0, 0.25f) : 1.0f;
+            float core = SafePow(1.0f - normDist, corePow);
             float scroll = 1.0f;
             if (abs(inst.Param1) > 1e-4f)
             {
@@ -207,10 +215,10 @@ float4 main(PsIn input) : SV_Target0
         float nLen = length(input.WorldNormal);
         float3 N = nLen > 1e-5f ? (input.WorldNormal / nLen) : float3(0.0f, 1.0f, 0.0f);
         float ndotv = (inst.Flags & FLAG_DOUBLE_SIDED_FRESNEL) != 0u ? abs(dot(N, V)) : saturate(dot(N, V));
-        float fPower = max(inst.Param0, 0.25f);
+        float fPower = isfinite(inst.Param0) ? max(inst.Param0, 0.25f) : 1.0f;
         float fresnel = (inst.Flags & FLAG_INVERT_FRESNEL) != 0u
-            ? pow(saturate(ndotv), fPower)
-            : pow(saturate(1.0f - ndotv), fPower);
+            ? SafePow(ndotv, fPower)
+            : SafePow(1.0f - ndotv, fPower);
 
         float axial = saturate(input.Uv.y);
         float axialFade = (inst.Kind == KIND_CONE_SHELL || inst.Kind == KIND_CYLINDER_VEIL)
@@ -281,11 +289,14 @@ float4 main(PsIn input) : SV_Target0
         rgb = lerp(rgb, float3(luma, luma, luma) * 1.35f, hot * 0.65f);
     }
 
-    float alpha = saturate(baseColor.a) * mask * max(inst.AlphaScale, 0.0f) * softFade;
-    if (inst.BlendMode == BLEND_ALPHA)
+    float rawAlpha = saturate(baseColor.a) * mask * max(inst.AlphaScale, 0.0f) * softFade;
+    if (isnan(rawAlpha) || isinf(rawAlpha))
     {
-        alpha = saturate(alpha);
+        discard;
     }
+    float alpha = (inst.BlendMode == BLEND_ALPHA)
+        ? saturate(rawAlpha)
+        : clamp(rawAlpha, 0.0f, 65504.0f);
 
     if (any(isnan(rgb)) || any(isinf(rgb)) || isnan(alpha) || isinf(alpha) || alpha < 0.002f)
     {

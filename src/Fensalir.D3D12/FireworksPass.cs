@@ -342,6 +342,9 @@ public sealed unsafe class FireworksPass : IDisposable
     /// Marks the persistent fireworks pool to be zero-cleared on the GPU on the next
     /// <see cref="RecordStep"/> and resets the ring cursor and high-water mark.
     /// </summary>
+    internal static float SanitizeDeltaTime(float deltaTime) =>
+        float.IsFinite(deltaTime) ? Math.Clamp(deltaTime, 0f, 60f) : 0f;
+
     public void Clear()
     {
         ObjectDisposedException.ThrowIf(disposed, this);
@@ -402,7 +405,7 @@ public sealed unsafe class FireworksPass : IDisposable
             }
         }
 
-        var safeDt = float.IsFinite(deltaTime) && deltaTime > 0f ? deltaTime : 0f;
+        var safeDt = SanitizeDeltaTime(deltaTime);
         var emitCount = (uint)spawns.Length;
         var runClear = needsClear;
         var clearCount = runClear ? maxParticles : 0u;
@@ -567,33 +570,33 @@ public sealed unsafe class FireworksPass : IDisposable
         }
         disposed = true;
 
-        if (stateSrv.IsValid) bindless.Free(stateSrv);
-        if (stateUav.IsValid) bindless.Free(stateUav);
-        if (aliveIndicesSrv.IsValid) bindless.Free(aliveIndicesSrv);
-        if (aliveIndicesUav.IsValid) bindless.Free(aliveIndicesUav);
-        if (indirectArgsUav.IsValid) bindless.Free(indirectArgsUav);
+        if (stateSrv.IsValid) bindless.Retire(stateSrv);
+        if (stateUav.IsValid) bindless.Retire(stateUav);
+        if (aliveIndicesSrv.IsValid) bindless.Retire(aliveIndicesSrv);
+        if (aliveIndicesUav.IsValid) bindless.Retire(aliveIndicesUav);
+        if (indirectArgsUav.IsValid) bindless.Retire(indirectArgsUav);
         for (var i = 0; i < frameCount; i++)
         {
-            aliveCountReadbacks[i]?.Dispose();
+            bindless.RetireResource(aliveCountReadbacks[i]);
             aliveCountReadbacks[i] = null;
 
-            if (paramSrvs[i].IsValid) bindless.Free(paramSrvs[i]);
-            paramBuffers[i]?.Dispose();
+            if (paramSrvs[i].IsValid) bindless.Retire(paramSrvs[i]);
+            bindless.RetireResource(paramBuffers[i]);
             paramBuffers[i] = null;
 
-            if (emitSrvs[i].IsValid) bindless.Free(emitSrvs[i]);
-            emitBuffers[i]?.Dispose();
+            if (emitSrvs[i].IsValid) bindless.Retire(emitSrvs[i]);
+            bindless.RetireResource(emitBuffers[i]);
             emitBuffers[i] = null;
         }
 
-        resetArgsUpload?.Dispose();
-        indirectArgsBuffer?.Dispose();
-        aliveIndicesBuffer?.Dispose();
-        stateBuffer?.Dispose();
-        commandSignature?.Dispose();
-        drawPso?.Dispose();
-        stepPso?.Dispose();
-        emitPso?.Dispose();
-        clearPso?.Dispose();
+        bindless.RetireResource(resetArgsUpload);
+        bindless.RetireResource(indirectArgsBuffer);
+        bindless.RetireResource(aliveIndicesBuffer);
+        bindless.RetireResource(stateBuffer);
+        bindless.RetireResource(commandSignature);
+        bindless.RetireResource(drawPso);
+        bindless.RetireResource(stepPso);
+        bindless.RetireResource(emitPso);
+        bindless.RetireResource(clearPso);
     }
 }

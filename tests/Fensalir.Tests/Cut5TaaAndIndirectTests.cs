@@ -1044,6 +1044,164 @@ public sealed class Cut5TaaAndIndirectTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Gpu")]
+    public void Taa_SkyPixelWithBehindCameraPrevClipW_RejectsHistoryCleanly()
+    {
+        const uint w = 64;
+        const uint h = 64;
+
+        using var device = FensalirDevice.CreateHeadless(w, h, enableDebugLayer: true, enableGpuBasedValidation: true);
+        using var bindless = new BindlessHeap(device.Device);
+        using var frameRing = new FrameRing(device.Device);
+        using var pbrPass = new PbrMeshPass(device, bindless, w, h, frameCount: frameRing.FrameCount);
+        using var taaPass = new TaaPass(device, bindless, w, h);
+
+        var hdrFootprint = GetPlacedFootprint(PbrMeshPass.HdrFormat, w, h, out var hdrSize);
+        using var upload0 = CreateSolidHdrUpload(device.Device, hdrFootprint, hdrSize, w, h, 0.2f, 0.8f, 0.3f);
+        using var upload1 = CreateSolidHdrUpload(device.Device, hdrFootprint, hdrSize, w, h, 0.9f, 0.1f, 0.1f);
+        using var readback = device.Device.CreateCommittedResource(
+            HeapType.Readback,
+            ResourceDescription.Buffer(hdrSize),
+            ResourceStates.CopyDest);
+
+        using var texRes = device.Device.CreateCommittedResource(
+            HeapType.Default,
+            ResourceDescription.Texture2D(PbrMeshPass.HdrFormat, w, h, 1, 1),
+            ResourceStates.CopyDest);
+        using var tex = new D3D12TrackedResource(texRes, ResourceStates.CopyDest, "Test.TaaSkyRejectHdr");
+        var texSrv = bindless.AllocateSrv(texRes, new ShaderResourceViewDescription
+        {
+            Format = PbrMeshPass.HdrFormat,
+            ViewDimension = Vortice.Direct3D12.ShaderResourceViewDimension.Texture2D,
+            Shader4ComponentMapping = ShaderComponentMapping.Default,
+            Texture2D = new Texture2DShaderResourceView { MipLevels = 1 },
+        });
+
+        try
+        {
+            var proj = PbrMeshPass.CreatePerspectiveFieldOfViewReverseZ(60f * (MathF.PI / 180f), 1.0f, 0.1f, 100.0f);
+            var view0 = Matrix4x4.CreateLookAt(Vector3.Zero, new Vector3(0f, 0f, -1f), Vector3.UnitY);
+            var viewProj0 = view0 * proj;
+            var view1 = Matrix4x4.CreateLookAt(Vector3.Zero, new Vector3(0f, 0f, 1f), Vector3.UnitY);
+            var viewProj1 = view1 * proj;
+
+            // Frame 0: populate history looking towards -Z with green sky (0.2, 0.8, 0.3).
+            {
+                var slot = frameRing.BeginFrame();
+                var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj0, viewProj0, viewProj0, Vector3.Zero, Vector2.Zero, Vector2.Zero);
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+                cmd.CopyTextureRegion(new TextureCopyLocation(texRes, 0), 0, 0, 0, new TextureCopyLocation(upload0, hdrFootprint), null);
+                tex.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                pbrPass.DepthTarget.Transition(cmd, ResourceStates.DepthWrite);
+                cmd.ClearDepthStencilView(pbrPass.DepthDsv, ClearFlags.Depth, 0.0f, 0);
+                pbrPass.DepthTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+                pbrPass.VelocityTarget.Transition(cmd, ResourceStates.NonPixelShaderResource);
+
+                taaPass.Record(
+                    cmd, camSrv, tex, texSrv,
+                    pbrPass.DepthTarget, pbrPass.DepthSrv,
+                    pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                    frameIndex: 0u, alpha: 0.10f, varianceGamma: 1.15f, rcasSharpness: 0.0f);
+
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+            }
+
+            // Frame 1: rotate camera 180 deg to +Z so prevClip.w <= 0; red sky (0.9, 0.1, 0.1) must not blend green history.
+            {
+                var slot = frameRing.BeginFrame();
+                var camSrv = pbrPass.UpdateFrameCamera(slot.Index, viewProj1, viewProj0, viewProj1, Vector3.Zero, Vector2.Zero, Vector2.Zero);
+                using var cmd = device.Device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, slot.DirectAllocator);
+
+                tex.Transition(cmd, ResourceStates.CopyDest);
+                cmd.CopyTextureRegion(new TextureCopyLocation(texRes, 0), 0, 0, 0, new TextureCopyLocation(upload1, hdrFootprint), null);
+                tex.Transition(cmd, ResourceStates.NonPixelShaderResource);
+
+                taaPass.Record(
+                    cmd, camSrv, tex, texSrv,
+                    pbrPass.DepthTarget, pbrPass.DepthSrv,
+                    pbrPass.VelocityTarget, pbrPass.VelocitySrv,
+                    frameIndex: 1u, alpha: 0.10f, varianceGamma: 1.15f, rcasSharpness: 0.0f);
+
+                taaPass.ResolvedHdr.Transition(cmd, ResourceStates.CopySource);
+                cmd.CopyTextureRegion(new TextureCopyLocation(readback, hdrFootprint), 0, 0, 0, new TextureCopyLocation(taaPass.ResolvedHdr.Resource, 0), null);
+                cmd.Close();
+                device.DirectQueue.ExecuteCommandList(cmd);
+                frameRing.EndFrame(device.DirectQueue);
+            }
+
+            device.WaitForIdle();
+
+            var errors = device.DrainValidationErrors();
+            Assert.True(errors.Count == 0, $"Expected 0 GBV errors in TAA sky rejection test, got {errors.Count}:\n{string.Join("\n", errors)}");
+
+            var span = readback.Map<byte>(0, (int)hdrSize);
+            try
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(span.Slice((int)((h / 2) * hdrFootprint.Footprint.RowPitch), (int)(w * 8u)));
+                var cx = (int)(w / 2);
+                var r = (float)row[cx * 4 + 0];
+                var g = (float)row[cx * 4 + 1];
+                var b = (float)row[cx * 4 + 2];
+
+                Assert.InRange(r, 0.88f, 0.92f);
+                Assert.InRange(g, 0.08f, 0.12f);
+                Assert.InRange(b, 0.08f, 0.12f);
+            }
+            finally
+            {
+                readback.Unmap(0, null);
+            }
+        }
+        finally
+        {
+            bindless.Free(texSrv);
+        }
+    }
+
+    private static ID3D12Resource CreateSolidHdrUpload(
+        ID3D12Device device,
+        PlacedSubresourceFootPrint footprint,
+        ulong totalBytes,
+        uint width,
+        uint height,
+        float r,
+        float g,
+        float b)
+    {
+        var upload = device.CreateCommittedResource(
+            HeapType.Upload,
+            ResourceDescription.Buffer(totalBytes),
+            ResourceStates.GenericRead);
+        var span = upload.Map<byte>(0, (int)totalBytes);
+        try
+        {
+            var hr = (Half)r;
+            var hg = (Half)g;
+            var hb = (Half)b;
+            var ha = (Half)1.0f;
+            for (uint y = 0; y < height; y++)
+            {
+                var row = MemoryMarshal.Cast<byte, Half>(span.Slice((int)(y * footprint.Footprint.RowPitch), (int)(width * 8u)));
+                for (int x = 0; x < width; x++)
+                {
+                    row[x * 4 + 0] = hr;
+                    row[x * 4 + 1] = hg;
+                    row[x * 4 + 2] = hb;
+                    row[x * 4 + 3] = ha;
+                }
+            }
+        }
+        finally
+        {
+            upload.Unmap(0, null);
+        }
+        return upload;
+    }
+
     private static ID3D12Resource CreateUploadedStructuredBuffer<T>(ID3D12Device device, T[] data, string name)
         where T : unmanaged
     {

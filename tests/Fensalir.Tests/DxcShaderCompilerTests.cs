@@ -118,4 +118,61 @@ public sealed class DxcShaderCompilerTests
             }
         }
     }
+
+    [Fact]
+    [Trait("Category", "Cpu")]
+    public void DefaultCsoPathIsolatesEntryPointAndProfileAndKeepsExplicitVerbatim()
+    {
+        var tempDir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "fensalir-cso-iso-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var multiEntryHlsl = Path.Combine(tempDir, "MultiEntry.cs.hlsl");
+            var multiProfileHlsl = Path.Combine(tempDir, "SharedShader.hlsl");
+
+            var csoA = DxcShaderCompiler.ResolveCsoPath(multiEntryHlsl, "BakeTransmittance", DxcShaderCompiler.DefaultComputeProfile);
+            var csoB = DxcShaderCompiler.ResolveCsoPath(multiEntryHlsl, "BakeSkyView", DxcShaderCompiler.DefaultComputeProfile);
+            Assert.NotEqual(csoA, csoB);
+            Assert.Equal(Path.Combine(tempDir, "MultiEntry.cs.BakeTransmittance.cs_6_6.cso"), csoA);
+            Assert.Equal(Path.Combine(tempDir, "MultiEntry.cs.BakeSkyView.cs_6_6.cso"), csoB);
+
+            var csoVs = DxcShaderCompiler.ResolveCsoPath(multiProfileHlsl, "main", DxcShaderCompiler.DefaultVertexProfile);
+            var csoPs = DxcShaderCompiler.ResolveCsoPath(multiProfileHlsl, "main", DxcShaderCompiler.DefaultPixelProfile);
+            Assert.NotEqual(csoVs, csoPs);
+            Assert.Equal(Path.Combine(tempDir, "SharedShader.main.vs_6_6.cso"), csoVs);
+            Assert.Equal(Path.Combine(tempDir, "SharedShader.main.ps_6_6.cso"), csoPs);
+
+            var explicitCso = Path.Combine(tempDir, "custom_override.bin");
+            Assert.Equal(explicitCso, DxcShaderCompiler.ResolveCsoPath(multiEntryHlsl, "BakeTransmittance", DxcShaderCompiler.DefaultComputeProfile, explicitCso));
+
+            // End-to-end LoadOrCompile with csoPath=null loads distinct per-entry/profile .cso files cleanly.
+            var bytesA = new byte[] { 0x44, 0x58, 0x42, 0x43, 0x0A };
+            var bytesB = new byte[] { 0x44, 0x58, 0x42, 0x43, 0x0B };
+            var bytesVs = new byte[] { 0x44, 0x58, 0x42, 0x43, 0x0C };
+            var bytesPs = new byte[] { 0x44, 0x58, 0x42, 0x43, 0x0D };
+
+            File.WriteAllText(multiEntryHlsl, "// dummy");
+            File.WriteAllText(multiProfileHlsl, "// dummy");
+            var past = DateTime.UtcNow.AddMinutes(-5);
+            File.SetLastWriteTimeUtc(multiEntryHlsl, past);
+            File.SetLastWriteTimeUtc(multiProfileHlsl, past);
+
+            File.WriteAllBytes(csoA, bytesA);
+            File.WriteAllBytes(csoB, bytesB);
+            File.WriteAllBytes(csoVs, bytesVs);
+            File.WriteAllBytes(csoPs, bytesPs);
+
+            var compiler = new DxcShaderCompiler();
+            Assert.Equal(bytesA, compiler.LoadOrCompile(multiEntryHlsl, "BakeTransmittance", DxcShaderCompiler.DefaultComputeProfile).ToArray());
+            Assert.Equal(bytesB, compiler.LoadOrCompile(multiEntryHlsl, "BakeSkyView", DxcShaderCompiler.DefaultComputeProfile).ToArray());
+            Assert.Equal(bytesVs, compiler.LoadOrCompile(multiProfileHlsl, "main", DxcShaderCompiler.DefaultVertexProfile).ToArray());
+            Assert.Equal(bytesPs, compiler.LoadOrCompile(multiProfileHlsl, "main", DxcShaderCompiler.DefaultPixelProfile).ToArray());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
 }

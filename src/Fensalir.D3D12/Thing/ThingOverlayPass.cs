@@ -38,6 +38,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public const uint DefaultAtlasPersistentTexels = 196_608u; // 75% persistent
     public const uint DefaultAtlasResetWatermarkTexels = 131_072u; // 50% watermark (<= persistent)
     public const int BytesPerTexel = 16; // RGBA32I
+    public const int MaxPendingOutboundFrames = 1024;
 
     private static readonly string[] NagaDxcArgs = ["-Wno-parentheses-equality"];
 
@@ -77,6 +78,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     private readonly Dictionary<uint, BitmapTextureEntry> bitmapTextures = [];
     private readonly List<byte[]> lastOutboundPayloads = [];
     private readonly Queue<byte[]> pendingOutboundFrames = new();
+    private ulong droppedOutboundFrameCount;
 
     private string? pendingClipboardText;
     private bool imeActive;
@@ -209,6 +211,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
     public uint SkippedImageCount { get; private set; }
     public List<string> LastDiagnostics { get; } = [];
     public IReadOnlyList<byte[]> LastOutboundPayloads => lastOutboundPayloads;
+    public ulong DroppedOutboundFrameCount => droppedOutboundFrameCount;
     public ThingFrameMetadata LastFrameView { get; private set; }
     public bool HasNextWake => LastFrameView.HasNextWake;
     public long NextWakeMs => LastFrameView.NextWakeMs;
@@ -949,6 +952,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 continue;
             }
 
+            RectI currentScissor;
             if (batch.has_scissor != 0u)
             {
                 var left = Math.Clamp((int)MathF.Floor(batch.scissor.x * safeScale), 0, (int)width);
@@ -960,12 +964,14 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                     continue;
                 }
 
-                commandList.RSSetScissorRect(new RectI(left, top, right - left, bottom - top));
+                currentScissor = new RectI(left, top, right - left, bottom - top);
             }
             else
             {
-                commandList.RSSetScissorRect(new RectI(0, 0, (int)width, (int)height));
+                currentScissor = new RectI(0, 0, (int)width, (int)height);
             }
+
+            commandList.RSSetScissorRect(currentScissor);
 
             switch (batch.kind)
             {
@@ -1000,7 +1006,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                     break;
 
                 case ThingNative.THING_BATCH_EMBED:
-                    DispatchEmbedBatch(commandList, dstRtv, fb, in globals, gpu, in batch);
+                    DispatchEmbedBatch(commandList, dstRtv, fb, in globals, currentScissor, gpu, in batch);
                     break;
             }
         }
@@ -1063,6 +1069,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         CpuDescriptorHandle dstRtv,
         PerFrameBuffers fb,
         in ThingGpuGlobals globals,
+        RectI currentScissor,
         ThingGpuFrameView* gpu,
         in ThingGpuBatch batch)
     {
@@ -1097,8 +1104,9 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 commandList,
                 new ThingEmbedSlot(slotKind, slotId, x, y, localW * sx, localH * sy, inst.opacity, inst.clip_id));
 
-            // Re-assert Thing UI pipeline state after each embed callback in case it mutated root signature / topology / viewport.
+            // Re-assert Thing UI pipeline state and scissor after each embed callback in case it mutated pipeline/scissor state.
             BindUiPipelineCommon(commandList, dstRtv, fb, in globals);
+            commandList.RSSetScissorRect(currentScissor);
         }
     }
 
@@ -1135,14 +1143,48 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         }
     }
 
-    private void CaptureFrameViewMetadata(ThingFrameView* fv)
+    internal static bool IsSpanInBounds(ThingSpan span, ulong bytesLen) =>
+        (ulong)span.off + span.len <= bytesLen && span.len <= (ulong)int.MaxValue;
+
+    internal static void EnqueueBoundedOutbound(
+        Queue<byte[]> pendingOutbound,
+        byte[] payload,
+        ref ulong droppedCount,
+        int maxCount = MaxPendingOutboundFrames)
     {
-        LastDiagnostics.Clear();
-        lastOutboundPayloads.Clear();
+        while (pendingOutbound.Count >= maxCount)
+        {
+            pendingOutbound.Dequeue();
+            droppedCount++;
+        }
+
+        pendingOutbound.Enqueue(payload);
+    }
+
+    internal static void ReadFrameViewMetadata(
+        ThingFrameView* fv,
+        List<string> diagnostics,
+        List<byte[]> lastOutbound,
+        Queue<byte[]> pendingOutbound,
+        ref ulong droppedOutboundCount,
+        out ThingFrameMetadata metadata,
+        ref string? pendingClipboardText,
+        out bool imeActive,
+        out float imeCaretX,
+        out float imeCaretY,
+        out float imeCaretW,
+        out float imeCaretH)
+    {
+        diagnostics.Clear();
+        lastOutbound.Clear();
         if (fv == null)
         {
-            LastFrameView = default;
+            metadata = default;
             imeActive = false;
+            imeCaretX = 0f;
+            imeCaretY = 0f;
+            imeCaretW = 0f;
+            imeCaretH = 0f;
             return;
         }
 
@@ -1151,7 +1193,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             for (uint i = 0; i < fv->outbound_len; i++)
             {
                 var span = fv->outbound_ptr[i];
-                if ((ulong)span.off + span.len > fv->bytes_len)
+                if (!IsSpanInBounds(span, fv->bytes_len))
                 {
                     continue;
                 }
@@ -1159,11 +1201,11 @@ public sealed unsafe class ThingOverlayPass : IDisposable
                 var payload = new byte[span.len];
                 if (span.len > 0u)
                 {
-                    new ReadOnlySpan<byte>(fv->bytes_ptr + span.off, checked((int)span.len)).CopyTo(payload);
+                    new ReadOnlySpan<byte>(fv->bytes_ptr + span.off, (int)span.len).CopyTo(payload);
                 }
 
-                lastOutboundPayloads.Add(payload);
-                pendingOutboundFrames.Enqueue(payload);
+                lastOutbound.Add(payload);
+                EnqueueBoundedOutbound(pendingOutbound, payload, ref droppedOutboundCount);
             }
         }
 
@@ -1172,14 +1214,14 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             for (uint d = 0; d < fv->diagnostics_len; d++)
             {
                 var diag = fv->diagnostics_ptr[d];
-                var detail = diag.detail.len > 0u && fv->bytes_ptr != null
+                var detail = diag.detail.len > 0u && fv->bytes_ptr != null && IsSpanInBounds(diag.detail, fv->bytes_len)
                     ? Encoding.UTF8.GetString(fv->bytes_ptr + diag.detail.off, (int)diag.detail.len)
                     : string.Empty;
-                LastDiagnostics.Add($"[code={diag.code}] {detail}");
+                diagnostics.Add($"[code={diag.code}] {detail}");
             }
         }
 
-        LastFrameView = new ThingFrameMetadata(
+        metadata = new ThingFrameMetadata(
             HasNextWake: fv->has_next_wake != 0u,
             NextWakeMs: fv->next_wake_ms,
             WantsPointer: fv->wants_pointer != 0u,
@@ -1192,7 +1234,10 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             DragOverSurface: fv->drag_over_surface != 0u,
             IsConfirming: fv->is_confirming != 0u);
 
-        if (fv->has_clipboard != 0u && fv->clipboard.len > 0u && fv->bytes_ptr != null)
+        if (fv->has_clipboard != 0u
+            && fv->clipboard.len > 0u
+            && fv->bytes_ptr != null
+            && IsSpanInBounds(fv->clipboard, fv->bytes_len))
         {
             pendingClipboardText = Encoding.UTF8.GetString(fv->bytes_ptr + fv->clipboard.off, (int)fv->clipboard.len);
         }
@@ -1202,6 +1247,68 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         imeCaretY = fv->ime.caret_y;
         imeCaretW = fv->ime.caret_w;
         imeCaretH = fv->ime.caret_h;
+    }
+
+    internal static void ReadFrameViewMetadataSafe(
+        ReadOnlySpan<byte> bytes,
+        ReadOnlySpan<ThingDiagnostic> diagnosticsInput,
+        ReadOnlySpan<ThingSpan> outboundInput,
+        bool hasClipboard,
+        ThingSpan clipboard,
+        List<string> diagnostics,
+        List<byte[]> lastOutbound,
+        Queue<byte[]> pendingOutbound,
+        ref ulong droppedOutboundCount,
+        ref string? pendingClipboardText)
+    {
+        fixed (byte* bytesPtr = bytes)
+        fixed (ThingDiagnostic* diagPtr = diagnosticsInput)
+        fixed (ThingSpan* outPtr = outboundInput)
+        {
+            var fv = new ThingFrameView
+            {
+                bytes_ptr = bytesPtr,
+                bytes_len = (uint)bytes.Length,
+                diagnostics_ptr = diagPtr,
+                diagnostics_len = (uint)diagnosticsInput.Length,
+                outbound_ptr = outPtr,
+                outbound_len = (uint)outboundInput.Length,
+                has_clipboard = hasClipboard ? 1u : 0u,
+                clipboard = clipboard,
+            };
+
+            ReadFrameViewMetadata(
+                &fv,
+                diagnostics,
+                lastOutbound,
+                pendingOutbound,
+                ref droppedOutboundCount,
+                out _,
+                ref pendingClipboardText,
+                out _,
+                out _,
+                out _,
+                out _,
+                out _);
+        }
+    }
+
+    private void CaptureFrameViewMetadata(ThingFrameView* fv)
+    {
+        ReadFrameViewMetadata(
+            fv,
+            LastDiagnostics,
+            lastOutboundPayloads,
+            pendingOutboundFrames,
+            ref droppedOutboundFrameCount,
+            out var metadata,
+            ref pendingClipboardText,
+            out imeActive,
+            out imeCaretX,
+            out imeCaretY,
+            out imeCaretW,
+            out imeCaretH);
+        LastFrameView = metadata;
     }
 
     private void ApplyAtlasDelta(
@@ -1470,7 +1577,7 @@ public sealed unsafe class ThingOverlayPass : IDisposable
 
     private static string ReadGpuString(ThingGpuFrameView* gpu, ThingSpan span)
     {
-        if (gpu->strings_ptr == null || span.len == 0u || (ulong)span.off + span.len > gpu->strings_len)
+        if (gpu->strings_ptr == null || span.len == 0u || !IsSpanInBounds(span, gpu->strings_len))
         {
             return string.Empty;
         }
@@ -1911,6 +2018,9 @@ public sealed unsafe class ThingOverlayPass : IDisposable
         private ID3D12Resource instanceBuffer;
         private ID3D12Resource clipBuffer;
         private ID3D12Resource stopBuffer;
+        private BindlessSrv instanceSrv;
+        private BindlessSrv clipSrv;
+        private BindlessSrv stopSrv;
         private int instanceCapacity;
         private int clipCapacity;
         private int stopCapacity;
@@ -1924,57 +2034,53 @@ public sealed unsafe class ThingOverlayPass : IDisposable
             clipCapacity = InitialClipCapacity;
             stopCapacity = InitialStopCapacity;
 
-            (instanceBuffer, InstanceSrv) = CreateRawUpload<ThingGpuInstance>(
+            (instanceBuffer, instanceSrv) = CreateRawUpload<ThingGpuInstance>(
                 device, bindless, instanceCapacity, $"Fensalir.ThingInstances[{slotIndex}]");
-            (clipBuffer, ClipSrv) = CreateRawUpload<ThingGpuClipRect>(
+            (clipBuffer, clipSrv) = CreateRawUpload<ThingGpuClipRect>(
                 device, bindless, clipCapacity, $"Fensalir.ThingClips[{slotIndex}]");
-            (stopBuffer, StopSrv) = CreateRawUpload<ThingGpuStop>(
+            (stopBuffer, stopSrv) = CreateRawUpload<ThingGpuStop>(
                 device, bindless, stopCapacity, $"Fensalir.ThingStops[{slotIndex}]");
         }
 
-        public BindlessSrv InstanceSrv { get; private set; }
-        public BindlessSrv ClipSrv { get; private set; }
-        public BindlessSrv StopSrv { get; private set; }
+        public BindlessSrv InstanceSrv => instanceSrv;
+        public BindlessSrv ClipSrv => clipSrv;
+        public BindlessSrv StopSrv => stopSrv;
         public uint ClipCount { get; private set; }
         public uint StopCount { get; private set; }
 
         public void Upload(ThingGpuFrameView* gpu)
         {
-            if (gpu->instances_len > (uint)instanceCapacity)
-            {
-                var nextCap = Math.Max(instanceCapacity * 2, (int)gpu->instances_len);
-                bindless.Free(InstanceSrv);
-                instanceBuffer.Dispose();
-                instanceCapacity = nextCap;
-                (instanceBuffer, InstanceSrv) = CreateRawUpload<ThingGpuInstance>(
-                    device, bindless, instanceCapacity, $"Fensalir.ThingInstances[{slotIndex}]");
-            }
-
-            if (gpu->clips_len > (uint)clipCapacity)
-            {
-                var nextCap = Math.Max(clipCapacity * 2, (int)gpu->clips_len);
-                bindless.Free(ClipSrv);
-                clipBuffer.Dispose();
-                clipCapacity = nextCap;
-                (clipBuffer, ClipSrv) = CreateRawUpload<ThingGpuClipRect>(
-                    device, bindless, clipCapacity, $"Fensalir.ThingClips[{slotIndex}]");
-            }
-
-            if (gpu->stops_len > (uint)stopCapacity)
-            {
-                var nextCap = Math.Max(stopCapacity * 2, (int)gpu->stops_len);
-                bindless.Free(StopSrv);
-                stopBuffer.Dispose();
-                stopCapacity = nextCap;
-                (stopBuffer, StopSrv) = CreateRawUpload<ThingGpuStop>(
-                    device, bindless, stopCapacity, $"Fensalir.ThingStops[{slotIndex}]");
-            }
+            EnsureCapacity<ThingGpuInstance>(gpu->instances_len, ref instanceCapacity, ref instanceBuffer, ref instanceSrv, "ThingInstances");
+            EnsureCapacity<ThingGpuClipRect>(gpu->clips_len, ref clipCapacity, ref clipBuffer, ref clipSrv, "ThingClips");
+            EnsureCapacity<ThingGpuStop>(gpu->stops_len, ref stopCapacity, ref stopBuffer, ref stopSrv, "ThingStops");
 
             CopyBuffer(instanceBuffer, gpu->instances_ptr, gpu->instances_len, instanceCapacity, Unsafe.SizeOf<ThingGpuInstance>());
             CopyBuffer(clipBuffer, gpu->clips_ptr, gpu->clips_len, clipCapacity, Unsafe.SizeOf<ThingGpuClipRect>());
             ClipCount = gpu->clips_len;
             CopyBuffer(stopBuffer, gpu->stops_ptr, gpu->stops_len, stopCapacity, Unsafe.SizeOf<ThingGpuStop>());
             StopCount = gpu->stops_len;
+        }
+
+        private void EnsureCapacity<T>(
+            uint needed,
+            ref int capacity,
+            ref ID3D12Resource buffer,
+            ref BindlessSrv srv,
+            string label)
+            where T : unmanaged
+        {
+            if (needed <= (uint)capacity)
+            {
+                return;
+            }
+
+            var nextCap = Math.Max(capacity * 2, (int)needed);
+            var (nextBuf, nextSrv) = CreateRawUpload<T>(device, bindless, nextCap, $"Fensalir.{label}[{slotIndex}]");
+            bindless.Retire(srv);
+            bindless.RetireResource(buffer);
+            capacity = nextCap;
+            buffer = nextBuf;
+            srv = nextSrv;
         }
 
         private static void CopyBuffer(ID3D12Resource buffer, void* src, uint count, int capacity, int stride)

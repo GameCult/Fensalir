@@ -190,6 +190,29 @@ public sealed class ClientFpsHookTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Cpu")]
+    public void EvaluateWindowDestroyQuit_OnlyQuitsOnceWhenLastWindowCloses()
+    {
+        var liveCount = 2;
+        var w1Destroyed = 0;
+        var w2Destroyed = 0;
+
+        Assert.False(Win32Window.EvaluateWindowDestroyQuit(ref liveCount, ref w1Destroyed));
+        Assert.Equal(1, liveCount);
+        Assert.Equal(1, w1Destroyed);
+
+        // Repeated destroy notification on same window does not decrement again or quit early.
+        Assert.False(Win32Window.EvaluateWindowDestroyQuit(ref liveCount, ref w1Destroyed));
+        Assert.Equal(1, liveCount);
+
+        // Closing the final window transitions liveCount to 0 and requests PostQuitMessage(0).
+        Assert.True(Win32Window.EvaluateWindowDestroyQuit(ref liveCount, ref w2Destroyed));
+        Assert.Equal(0, liveCount);
+        Assert.False(Win32Window.EvaluateWindowDestroyQuit(ref liveCount, ref w2Destroyed));
+        Assert.Equal(0, liveCount);
+    }
+
+    [Fact]
     public void MinimalClient_HeadlessCapture_ExecutesEncodeFrameWithZeroValidationErrors()
     {
         var clientDll = typeof(MinimalClient).Assembly.Location;

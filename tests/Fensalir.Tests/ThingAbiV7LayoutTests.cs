@@ -423,6 +423,109 @@ public sealed class ThingAbiV7LayoutTests
         Assert.Equal("payload-arg", Assert.IsType<string>(AsArr(arg[1])[0]?.Value));
     }
 
+    [Fact]
+    public void ThingOverlayPass_OutOfBoundsDiagAndClipboardSpans_AreRejectedCleanly()
+    {
+        var bytes = Encoding.UTF8.GetBytes("ok-diag");
+        var diagnosticsInput = new[]
+        {
+            new ThingDiagnostic { code = 1u, detail = new ThingSpan { off = 0u, len = (uint)bytes.Length } },
+            new ThingDiagnostic { code = 2u, detail = new ThingSpan { off = 4u, len = 100u } },
+            new ThingDiagnostic { code = 3u, detail = new ThingSpan { off = 0u, len = (uint)int.MaxValue + 1u } },
+        };
+
+        var diagnosticsOut = new List<string>();
+        var lastOutbound = new List<byte[]>();
+        var pendingOutbound = new Queue<byte[]>();
+        ulong dropped = 0;
+        string? pendingClipboard = null;
+
+        ThingOverlayPass.ReadFrameViewMetadataSafe(
+            bytes,
+            diagnosticsInput,
+            [],
+            hasClipboard: true,
+            clipboard: new ThingSpan { off = 3u, len = 100u },
+            diagnosticsOut,
+            lastOutbound,
+            pendingOutbound,
+            ref dropped,
+            ref pendingClipboard);
+
+        Assert.Equal(3, diagnosticsOut.Count);
+        Assert.Equal("[code=1] ok-diag", diagnosticsOut[0]);
+        Assert.Equal("[code=2] ", diagnosticsOut[1]);
+        Assert.Equal("[code=3] ", diagnosticsOut[2]);
+        Assert.Null(pendingClipboard);
+
+        // Oversized (> int.MaxValue) clipboard span is also rejected cleanly.
+        ThingOverlayPass.ReadFrameViewMetadataSafe(
+            bytes,
+            [],
+            [],
+            hasClipboard: true,
+            clipboard: new ThingSpan { off = 0u, len = (uint)int.MaxValue + 1u },
+            diagnosticsOut,
+            lastOutbound,
+            pendingOutbound,
+            ref dropped,
+            ref pendingClipboard);
+        Assert.Null(pendingClipboard);
+
+        // Valid clipboard span succeeds.
+        ThingOverlayPass.ReadFrameViewMetadataSafe(
+            bytes,
+            [],
+            [],
+            hasClipboard: true,
+            clipboard: new ThingSpan { off = 0u, len = (uint)bytes.Length },
+            diagnosticsOut,
+            lastOutbound,
+            pendingOutbound,
+            ref dropped,
+            ref pendingClipboard);
+        Assert.Equal("ok-diag", pendingClipboard);
+    }
+
+    [Fact]
+    public void ThingOverlayPass_OutboundQueueCap_DropsOldestAndIncrementsDroppedCount()
+    {
+        const int extra = 5;
+        int total = ThingOverlayPass.MaxPendingOutboundFrames + extra;
+
+        var bytes = new byte[total * 4];
+        var outbound = new ThingSpan[total];
+        for (int i = 0; i < total; i++)
+        {
+            uint off = (uint)(i * 4);
+            BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan((int)off, 4), i);
+            outbound[i] = new ThingSpan { off = off, len = 4u };
+        }
+
+        var diagnosticsOut = new List<string>();
+        var lastOutbound = new List<byte[]>();
+        var pendingOutbound = new Queue<byte[]>();
+        ulong dropped = 0;
+        string? pendingClipboard = null;
+
+        ThingOverlayPass.ReadFrameViewMetadataSafe(
+            bytes,
+            [],
+            outbound,
+            hasClipboard: false,
+            clipboard: default,
+            diagnosticsOut,
+            lastOutbound,
+            pendingOutbound,
+            ref dropped,
+            ref pendingClipboard);
+
+        Assert.Equal(ThingOverlayPass.MaxPendingOutboundFrames, pendingOutbound.Count);
+        Assert.Equal((ulong)extra, dropped);
+        Assert.Equal(extra, BinaryPrimitives.ReadInt32LittleEndian(pendingOutbound.Peek()));
+        Assert.Equal(total - 1, BinaryPrimitives.ReadInt32LittleEndian(pendingOutbound.Last()));
+    }
+
     private static MsgNode?[] AsArr(MsgNode? node)
     {
         Assert.NotNull(node);

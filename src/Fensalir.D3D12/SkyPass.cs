@@ -96,7 +96,7 @@ public sealed unsafe class SkyPass : IDisposable
         var rc = new SkyRootConstants
         {
             InvViewProj = invViewProj,
-            SunDir = Vector3.Normalize(directionToSun),
+            SunDir = AtmospherePass.SafeNormalizeDirection(directionToSun),
             SunIntensity = sunIntensity,
             SkyViewSrv = atmospherePass.SkyViewSrv.Index,
             TransmittanceSrv = atmospherePass.TransmittanceSrv.Index,

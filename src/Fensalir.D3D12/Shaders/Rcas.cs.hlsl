@@ -62,9 +62,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float mn4L = min(min(bL, dL), min(fL, hL));
     float mx4L = max(max(bL, dL), max(fL, hL));
 
-    // Adaptive lobe weight limited to prevent ringing/overshoot.
+    // Adaptive lobe weight limited to prevent ringing/overshoot (scale upper bound for HDR > 1.0).
+    float peak = max(1.0f, max(mx4L, eL) * 1.15f);
     float hitMin = min(mn4L, eL) / max(4.0f * mx4L, 1e-5f);
-    float hitMax = (1.0f - max(mx4L, eL)) / min(4.0f * mn4L - 4.0f, -1e-5f);
+    float hitMax = (peak - max(mx4L, eL)) / min(4.0f * mn4L - 4.0f * peak, -1e-5f);
     float lobeL = max(-hitMin, min(hitMax, 0.0f));
     float rcasLimit = lerp(0.0f, -0.1875f, saturate(gRoot.Sharpness));
     float lobe = max(rcasLimit, min(lobeL, 0.0f));

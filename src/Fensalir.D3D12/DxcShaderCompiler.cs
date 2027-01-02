@@ -17,6 +17,15 @@ public sealed partial class DxcShaderCompiler
     public const string DefaultVertexProfile = "vs_6_6";
     public const string DefaultPixelProfile = "ps_6_6";
 
+    internal static string ResolveCsoPath(string hlslPath, string entryPoint, string profile, string? csoPath = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(hlslPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
+        ArgumentException.ThrowIfNullOrWhiteSpace(profile);
+
+        return csoPath ?? $"{Path.ChangeExtension(hlslPath, null)}.{entryPoint}.{profile}.cso";
+    }
+
     public ReadOnlyMemory<byte> LoadOrCompile(
         string hlslPath,
         string entryPoint,
@@ -25,12 +34,8 @@ public sealed partial class DxcShaderCompiler
         IReadOnlyList<string>? defines = null,
         IReadOnlyList<string>? additionalIncludeDirectories = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(hlslPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(entryPoint);
-        ArgumentException.ThrowIfNullOrWhiteSpace(profile);
-
+        var resolvedCso = ResolveCsoPath(hlslPath, entryPoint, profile, csoPath);
         var hasDefines = defines is not null && defines.Any(d => !string.IsNullOrWhiteSpace(d));
-        var resolvedCso = csoPath ?? Path.ChangeExtension(hlslPath, ".cso");
         if (!hasDefines && File.Exists(resolvedCso))
         {
             if (!File.Exists(hlslPath))

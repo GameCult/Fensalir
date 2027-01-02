@@ -108,16 +108,21 @@ public sealed class Win32Window : IDisposable
     private const int VK_RETURN = 0x0D;
     private const int WHEEL_DELTA = 120;
 
+    private static int liveWindowCount;
+
     private readonly WndProc windowProcedure;
     private readonly string className;
+    private readonly IntPtr moduleInstance;
     private readonly InputState input;
     private readonly XInputGamepadPoller gamepadPoller = new();
     private readonly IntPtr[] cursorHandles = new IntPtr[12];
+    private readonly HashSet<string> loadedPrivateFonts = new(StringComparer.OrdinalIgnoreCase);
     private readonly IntPtr largeIcon;
     private readonly IntPtr smallIcon;
     private readonly IntPtr splashBitmap;
     private readonly int splashBitmapWidth;
     private readonly int splashBitmapHeight;
+    private int destroyCounted;
     private bool isBorderlessFullscreen;
     private RECT savedWindowedRect;
     private bool hasSavedWindowedRect;
@@ -143,6 +148,7 @@ public sealed class Win32Window : IDisposable
     private Win32Window(
         IntPtr handle,
         string className,
+        IntPtr moduleInstance,
         WndProc windowProcedure,
         InputState input,
         int width,
@@ -158,6 +164,7 @@ public sealed class Win32Window : IDisposable
     {
         Handle = handle;
         this.className = className;
+        this.moduleInstance = moduleInstance;
         this.windowProcedure = windowProcedure;
         this.input = input;
         this.isBorderlessFullscreen = isBorderlessFullscreen;
@@ -170,6 +177,7 @@ public sealed class Win32Window : IDisposable
         this.splashBitmapHeight = splashBitmapHeight;
         ClientWidth = width;
         ClientHeight = height;
+        Interlocked.Increment(ref liveWindowCount);
     }
 
     public IntPtr Handle { get; }
@@ -381,19 +389,20 @@ public sealed class Win32Window : IDisposable
         var titlePointer = Marshal.StringToHGlobalUni(title);
         WndProc? windowProcedure = null;
         Win32Window? createdWindow = null;
+        var classRegistered = false;
+        var handle = IntPtr.Zero;
 
         try
         {
-            windowProcedure = (handle, message, wParam, lParam) =>
+            windowProcedure = (hwnd, message, wParam, lParam) =>
             {
                 switch (message)
                 {
                     case WM_CLOSE:
-                        DestroyWindow(handle);
+                        DestroyWindow(hwnd);
                         return IntPtr.Zero;
                     case WM_DESTROY:
-                        createdWindow?.ReleasePointerLock();
-                        PostQuitMessage(0);
+                        createdWindow?.OnDestroyed();
                         return IntPtr.Zero;
                     case WM_SETFOCUS:
                         createdWindow?.OnFocusChanged(true);
@@ -402,7 +411,7 @@ public sealed class Win32Window : IDisposable
                         createdWindow?.OnFocusChanged(false);
                         break;
                     case WM_ACTIVATE:
-                        createdWindow?.OnActivate((int)((long)wParam & 0xFFFF), handle);
+                        createdWindow?.OnActivate((int)((long)wParam & 0xFFFF), hwnd);
                         break;
                     case WM_ACTIVATEAPP:
                         if (wParam == IntPtr.Zero)
@@ -546,7 +555,7 @@ public sealed class Win32Window : IDisposable
                         return IntPtr.Zero;
                 }
 
-                return DefWindowProc(handle, message, wParam, lParam);
+                return DefWindowProc(hwnd, message, wParam, lParam);
             };
 
             var windowClass = new WNDCLASSEX
@@ -564,6 +573,8 @@ public sealed class Win32Window : IDisposable
             {
                 throw new InvalidOperationException($"RegisterClassEx failed: {Marshal.GetLastWin32Error()}");
             }
+
+            classRegistered = true;
 
             var useBorderless = visible && borderlessFullscreen;
             var posX = CW_USEDEFAULT;
@@ -596,7 +607,7 @@ public sealed class Win32Window : IDisposable
                 bottom = 60 + Math.Max(64, height),
             };
 
-            var handle = CreateWindowEx(
+            handle = CreateWindowEx(
                 0,
                 classNamePointer,
                 titlePointer,
@@ -626,6 +637,7 @@ public sealed class Win32Window : IDisposable
             createdWindow = new Win32Window(
                 handle,
                 className,
+                instance,
                 windowProcedure,
                 input,
                 clientW,
@@ -663,6 +675,42 @@ public sealed class Win32Window : IDisposable
 
             createdWindow.SyncInitialFocusAndClientSize();
             return createdWindow;
+        }
+        catch
+        {
+            if (createdWindow is not null)
+            {
+                createdWindow.Dispose();
+            }
+            else
+            {
+                if (handle != IntPtr.Zero)
+                {
+                    DestroyWindow(handle);
+                }
+
+                if (classRegistered)
+                {
+                    UnregisterClass(className, instance);
+                }
+
+                if (largeIcon != IntPtr.Zero)
+                {
+                    DestroyIcon(largeIcon);
+                }
+
+                if (smallIcon != IntPtr.Zero)
+                {
+                    DestroyIcon(smallIcon);
+                }
+
+                if (splashBitmap != IntPtr.Zero)
+                {
+                    DeleteObject(splashBitmap);
+                }
+            }
+
+            throw;
         }
         finally
         {
@@ -883,6 +931,8 @@ public sealed class Win32Window : IDisposable
             DestroyWindow(Handle);
         }
 
+        UnregisterClass(className, moduleInstance);
+
         if (largeIcon != IntPtr.Zero)
         {
             DestroyIcon(largeIcon);
@@ -898,7 +948,33 @@ public sealed class Win32Window : IDisposable
             DeleteObject(splashBitmap);
         }
 
+        foreach (var fontPath in loadedPrivateFonts)
+        {
+            RemoveFontResourceEx(fontPath, FR_PRIVATE, IntPtr.Zero);
+        }
+
+        loadedPrivateFonts.Clear();
+
         GC.SuppressFinalize(this);
+    }
+
+    private void OnDestroyed()
+    {
+        ReleasePointerLock();
+        if (EvaluateWindowDestroyQuit(ref liveWindowCount, ref destroyCounted))
+        {
+            PostQuitMessage(0);
+        }
+    }
+
+    internal static bool EvaluateWindowDestroyQuit(ref int liveCount, ref int destroyCountedFlag)
+    {
+        if (Interlocked.Exchange(ref destroyCountedFlag, 1) != 0)
+        {
+            return false;
+        }
+
+        return Interlocked.Decrement(ref liveCount) == 0;
     }
 
     private static void PaintDiagonalGradient(IntPtr deviceContext, int width, int height)
@@ -1009,7 +1085,7 @@ public sealed class Win32Window : IDisposable
         }
     }
 
-    private static void PaintSplashText(IntPtr deviceContext, int width, int height, string header, string message)
+    private void PaintSplashText(IntPtr deviceContext, int width, int height, string header, string message)
     {
         LoadPrivateSplashFont("Montserrat[wght].ttf");
         LoadPrivateSplashFont("UbuntuSans[wdth,wght].ttf");
@@ -1075,12 +1151,12 @@ public sealed class Win32Window : IDisposable
             faceName);
     }
 
-    private static void LoadPrivateSplashFont(string fileName)
+    private void LoadPrivateSplashFont(string fileName)
     {
         var path = Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts", fileName);
-        if (File.Exists(path))
+        if (!loadedPrivateFonts.Contains(path) && File.Exists(path) && AddFontResourceEx(path, FR_PRIVATE, IntPtr.Zero) > 0)
         {
-            AddFontResourceEx(path, FR_PRIVATE, IntPtr.Zero);
+            loadedPrivateFonts.Add(path);
         }
     }
 
@@ -1144,6 +1220,10 @@ public sealed class Win32Window : IDisposable
 
     [DllImport("user32.dll", EntryPoint = "RegisterClassExW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ushort RegisterClassEx(ref WNDCLASSEX windowClass);
+
+    [DllImport("user32.dll", EntryPoint = "UnregisterClassW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterClass(string lpClassName, IntPtr hInstance);
 
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowEx(
@@ -1225,6 +1305,10 @@ public sealed class Win32Window : IDisposable
 
     [DllImport("gdi32.dll", EntryPoint = "AddFontResourceExW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int AddFontResourceEx(string name, uint flags, IntPtr reserved);
+
+    [DllImport("gdi32.dll", EntryPoint = "RemoveFontResourceExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RemoveFontResourceEx(string name, uint flags, IntPtr reserved);
 
     [DllImport("gdi32.dll", EntryPoint = "CreateFontW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateFont(
